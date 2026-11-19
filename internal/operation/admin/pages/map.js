@@ -152,22 +152,43 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         return rows.join('') || `<div style="color:var(--text-mute);">No data available</div>`;
     }
 
+    function openDetails(d) {
+        if (!d?.meta || d.meta.group) return;
+        if (d.type === 'route')   emit('drawer:open-route',   { host: d.meta.hostname, idx: d.meta.routeIdx, type: d.meta.routeType });
+        if (d.type === 'backend') emit('drawer:open-backend', { host: d.meta.hostname, routeIdx: d.meta.routeIdx, backendIdx: d.meta.backendIdx, type: d.meta.routeType });
+        if (d.type === 'host')    emit('perf:open', { hostname: d.meta.hostname });
+    }
+
+    function _routeParam(node) {
+        const cfg = (store.get('lastConfig') || {}).hosts?.[node.meta?.hostname] || {};
+        if (node.meta?.routeType === 'proxy') return 'proxy:' + (cfg.proxies?.[node.meta.routeIdx]?.name || node.meta.routeIdx);
+        return cfg.routes?.[node.meta?.routeIdx]?.path || '/';
+    }
+
+    // One primary action, the rest in a two-column grid.
     function buildNodeActions(node) {
-        const actions = [];
         const host = _esc(node.meta?.hostname || '');
         const routeType = _esc(node.meta?.routeType || '');
+        const btn = (cls, attrs, label) => `<button class="btn small ${cls}" ${attrs}>${label}</button>`;
+        let primary = '', rest = [];
         if (node.type === 'host' && node.meta?.hostname) {
-            actions.push(`<button class="btn small" style="width:100%;" data-action="focus-node" data-hostname="${host}">🎯 Focus Dashboard</button>`);
-            actions.push(`<button class="btn small" style="width:100%;" data-action="perf-node" data-hostname="${host}">📈 Performance History</button>`);
-            actions.push(`<button class="btn small" style="width:100%;" data-action="edit-host-hcl" data-hostname="${host}">✏️ Edit HCL</button>`);
+            primary = btn('primary', `data-action="manage-routes" data-hostname="${host}" data-route=""`, 'Manage routes');
+            rest = [
+                btn('', `data-action="focus-node" data-hostname="${host}"`, 'Wallboard'),
+                btn('', `data-action="perf-node" data-hostname="${host}"`, 'Performance'),
+                btn('', `data-action="edit-host-hcl" data-hostname="${host}"`, 'Edit HCL'),
+            ];
         }
         if (node.type === 'route' && node.meta) {
-            actions.push(`<button class="btn small" style="width:100%;" data-action="open-route-drawer" data-hostname="${host}" data-idx="${_esc(node.meta.routeIdx)}" data-routetype="${routeType}">🔍 View Details</button>`);
+            primary = btn('primary', `data-action="manage-routes" data-hostname="${host}" data-route="${_esc(_routeParam(node))}"`, 'Manage route');
+            rest = [btn('', `data-action="open-route-drawer" data-hostname="${host}" data-idx="${_esc(node.meta.routeIdx)}" data-routetype="${routeType}"`, 'Quick view')];
         }
         if (node.type === 'backend' && node.meta) {
-            actions.push(`<button class="btn small" style="width:100%;" data-action="open-backend-drawer" data-hostname="${host}" data-routeidx="${_esc(node.meta.routeIdx)}" data-backendidx="${_esc(node.meta.backendIdx)}" data-routetype="${routeType}">🔍 View Details</button>`);
+            primary = btn('primary', `data-action="manage-routes" data-hostname="${host}" data-route="${_esc(_routeParam(node))}" data-tab="backends"`, 'Open in Routes');
+            rest = [btn('', `data-action="open-backend-drawer" data-hostname="${host}" data-routeidx="${_esc(node.meta.routeIdx)}" data-backendidx="${_esc(node.meta.backendIdx)}" data-routetype="${routeType}"`, 'Quick view')];
         }
-        return actions.join('');
+        if (!primary) return '';
+        return `<div class="map-actions">${primary}<div class="map-actions-grid">${rest.join('')}</div></div>`;
     }
 
     function openInfoPanel(node) {
@@ -288,14 +309,21 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         const el = find('#mapSummary');
         if (!el || !graph?.data?.nodes) return;
         const nodes = graph.data.nodes;
-        const counts = { host: 0, route: 0, backend: 0, serverless: 0 };
-        nodes.forEach(n => { if (counts.hasOwnProperty(n.type)) counts[n.type]++; });
-        const parts = [];
-        if (counts.host) parts.push(counts.host + ' host' + (counts.host > 1 ? 's' : ''));
-        if (counts.route) parts.push(counts.route + ' route' + (counts.route > 1 ? 's' : ''));
-        if (counts.backend) parts.push(counts.backend + ' backend' + (counts.backend > 1 ? 's' : ''));
-        if (counts.serverless) parts.push(counts.serverless + ' worker' + (counts.serverless > 1 ? 's' : ''));
-        el.textContent = parts.join(' · ');
+        const c = { host: 0, active: 0, route: 0, backend: 0, down: 0, worker: 0, replay: 0, relay: 0 };
+        nodes.forEach(n => {
+            if (n.meta?.group) return;
+            if (n.type === 'host') { c.host++; if (n.total > 0) c.active++; }
+            if (n.type === 'route') c.route++;
+            if (n.type === 'backend') { c.backend++; if (n.status === 'dead') c.down++; }
+            if (n.type === 'serverless') c[n.kind === 'relay' ? 'relay' : n.kind === 'replay' ? 'replay' : 'worker']++;
+        });
+        const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+        const parts = [`<b>${plural(c.host, 'host')}</b>${c.active < c.host ? ` <span>(${c.active} active)</span>` : ''}`, plural(c.route, 'route'), plural(c.backend, 'backend')];
+        if (c.down) parts.push(`<span style="color:var(--danger);">${c.down} down</span>`);
+        if (c.worker) parts.push(plural(c.worker, 'worker'));
+        if (c.replay) parts.push(plural(c.replay, 'replay'));
+        if (c.relay) parts.push(plural(c.relay, 'relay link'));
+        el.innerHTML = parts.join(' · ');
     }
 
     function _updateLastUpdated() {
@@ -367,12 +395,15 @@ export default async function({ find, on, onUnmount, ready, inject }) {
                 : '';
         };
 
+        // One click selects and fills the side panel, nothing else. Opening
+        // the route drawer or the performance modal on the same click put two
+        // panels (and a modal focus trap) over the map at once. Details open
+        // from the panel's buttons or a double-click.
         graph._onClick = function(d) {
+            if (d.meta?.group === 'idle') { graph.toggleNode(d.id); _reflow(); return; }
             openInfoPanel(d);
-            if (d.type === 'route'   && d.meta) emit('drawer:open-route',   { host: d.meta.hostname, idx: d.meta.routeIdx, type: d.meta.routeType });
-            if (d.type === 'backend' && d.meta) emit('drawer:open-backend', { host: d.meta.hostname, routeIdx: d.meta.routeIdx, backendIdx: d.meta.backendIdx, type: d.meta.routeType });
-            if (d.type === 'host'    && d.meta) emit('perf:open', { hostname: d.meta.hostname });
         };
+        graph._onOpen = function(d) { openDetails(d); };
 
         graph._onRightClick = function(event, d) {
             showNodeContextMenu(event, d);
@@ -415,6 +446,12 @@ export default async function({ find, on, onUnmount, ready, inject }) {
     }
 
     // Info panel action delegation
+    on('[data-action="manage-routes"]', 'click', (e, btn) => {
+        const p = new URLSearchParams({ host: btn.dataset.hostname });
+        if (btn.dataset.route) p.set('route', btn.dataset.route);
+        if (btn.dataset.tab) p.set('tab', btn.dataset.tab);
+        emit('app:navigate', { path: '/routes?' + p.toString() });
+    });
     on('[data-action="focus-node"]',       'click', (e, btn) => window.open('/#/focus?host=' + encodeURIComponent(btn.dataset.hostname), '_blank'));
     on('[data-action="perf-node"]',        'click', (e, btn) => emit('perf:open', { hostname: btn.dataset.hostname }));
     on('[data-action="open-route-drawer"]','click', (e, btn) => emit('drawer:open-route',   { host: btn.dataset.hostname, idx: parseInt(btn.dataset.idx), type: btn.dataset.routetype }));

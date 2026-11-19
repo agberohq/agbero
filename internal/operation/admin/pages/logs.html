@@ -1,100 +1,90 @@
 <div class="page active" style="max-width:100%;">
 
     <div class="logs-toolbar">
-        <!-- Group 1: level filter + tail + search -->
-        <div class="logs-toolbar-left">
-            <div class="filter-chips">
+        <!-- Row 1: filters -->
+        <div class="logs-toolbar-row logs-toolbar-filters">
+            <div class="filter-chips" role="group" aria-label="Filter by level">
                 <span class="chip active" data-level="ALL">ALL</span>
                 <span class="chip" data-level="INFO">INFO</span>
                 <span class="chip" data-level="WARN">WARN</span>
                 <span class="chip" data-level="ERROR">ERROR</span>
+                <span class="chip" data-level="DEBUG">DEBUG</span>
             </div>
             <span class="divider-v hide-mobile"></span>
-            <select id="logsTailSelect" style="width:auto;margin:0;">
+            <select id="logsTailSelect" class="logs-select" aria-label="Number of entries">
                 <option value="50">Last 50</option>
                 <option value="100" selected>Last 100</option>
                 <option value="250">Last 250</option>
                 <option value="500">Last 500</option>
                 <option value="1000">Last 1000</option>
             </select>
-            <span class="divider-v hide-mobile"></span>
-            <!-- Duration filter -->
-            <select id="logsDurationSelect" style="width:auto;margin:0;font-size:11px;">
+            <select id="logsDurationSelect" class="logs-select" aria-label="Time range">
                 <option value="0" selected>All time</option>
                 <option value="300">Last 5 min</option>
                 <option value="900">Last 15 min</option>
                 <option value="3600">Last 1 hour</option>
             </select>
-            <span class="divider-v hide-mobile"></span>
-            <select id="logsHostFilter" style="width:auto;margin:0;font-size:11px;">
+            <select id="logsHostFilter" class="logs-select" aria-label="Filter by host">
                 <option value="">All hosts</option>
             </select>
-            <span class="divider-v hide-mobile"></span>
-            <div style="position:relative;">
-                <input type="text" id="logsSearch" placeholder="Search logs…"
-                       class="search-input" style="width:160px;height:var(--btn-h-sm);padding:0 26px 0 8px;font-size:12px;box-sizing:border-box;"
-                       autocomplete="off" spellcheck="false">
-                <button id="logsSearchClear" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-mute);font-size:12px;padding:0;line-height:1;display:none;">✕</button>
+            <div class="logs-search">
+                <input type="text" id="logsSearch" placeholder="Search logs…" aria-label="Search logs"
+                       class="search-input" autocomplete="off" spellcheck="false">
+                <button id="logsSearchClear" aria-label="Clear search">✕</button>
             </div>
         </div>
 
-        <!-- Group 2: icon action buttons -->
-        <div class="logs-toolbar-right">
-            <!-- Log count summary -->
-            <span id="logsSummary" class="logs-summary" style="font-size:11px;color:var(--text-mute);font-family:var(--font-mono);white-space:nowrap;"></span>
-            <span class="divider-v hide-mobile"></span>
-            <!-- Follow mode toggle -->
-            <button class="btn icon-btn" id="logsFollowBtn" title="Auto-scroll to new entries">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="17 1 21 5 17 9"/>
-                    <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
-                    <polyline points="7 23 3 19 7 15"/>
-                    <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
-                </svg>
-            </button>
-            <!-- Expand all: maximize / unfold -->
-            <button class="btn icon-btn" id="logsExpandAllBtn" title="Expand all JSON payloads">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="15 3 21 3 21 9"/>
-                    <polyline points="9 21 3 21 3 15"/>
-                    <line x1="21" y1="3" x2="14" y2="10"/>
-                    <line x1="3" y1="21" x2="10" y2="14"/>
-                </svg>
-            </button>
-            <!-- Collapse all: minimize / fold -->
-            <button class="btn icon-btn" id="logsCollapseAllBtn" title="Collapse all JSON payloads">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="4 14 10 14 10 20"/>
-                    <polyline points="20 10 14 10 14 4"/>
-                    <line x1="10" y1="14" x2="21" y2="3"/>
-                    <line x1="3" y1="21" x2="14" y2="10"/>
-                </svg>
-            </button>
-            <span class="divider-v hide-mobile"></span>
-            <!-- Export / download -->
-            <button class="btn icon-btn" id="logsExportBtn" title="Export as JSON (jq-compatible)">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                    <polyline points="7 10 12 15 17 10"/>
-                    <line x1="12" y1="15" x2="12" y2="3"/>
-                </svg>
-            </button>
-            <!-- Pause / Resume — SVG swaps on click -->
-            <button class="btn icon-btn" id="logsPauseBtn" title="Pause live updates">
-                <svg id="logsPauseIcon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                    <rect x="6" y="4" width="4" height="16"/>
-                    <rect x="14" y="4" width="4" height="16"/>
-                </svg>
-            </button>
-            <!-- Clear / trash -->
-            <button class="btn icon-btn" id="logsClearBtn" title="Clear log view">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="3 6 5 6 21 6"/>
-                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-                    <path d="M10 11v6M14 11v6"/>
-                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
-                </svg>
-            </button>
+        <!-- Row 2: status + actions -->
+        <div class="logs-toolbar-row logs-toolbar-footer">
+            <span id="logsSummary" class="logs-summary"></span>
+            <div class="logs-actions">
+                <button class="btn icon-btn" id="logsFollowBtn" title="Auto-scroll to new entries" aria-label="Auto-scroll to new entries">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="17 1 21 5 17 9"/>
+                        <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                        <polyline points="7 23 3 19 7 15"/>
+                        <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                </button>
+                <button class="btn icon-btn" id="logsExpandAllBtn" title="Expand all JSON payloads" aria-label="Expand all JSON payloads">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="15 3 21 3 21 9"/>
+                        <polyline points="9 21 3 21 3 15"/>
+                        <line x1="21" y1="3" x2="14" y2="10"/>
+                        <line x1="3" y1="21" x2="10" y2="14"/>
+                    </svg>
+                </button>
+                <button class="btn icon-btn" id="logsCollapseAllBtn" title="Collapse all JSON payloads" aria-label="Collapse all JSON payloads">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="4 14 10 14 10 20"/>
+                        <polyline points="20 10 14 10 14 4"/>
+                        <line x1="10" y1="14" x2="21" y2="3"/>
+                        <line x1="3" y1="21" x2="14" y2="10"/>
+                    </svg>
+                </button>
+                <span class="divider-v hide-mobile"></span>
+                <button class="btn icon-btn" id="logsExportBtn" title="Export as JSON (jq-compatible)" aria-label="Export as JSON">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="7 10 12 15 17 10"/>
+                        <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                </button>
+                <button class="btn icon-btn" id="logsPauseBtn" title="Pause live updates" aria-label="Pause live updates">
+                    <svg id="logsPauseIcon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                        <rect x="6" y="4" width="4" height="16"/>
+                        <rect x="14" y="4" width="4" height="16"/>
+                    </svg>
+                </button>
+                <button class="btn icon-btn" id="logsClearBtn" title="Clear log view" aria-label="Clear log view">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="3 6 5 6 21 6"/>
+                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                        <path d="M10 11v6M14 11v6"/>
+                        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+                    </svg>
+                </button>
+            </div>
         </div>
     </div>
 

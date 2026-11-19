@@ -15,6 +15,16 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     let followMode = true;  // auto-scroll to new entries by default
     let durationFilter = 0; // 0 = all time, seconds otherwise
 
+    // Loggers write levels as info/INFO/warning/err/fatal…; one spelling is
+    // needed for the filter chips, counts and colours to line up.
+    function normLevel(v) {
+        const s = String(v || 'INFO').toUpperCase();
+        if (s.startsWith('WARN')) return 'WARN';
+        if (s === 'ERR' || s.startsWith('ERROR') || s === 'FATAL' || s === 'PANIC' || s === 'CRIT' || s === 'CRITICAL') return 'ERROR';
+        if (s.startsWith('DEBUG') || s === 'TRACE') return 'DEBUG';
+        return 'INFO';
+    }
+
     function parseEntry(l) {
         let lvl = 'INFO', msg = '', ts = '', fields = {};
         if (typeof l === 'string') {
@@ -34,6 +44,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (fields.status)   { full += ` [${fields.status}]`; delete fields.status; }
         if (fields.duration) { full += ` (${(fields.duration / 1e6).toFixed(2)}ms)`; delete fields.duration; }
         delete fields.ip; delete fields.remote; delete fields.client_ip;
+        lvl = normLevel(lvl);
         return { lvl, ts, full, fields, ip, host };
     }
 
@@ -116,15 +127,25 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     function _updateSummary(filtered, totalLogs) {
         const el = find('#logsSummary');
         if (!el) return;
-        const counts = { INFO: 0, WARN: 0, ERROR: 0 };
+        const counts = { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 };
         filtered.forEach(l => {
             const { lvl } = parseEntry(l);
             if (counts[lvl] !== undefined) counts[lvl]++;
+        });
+        // Chips carry the count for their level across everything loaded, so
+        // a level with entries is visible before it is selected.
+        const all = { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 };
+        logs.forEach(l => { const { lvl } = parseEntry(l); if (all[lvl] !== undefined) all[lvl]++; });
+        findAll('.chip[data-level]').forEach(chip => {
+            const lv = chip.dataset.level;
+            chip.textContent = lv === 'ALL' ? `ALL ${logs.length}` : `${lv} ${all[lv] ?? 0}`;
+            chip.style.display = lv === 'DEBUG' && !all.DEBUG ? 'none' : '';
         });
         const parts = [`Showing ${filtered.length} of ${totalLogs}`];
         if (counts.ERROR > 0) parts.push(`<span style="color:var(--danger);">${counts.ERROR} ERROR</span>`);
         if (counts.WARN > 0) parts.push(`<span style="color:var(--warning);">${counts.WARN} WARN</span>`);
         parts.push(`<span style="color:var(--text-mute);">${counts.INFO} INFO</span>`);
+        if (counts.DEBUG > 0) parts.push(`<span style="color:var(--text-mute);">${counts.DEBUG} DEBUG</span>`);
         el.innerHTML = parts.join(' · ');
     }
 

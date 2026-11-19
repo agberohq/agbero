@@ -1,10 +1,52 @@
 <div class="page full-width-page active" style="min-height:70vh;display:flex;flex-direction:column;">
+    <style>
+        .map-head { display:flex; align-items:baseline; justify-content:space-between; gap:16px; flex-wrap:wrap; padding:20px 24px 10px; margin-bottom:0; }
+        .map-head-title { display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; min-width:0; }
+        .map-head h2 { margin:0; font-size:18px; letter-spacing:-.02em; }
+        @media (max-width:768px) { .map-head { padding:14px 16px 8px; } }
+        .map-head .graph-summary { font-size:12px; color:var(--text-mute); }
+        .map-head .graph-summary b { color:var(--text-main); font-weight:600; }
+        .map-actions { display:flex; flex-direction:column; gap:6px; }
+        .map-actions > .btn { width:100%; justify-content:center; }
+        .map-actions-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+        .map-actions-grid .btn { width:100%; justify-content:center; }
+    </style>
+    <div class="map-head">
+        <div class="map-head-title">
+            <h2>Map</h2>
+            <span class="graph-summary" id="mapSummary"></span>
+        </div>
+        <span class="graph-last-updated" id="mapLastUpdated" style="font-size:10px;color:var(--text-mute);white-space:nowrap;"></span>
+    </div>
     <div class="graph-toolbar">
-        <div class="graph-toolbar-row">
+        <div class="graph-toolbar-row map-toolbar-main">
             <div class="graph-tabs" id="mapViewTabs" role="tablist" aria-label="Map view">
                 <button type="button" role="tab" data-view="force" class="active" aria-selected="true">Normal</button>
                 <button type="button" role="tab" data-view="topology" aria-selected="false">Topology &amp; Nodes</button>
             </div>
+
+            <div class="map-toolbar-group">
+                <div style="position:relative;">
+                    <input type="text" id="mapSearch" class="search-input"
+                           placeholder="Search nodes…" aria-label="Search nodes"
+                           style="width:180px;height:var(--btn-h-sm);padding:0 26px 0 8px;font-size:12px;box-sizing:border-box;"
+                           autocomplete="off" spellcheck="false">
+                    <button id="mapSearchClear" aria-label="Clear search" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-mute);font-size:12px;padding:0;line-height:1;display:none;">✕</button>
+                </div>
+                <label class="graph-toggle" title="Show only unhealthy nodes">
+                    <input type="checkbox" id="mapHealthFilter"> Unhealthy
+                </label>
+            </div>
+
+            <div class="map-toolbar-actions">
+                <button class="btn small" id="mapExportBtn" title="Export as SVG">⤓ Export</button>
+                <button class="btn small" id="mapResetPrefsBtn" title="Reset preferences to defaults">↺ Defaults</button>
+                <button class="btn small" id="resetZoomBtn" title="Reset view">⊙ Reset view</button>
+                <button class="btn small" id="mapPauseBtn" title="Toggle live updates">▶ Resume</button>
+            </div>
+        </div>
+
+        <div class="map-legend-row">
             <div class="graph-legend">
                 <span class="legend-item" data-type="root"><span class="dot root"></span> Agbero</span>
                 <span class="legend-item" data-type="host"><span class="dot host"></span> Host</span>
@@ -18,28 +60,10 @@
                 <span class="legend-item" data-status="dead"><span class="dot down"></span> Down</span>
                 <span class="legend-item" data-status="degraded"><span class="dot warn"></span> Degraded</span>
             </div>
-            <span class="graph-summary" id="mapSummary" style="font-size:11px;color:var(--text-mute);white-space:nowrap;"></span>
-            <div class="graph-actions">
-                <div style="position:relative;">
-                    <input type="text" id="mapSearch" class="search-input"
-                           placeholder="Search nodes…"
-                           style="width:160px;height:var(--btn-h-sm);padding:0 26px 0 8px;font-size:12px;box-sizing:border-box;"
-                           autocomplete="off" spellcheck="false">
-                    <button id="mapSearchClear" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-mute);font-size:12px;padding:0;line-height:1;display:none;">✕</button>
-                </div>
-                <label class="graph-toggle" title="Show only unhealthy nodes">
-                    <input type="checkbox" id="mapHealthFilter"> Unhealthy
-                </label>
-                <button class="btn small" id="mapExportBtn" title="Export as SVG">⤓ Export</button>
-                <button class="btn small" id="mapResetPrefsBtn" title="Reset preferences to defaults" style="font-size:10px;">↺</button>
-                <button class="btn small" id="resetZoomBtn" title="Reset view">⊙ Reset</button>
-                <button class="btn small" id="mapPauseBtn">▶ Resume</button>
-                <span class="graph-last-updated" id="mapLastUpdated" style="font-size:10px;color:var(--text-mute);white-space:nowrap;"></span>
-            </div>
         </div>
 
         <!-- Topology-only controls -->
-        <div class="graph-toolbar-row" id="topologyControls" style="display:none;">
+        <div class="graph-toolbar-row map-topology-row" id="topologyControls" style="display:none;">
             <div class="graph-seg" id="mapDensity" role="group" aria-label="Information density">
                 <button type="button" data-density="compact"  aria-pressed="false" title="Nodes and health only">Compact</button>
                 <button type="button" data-density="detailed" aria-pressed="true"  title="Node metrics and connection flow">Detailed</button>
@@ -53,13 +77,13 @@
                 <input type="checkbox" id="mapAnimate" checked> Traffic
             </label>
             <span class="graph-divider"></span>
-            <button class="btn small" id="mapCollapseBtn" title="Collapse every host">⊟ Collapse</button>
-            <button class="btn small" id="mapExpandBtn"   title="Expand every host">⊞ Expand</button>
+            <button class="btn small" id="mapCollapseBtn" title="Collapse every host">⊟ Collapse all</button>
+            <button class="btn small" id="mapExpandBtn"   title="Expand every host">⊞ Expand all</button>
             <span class="graph-divider"></span>
             <div class="graph-zoom" role="group" aria-label="Zoom">
-                <button type="button" class="btn small" id="mapZoomOut" title="Zoom out">−</button>
+                <button type="button" class="btn small" id="mapZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
                 <span class="graph-zoom-pct" id="mapZoomPct">100%</span>
-                <button type="button" class="btn small" id="mapZoomIn"  title="Zoom in">+</button>
+                <button type="button" class="btn small" id="mapZoomIn"  aria-label="Zoom in"  title="Zoom in">+</button>
             </div>
             <button type="button" class="btn small" id="mapFitBtn" title="Fit topology">Fit</button>
             <button type="button" class="btn small" id="mapBusyBtn" title="Zoom to the busiest hosts and routes">Busiest</button>
@@ -88,9 +112,10 @@
                 <button id="mapInfoClose" class="btn small" style="padding:0;width:24px;height:24px;flex-shrink:0;">✕</button>
             </div>
             <div id="mapInfoBody" style="padding:14px 16px;font-size:12px;"></div>
-            <div id="mapInfoActions" style="padding:0 16px 16px;display:flex;flex-direction:column;gap:6px;"></div>
-            <div style="padding:8px 16px;border-top:1px solid var(--border);">
-                <button class="btn small" id="mapFitSelection" style="width:100%;">⊡ Fit to Selection</button>
+            <div id="mapInfoActions" style="padding:0 16px 14px;"></div>
+            <div style="padding:10px 16px;border-top:1px solid var(--border);">
+                <button class="btn small" id="mapFitSelection" style="width:100%;justify-content:center;">Zoom to selection</button>
+                <div style="font-size:10px;color:var(--text-mute);margin-top:6px;text-align:center;">Double-click a node to open its details</div>
             </div>
         </div>
     </div>

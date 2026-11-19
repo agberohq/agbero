@@ -967,6 +967,11 @@
                 self.select(node.id);
                 if (typeof self._onClick === 'function') self._onClick(g.__node);
             });
+            g.addEventListener('dblclick', function (ev) {
+                if (ev.target.closest && ev.target.closest('.gnode-toggle')) return;
+                ev.preventDefault();
+                if (typeof self._onOpen === 'function') self._onOpen(g.__node);
+            });
             g.addEventListener('keydown', function (ev) {
                 if (ev.key !== 'Enter' && ev.key !== ' ') return;
                 ev.preventDefault();
