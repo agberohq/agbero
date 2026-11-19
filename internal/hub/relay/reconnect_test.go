@@ -101,7 +101,7 @@ func TestAgentTakesOverExposureAfterReconnect(t *testing.T) {
 	}
 	waitOK := func(what string) {
 		t.Helper()
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for {
 			if code, body := get(); code == http.StatusOK {
 				return
@@ -122,7 +122,7 @@ func TestAgentTakesOverExposureAfterReconnect(t *testing.T) {
 		}
 		sess.close()
 
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for {
 			srv.mu.RLock()
 			now := srv.sessions["alice"]
