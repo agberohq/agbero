@@ -431,3 +431,108 @@ func TestManager_Prune(t *testing.T) {
 		t.Error("expected 'remove' to be pruned")
 	}
 }
+
+// A cook registered while the Keeper was locked holds an empty password. Once
+// the secret resolves, Register must treat the auth as changed and reload;
+// comparing only the config references would keep the stale cook forever.
+func TestCookAuthUnchangedResolvesSecrets(t *testing.T) {
+	expect.SetStoreLookup(func(string) (string, error) { return "resolved", nil })
+	t.Cleanup(func() { expect.SetStoreLookup(nil) })
+
+	cfg := alaye.Git{Auth: alaye.GitAuth{Password: expect.NewValue("ss://egungun/deploy/chef")}}
+	if cookAuthUnchanged(&Cook{config: Config{Auth: AuthConfig{Password: ""}}}, cfg) {
+		t.Fatal("cook with an unresolved secret must be re-registered")
+	}
+	if !cookAuthUnchanged(&Cook{config: Config{Auth: AuthConfig{Password: "resolved"}}}, cfg) {
+		t.Fatal("cook with the resolved secret must be reused")
+	}
+}
+
+// Gitea and Gogs send a bare hex SHA-256 digest, not GitHub's "sha256=" form.
+func TestManager_PushMode_Webhook_GiteaSignature(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	setupTestRepo(t, upstream)
+
+	mgr := testManager(t)
+	const secret = "gitea-secret"
+	cfg := alaye.Git{
+		Enabled: expect.Active,
+		ID:      "gitea-push",
+		URL:     upstream,
+		Branch:  "master",
+		Secret:  expect.Value(secret),
+		Mode:    def.GitModePush,
+	}
+	if err := mgr.Register("gitea-push", cfg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPath(t, mgr, "gitea-push")
+
+	body, _ := json.Marshal(WebhookPayload{Ref: "refs/heads/master", After: "abc123"})
+	req := webhookRequest(t, body, "") // deliberately no GitHub signature
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	req.Header.Set("X-Gitea-Signature", hex.EncodeToString(mac.Sum(nil)))
+
+	w := httptest.NewRecorder()
+	mgr.HandleWebhook(w, req, "gitea-push")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestManager_PushMode_Webhook_MissingSignature(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	setupTestRepo(t, upstream)
+
+	mgr := testManager(t)
+	cfg := alaye.Git{
+		Enabled: expect.Active,
+		ID:      "no-sig",
+		URL:     upstream,
+		Branch:  "master",
+		Secret:  expect.Value("required-secret"),
+		Mode:    def.GitModePush,
+	}
+	if err := mgr.Register("no-sig", cfg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPath(t, mgr, "no-sig")
+
+	body, _ := json.Marshal(WebhookPayload{Ref: "refs/heads/master"})
+	w := httptest.NewRecorder()
+	mgr.HandleWebhook(w, webhookRequest(t, body, ""), "no-sig")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing signature, got %d", w.Code)
+	}
+}
+
+func TestManager_PushMode_Webhook_GitLabToken(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	setupTestRepo(t, upstream)
+
+	mgr := testManager(t)
+	const secret = "gitlab-secret"
+	cfg := alaye.Git{
+		Enabled: expect.Active,
+		ID:      "gitlab-push",
+		URL:     upstream,
+		Branch:  "master",
+		Secret:  expect.Value(secret),
+		Mode:    def.GitModePush,
+	}
+	if err := mgr.Register("gitlab-push", cfg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	waitForPath(t, mgr, "gitlab-push")
+
+	body, _ := json.Marshal(WebhookPayload{Ref: "refs/heads/master"})
+	req := webhookRequest(t, body, "")
+	req.Header.Set("X-Gitlab-Token", secret)
+
+	w := httptest.NewRecorder()
+	mgr.HandleWebhook(w, req, "gitlab-push")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+}
