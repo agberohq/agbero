@@ -26,6 +26,7 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
     const ta         = find('#wzReviewEditor');
     const errBox     = find('#submitErrorBox');
     const submitBtn  = find('#wzSubmitBtn');
+    if (wizard.draftGet('_edit') && submitBtn) submitBtn.textContent = 'Save changes';
     const formatBtn  = find('#wzFormatBtn');
 
     let _config      = null;   // JSON config object
@@ -162,7 +163,8 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
         if (_submitting) return;
         _submitting = true;
         _clearError();
-        btn.disabled = true; btn.textContent = 'Creating…';
+        const editing = wizard.draftGet('_edit');
+        btn.disabled = true; btn.textContent = editing ? 'Saving…' : 'Creating…';
 
         try {
             const domain = (wizard.draftGet('domain') || '').trim().toLowerCase();
@@ -173,13 +175,13 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
 
             let result;
             if (_mode === 'hcl') {
-                result = await api.addHostHCL(raw, domain);
+                result = editing ? await api.updateHostHCL(domain, raw) : await api.addHostHCL(raw, domain);
             } else {
                 _json = raw;
                 let config;
                 try { config = JSON.parse(raw); }
                 catch (e) { throw new Error('Invalid JSON: ' + e.message); }
-                result = await api.addHost(domain, config);
+                result = editing ? await api.updateHost(domain, config) : await api.addHost(domain, config);
             }
 
             // oja returns the 4xx body instead of throwing, so success has to be
@@ -187,11 +189,11 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
             // reported as "created successfully" and the host silently vanished.
             if (!api.hostOpOK(result)) throw new Error(api.hostOpError(result, 'Failed to create host'));
 
-            notify.show(domain + ' created successfully', 'success');
+            notify.show(domain + (editing ? ' saved' : ' created successfully'), 'success');
             emit('wizard:submit-success', { domain });
         } catch (err) {
             _submitting = false;
-            btn.disabled = false; btn.textContent = 'Create Host';
+            btn.disabled = false; btn.textContent = editing ? 'Save changes' : 'Create Host';
             emit('wizard:submit-error', {});
             _showError(err.message || 'Failed to create host — check your configuration');
         }

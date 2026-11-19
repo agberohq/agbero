@@ -3,6 +3,8 @@
  */
 import { emit, listen, ui, clipboard, notify, pagination, Search, countdown } from '../../lib/oja.full.esm.js';
 import { ROUTE_PROTOCOLS } from '../../js/constants.js';
+import { formEditCheck } from '../../js/host-draft.js';
+import { draftClear, draftMerge } from '../add-host/draft-store.js';
 
 export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     const { store, api, utils, oja } = inject('app');
@@ -148,6 +150,24 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
             emit('app:navigate', { path: '/routes?host=' + encodeURIComponent(h) + '&tab=access' });
         }});
         if (!protected_) {
+            items.push({ label: 'Edit in form', icon: '📝', action: async () => {
+                    ui.btn.loading(btn, '…');
+                    const cfg = await api.fetchConfig();
+                    const host = cfg?.hosts?.[h];
+                    const check = host ? await formEditCheck(api, inject('app').hostBuilder.buildHostConfig, h, host) : { ok: false, reason: 'host not found' };
+                    ui.btn.reset(btn);
+                    if (check.ok) {
+                        draftClear();
+                        draftMerge({ ...check.draft, _edit: h, _step: 1 });
+                        emit('app:navigate', { path: '/add-host' });
+                        return;
+                    }
+                    // The form would drop something: say what, and edit the HCL instead.
+                    const lines = (check.diff || []).slice(0, 4).join('  ·  ');
+                    notify.warn(`${h} can't be edited in the form: ${check.reason}${lines ? ' (' + lines + ')' : ''}. Opening HCL.`, { duration: 9000 });
+                    const hcl = await api.getHostHCL(h);
+                    if (hcl) emit('host:open-edit-hcl', { domain: h, hcl });
+                }});
             items.push({ label: 'Edit HCL', icon: '✏️', action: async () => {
                     ui.btn.loading(btn, '…');
                     const hcl = await api.getHostHCL(h);

@@ -44,6 +44,7 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
     if(protectedTristate&&d.host_protected){protectedTristate.querySelectorAll('.wz-ts-opt').forEach(btn=>btn.classList.toggle('active',btn.dataset.val===d.host_protected));}
     _applyTLSVisibility();
 
+    if(d._edit&&domainInput){domainInput.readOnly=true;domainInput.title='The domain cannot change while editing; create a new host instead.';}
     let _domainDebounce=null;
     domainInput?.addEventListener('input',()=>{
         const val=(domainInput.value||'').trim().toLowerCase();
@@ -107,6 +108,7 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
     emit('wizard:set-validate',{validate:()=>{
         const relayErr=_validateRelay();
         if(relayErr)return relayErr;
+        if(wizard.draftGet('host_type')==='relay'&&wizard.draftGet('relay_mode')!=='server')return{msg:'A relay host needs “Serve a relay on this host” in the Relay section',field:'wzRelayServerToken'};
         const dom=(wizard.draftGet('domain')||'').trim();
         if(!dom)return{msg:'Domain is required',field:'wzDomainInput'};
         if(dom.includes('://'))return{msg:'Domain must not include a protocol prefix',field:'wzDomainInput'};

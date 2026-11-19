@@ -80,7 +80,7 @@ export function buildHostConfig(data) {
     const routesInput = data.routes;
     if (Array.isArray(routesInput) && routesInput.length > 0) {
         host.routes = routesInput.map(r => buildRoute(r, data.host_type));
-    } else if (data.host_type !== 'tcp') {
+    } else if (data.host_type !== 'tcp' && data.host_type !== 'relay') {
         host.routes = [buildLegacyRoute(data)];
     }
 
