@@ -27,6 +27,16 @@ export default async function({ find, findAll, on, ready, inject, props, contain
     const embedded = !!props?.embedded;
     if (embedded) container?.querySelector('.route-auth-page')?.classList.add('route-auth-embedded');
     const params = new URLSearchParams((window.location.hash.replace(/^#/, '').split('?')[1] || ''));
+    if (!embedded) {
+        // Route auth is per route and lives in Routes → Access. Bookmarks and
+        // links to #/intercept?host=…&route=… land there.
+        const p = new URLSearchParams({ tab: 'access' });
+        if (params.get('host')) p.set('host', params.get('host'));
+        if (params.get('route')) p.set('route', params.get('route'));
+        oja.emit('app:navigate', { path: '/routes?' + p.toString() });
+        ready();
+        return;
+    }
     const state = {
         host:  (embedded ? props.host : params.get('host')) || '',
         route: (embedded ? props.route : params.get('route')) || '',

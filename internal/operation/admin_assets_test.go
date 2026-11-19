@@ -201,8 +201,12 @@ func TestInterceptPageAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(shell), "path: '/intercept'") {
-		t.Error("intercept page is not in the admin navigation")
+	// Route auth is per route: it lives in Routes → Access, not in the nav.
+	if strings.Contains(string(shell), "path: '/intercept'") {
+		t.Error("intercept is still a standalone page in the admin navigation")
+	}
+	if !strings.Contains(string(js), "path: '/routes?'") {
+		t.Error("old #/intercept links do not redirect to the route manager")
 	}
 
 	main, err := fs.ReadFile(adminFS, "admin/js/main.js")

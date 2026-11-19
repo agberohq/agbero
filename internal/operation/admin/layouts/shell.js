@@ -34,8 +34,6 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
             icon: '<polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>' },
         { path: '/routes',   label: 'Routes',       primary: false,
             icon: '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="12" r="2"/><path d="M8 6h3a3 3 0 013 3v0a3 3 0 003 3"/><path d="M8 18h3a3 3 0 003-3v0a3 3 0 013-3"/>' },
-        { path: '/intercept', label: 'Intercept',   primary: false,
-            icon: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="11" r="2"/><path d="M12 13v4"/>' },
         { path: '/firewall', label: 'Firewall',     primary: false,
             icon: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>' },
         { path: '/relay',    label: 'Relay',        primary: false,
