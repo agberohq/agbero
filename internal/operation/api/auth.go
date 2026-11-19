@@ -42,6 +42,9 @@ func AuthHandler(s *Shared, r chi.Router) {
 		r.Post("/{domain}/users", a.addUser)
 		r.Put("/{domain}/users", a.resetUser)
 		r.Delete("/{domain}/users", a.deleteUser)
+		// Relay client blocks share this handler's file lock and validation.
+		r.Put("/{domain}/relay/agent", a.relayAgent)
+		r.Put("/{domain}/relay/expose", a.relayExpose)
 	})
 }
 

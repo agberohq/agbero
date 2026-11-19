@@ -21,7 +21,8 @@ import {
     fetchLogs, uploadCert, deleteCert,
     keeperStatus, keeperUnlock, keeperLock, keeperList, keeperGet,
     keeperSet, keeperSetFile, keeperDelete,
-    setupTOTP, fetchTelemetry, broadcastClusterRoute,
+    setupTOTP, fetchTelemetry, fetchBackendTelemetry, broadcastClusterRoute,
+    fetchCacheStats, purgeCacheTag, clearCache, setRelayAgent, setRelayExpose,
     parseCertificates as _parseCertificates,
 } from './api.js';
 import {
@@ -135,7 +136,8 @@ async function bootstrapApp() {
             broadcastClusterRoute,
             keeperStatus, keeperUnlock, keeperLock, keeperList,
             keeperGet, keeperSet, keeperSetFile, keeperDelete,
-            setupTOTP, fetchTelemetry, logout,
+            setupTOTP, fetchTelemetry, fetchBackendTelemetry, logout,
+            fetchCacheStats, purgeCacheTag, clearCache, setRelayAgent, setRelayExpose,
             fetchMCPStatus, createMCPToken, revokeMCPToken, fetchMCPAudit, createMCPHost, deleteMCPHost,
             parseCertificates: _parseCertificates,
         },

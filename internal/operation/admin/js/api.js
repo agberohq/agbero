@@ -326,6 +326,11 @@ export async function fetchBackendTelemetry(host, route, backend, range) {
     const qs = new URLSearchParams({ host, route, backend, range });
     return _safe(() => getApi().get(`/api/v1/telemetry/backend?${qs.toString()}`));
 }
+// Relay client blocks, edited in place  /api/v1/auth/{domain}/relay/*
+// Secrets are write-only: send enroll/token only when the operator typed one.
+export async function setRelayAgent(domain, body)  { return _safe(() => getApi().put(`/api/v1/auth/${encodeURIComponent(domain)}/relay/agent`, body)); }
+export async function setRelayExpose(domain, body) { return _safe(() => getApi().put(`/api/v1/auth/${encodeURIComponent(domain)}/relay/expose`, body)); }
+
 // Cache  /api/v1/cache
 export async function fetchCacheStats()   { return _safe(() => getApi().get('/api/v1/cache/stats')); }
 export async function purgeCacheTag(tag)  { return _safe(() => getApi().delete('/api/v1/cache/purge?tag=' + encodeURIComponent(tag))); }

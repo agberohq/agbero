@@ -37,6 +37,11 @@
         .rm-actions { display:flex; gap:8px; flex-wrap:wrap; }
         .rm-hcl { font-family:var(--font-mono); font-size:12px; line-height:1.55; white-space:pre; overflow:auto; max-height:65vh; margin:0; }
         .rm-chart { height:220px; }
+        .rm-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:8px 12px; align-items:end; }
+        .rm-form label { display:flex; flex-direction:column; gap:3px; font-size:11px; color:var(--text-mute); }
+        .rm-form label.rm-check { flex-direction:row; align-items:center; gap:6px; color:var(--text-main); min-height:32px; }
+        .rm-form-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:10px; }
+        .rm-note { font-size:11px; color:var(--text-mute); margin:6px 0 0; line-height:1.5; }
         @media (max-width:900px) { .rm-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
     </style>
 
@@ -58,6 +63,7 @@
         <button class="rm-tab active" data-rm-tab="overview">Overview</button>
         <button class="rm-tab" data-rm-tab="backends">Backends <span class="rm-count" id="rmBeCount"></span></button>
         <button class="rm-tab" data-rm-tab="access">Access</button>
+        <button class="rm-tab" data-rm-tab="relay">Relay</button>
         <button class="rm-tab" data-rm-tab="policy">Traffic policy</button>
         <button class="rm-tab" data-rm-tab="cache">Cache</button>
         <button class="rm-tab" data-rm-tab="hcl">HCL</button>
@@ -65,21 +71,25 @@
 
     <section class="rm-panel active" data-rm-panel="overview"><div id="rmOverview"></div></section>
     <section class="rm-panel" data-rm-panel="backends">
-        <div class="rm-box" style="margin-bottom:12px;overflow:auto;">
-            <table class="rm-table" id="rmBeTable"><thead><tr><th>Backend</th><th>State</th><th>Weight</th><th>Requests</th><th>Failures</th><th>p50</th><th>p99</th><th>In-flight</th></tr></thead><tbody></tbody></table>
-        </div>
-        <div class="rm-box">
-            <h3><span id="rmBeChartTitle">Backend history</span>
-                <select id="rmBeRange" class="wz-input" style="max-width:110px;"><option value="30m">30m</option><option value="1h" selected>1h</option><option value="6h">6h</option><option value="24h">24h</option></select></h3>
+        <div class="rm-box" style="margin-bottom:12px;">
+            <h3><span id="rmBeChartTitle">Requests / sec</span>
+                <select id="rmBeRange" class="wz-input" style="max-width:130px;">
+                    <option value="live" selected>Live</option><option value="30m">Stored 30m</option><option value="1h">Stored 1h</option><option value="6h">Stored 6h</option><option value="24h">Stored 24h</option>
+                </select></h3>
             <div class="rm-chart" id="rmBeChart"></div>
+            <div class="rm-sub" id="rmBeChartNote" style="margin-top:6px;"></div>
+        </div>
+        <div class="rm-box" style="overflow:auto;">
+            <table class="rm-table" id="rmBeTable"><thead><tr><th>Backend</th><th>State</th><th>Weight</th><th>Req/s</th><th>Requests</th><th>Failures</th><th>p50</th><th>p99</th><th>In-flight</th></tr></thead><tbody></tbody></table>
         </div>
     </section>
     <section class="rm-panel" data-rm-panel="access"><div id="rmAccess"></div></section>
+    <section class="rm-panel" data-rm-panel="relay"><div id="rmRelay"></div></section>
     <section class="rm-panel" data-rm-panel="policy"><div id="rmPolicy"></div></section>
     <section class="rm-panel" data-rm-panel="cache"><div id="rmCache"></div></section>
     <section class="rm-panel" data-rm-panel="hcl">
         <div class="rm-box">
-            <h3><span>Route block</span><span class="rm-actions"><button class="btn small" id="rmCopyHcl">Copy</button><button class="btn small" id="rmEditHcl2">Edit host HCL</button></span></h3>
+            <h3><span>Route block</span><span class="rm-actions"><button class="btn small" id="rmFormatHcl" title="Re-indent and align">Format</button><button class="btn small" id="rmCopyHcl">Copy</button><button class="btn small" id="rmEditHcl2">Edit host HCL</button></span></h3>
             <pre class="rm-hcl" id="rmHcl">Loading…</pre>
         </div>
     </section>
