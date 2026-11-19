@@ -24,6 +24,12 @@ import { listen, emit, on, clipboard, notify, query, modal, countdown } from '..
 import { store } from './store.js';
 import { fmtNum, formatBytes, getHostHCL } from './api.js';
 import { isOn } from './utils.js';
+import { formatHCL, highlightHCL, injectHCSS } from './hcl.js';
+
+// Escape user/config values before interpolating them into drawer HTML.
+const _e = (v) => String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // Drawer open / close
 // All opens/closes through Oja modal so the stack stays consistent and
@@ -59,6 +65,24 @@ on('[data-action="perf-node"]', 'click', (e, btn) => {
     emit('perf:open', { hostname: btn.dataset.hostname });
 });
 
+// Drawer header actions (wired once; target comes from data attributes)
+
+document.addEventListener('click', async (ev) => {
+    const btn = ev.target?.closest?.('#drawerEditBtn, #drawerManageBtn');
+    if (!btn) return;
+    const host = btn.dataset.host, route = btn.dataset.route;
+    if (!host) return;
+    closeDrawer('backendDrawer');
+    closeDrawer('routeDrawer');
+    if (btn.id === 'drawerManageBtn') {
+        emit('app:navigate', { path: '/routes?host=' + encodeURIComponent(host) + '&route=' + encodeURIComponent(route || '/') });
+        return;
+    }
+    const hcl = await getHostHCL(host);
+    if (hcl) emit('host:open-edit-hcl', { domain: host, hcl });
+    else notify.show('Could not load HCL for ' + host, 'error');
+});
+
 // Listen for drawer open events
 
 listen('drawer:open-route', ({ host, idx, type }) => {
@@ -83,6 +107,12 @@ listen('drawer:open-route', ({ host, idx, type }) => {
     const body = query('#drawerBody');
     if (body) body.innerHTML = buildRouteHTML(host, item, itemStats || {}, type, store.get('certificates') || [], idx);
 
+    // Read from data attributes so a reopened drawer never acts on the old route.
+    for (const id of ['#drawerEditBtn', '#drawerManageBtn', '#drawerReloadBtn']) {
+        const b = query(id);
+        if (b) { b.dataset.host = host; b.dataset.route = type === 'proxy' ? 'proxy:' + (item.name || idx) : (item.path || '/'); }
+    }
+
     // Quick actions: reload host button
     const perfBtn = query('#drawerPerfBtn');
     let reloadBtn = query('#drawerReloadBtn');
@@ -96,8 +126,9 @@ listen('drawer:open-route', ({ host, idx, type }) => {
             reloadBtn.style.cssText = 'font-size:10px;padding:3px 10px;';
             reloadBtn.textContent = '↻ Refresh';
             reloadBtn.title = 'Refresh configuration data';
+            reloadBtn.dataset.host = host;
             reloadBtn.addEventListener('click', () => {
-                emit('host:reload', { hostname: host });
+                emit('host:reload', { hostname: reloadBtn.dataset.host });
                 reloadBtn.textContent = '...';
                 setTimeout(() => { reloadBtn.textContent = '↻ Refresh'; }, 2000);
             });
@@ -162,9 +193,11 @@ function badge(text, cls = '') {
 function webSection(web) {
     if (!web) return '';
     // Only render if there is actual web content
-    const hasRoot = !!web.root;
-    const hasGit  = isOn(web.git?.enabled);
-    if (!hasRoot && !hasGit) return '';
+    const mounts   = web.mounts || [];
+    const hasRoot  = !!web.root;
+    const hasGit   = isOn(web.git?.enabled);
+    const hasGitMount = mounts.some(m => isOn(m.git?.enabled));
+    if (!hasRoot && !hasGit && !mounts.length) return '';
 
     const pairs = [];
 
@@ -205,7 +238,7 @@ function webSection(web) {
 
 // Git section
 
-function gitSection(git, hostname) {
+function gitSection(git, hostname, mountPath) {
     if (!isOn(git?.enabled)) return '';
     const gitStats = store.get('gitStats') || {};
     const gs       = gitStats[git.id]      || {};
@@ -222,6 +255,7 @@ function gitSection(git, hostname) {
     const modeColor = mode === 'pull' ? 'info' : mode === 'push' ? 'warning' : 'success';
 
     const pairs = [
+        mountPath ? ['Mount', `<code>${_e(mountPath)}</code>`] : null,
         ['ID',      `<code>${git.id}</code>`],
         ['Mode',    badge(mode.toUpperCase(), modeColor)],
         ['URL',     git.url ? `<a href="${git.url}" target="_blank" rel="noopener" style="color:var(--accent);word-break:break-all;font-size:11px;">${git.url}</a>` : '—'],
@@ -246,7 +280,7 @@ function gitSection(git, hostname) {
             </div>
         </div>` : '';
 
-    return section('🐙 Git Deployment', kvGrid(pairs) + whHtml);
+    return section('🐙 Git Deployment' + (mountPath ? ' · ' + _e(mountPath) : ''), kvGrid(pairs) + whHtml);
 }
 
 // Serverless section
@@ -583,6 +617,49 @@ function certsSection(hostname, certificates) {
     ]));
 }
 
+// Remote links — the public URLs the relay exposes for the host's agent.
+// Derived from the agent endpoint plus each expose, so the drawer doesn't make
+// operators read the HCL to find out where the host is reachable.
+
+function remoteLinks(hostname) {
+    const cfg = (store.get('lastConfig') || {}).hosts?.[hostname] || {};
+    const agents = cfg.agents || [];
+    if (!agents.length) return [];
+    const items = [...(cfg.routes || []), ...(cfg.proxies || [])];
+    const out = [];
+    const seen = new Set();
+    for (const agent of agents) {
+        let relay;
+        try { relay = new URL(agent.relay); } catch { continue; }
+        if (!/^https?:$/.test(relay.protocol) || !relay.hostname) continue;
+        for (const route of items) {
+            for (const ex of (route.exposes || [])) {
+                if (!ex.id || ex.via !== agent.name) continue;
+                const urls = [];
+                if (ex.path)      urls.push(`https://${relay.hostname}/${ex.id}`);
+                if (ex.subdomain) urls.push(`https://${ex.id}.${relay.hostname}`);
+                for (const url of urls) {
+                    if (seen.has(url)) continue;
+                    seen.add(url);
+                    out.push({ url, agent: agent.name });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function remoteSection(hostname) {
+    const links = remoteLinks(hostname);
+    if (!links.length) return '';
+    const rows = links.map(l => `<div class="remote-link-row">
+        <a class="remote-link mono" href="${_e(l.url)}" target="_blank" rel="noopener">${_e(l.url)}</a>
+        <button class="btn small" data-action="copy-url" data-url="${_e(l.url)}" title="Copy URL">Copy</button>
+        <span class="remote-link-agent">${_e(l.agent)}</span>
+    </div>`).join('');
+    return section('🌐 Remote', `<div class="remote-links">${rows}</div>`);
+}
+
 // Host-level section
 
 function hostLevelSection(hostname) {
@@ -614,7 +691,9 @@ function hostLevelSection(hostname) {
         items.push(['Relay Server', hostCfg.relays.map(r => `<code>${r.name||'agents'}</code> :${r.listen?.port||''}`).join(' ')]);
     }
     if ((hostCfg.agents||[]).length) {
-        items.push(['Relay Agents', hostCfg.agents.map(a => `<code>${a.name||''}</code> → ${a.relay||''}`).join('<br>')]);
+        items.push(['Relay Agents', hostCfg.agents.map(a =>
+            `<code>${_e(a.name || '')}</code> → ${a.relay ? `<span class="mono">${_e(a.relay)}</span>` : '—'}`
+        ).join('<br>')]);
     }
 
     if (!items.length) return '';
@@ -626,6 +705,7 @@ function hostLevelSection(hostname) {
 function rawSection(item, hostname) {
     const uid    = 'raw-' + Math.random().toString(36).slice(2, 8);
     const copyId = 'cp-'  + uid;
+    const fmtId  = 'fm-'  + uid;
 
     const clean = JSON.parse(JSON.stringify(item, (k, v) => {
         if (v === 'unknown' || v === null) return undefined;
@@ -637,14 +717,18 @@ function rawSection(item, hostname) {
 
     const header = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
         <span style="font-size:10px;color:var(--text-mute);font-family:var(--font-mono);" id="${uid}-lbl">JSON</span>
-        <button class="btn small" id="${copyId}">Copy</button>
+        <span class="config-actions">
+            <button class="btn small" id="${fmtId}" style="display:none;" title="Format this HCL">Format</button>
+            <button class="btn small" id="${copyId}">Copy</button>
+        </span>
     </div>`;
-    const pre = `<pre id="${uid}" class="code-box" style="max-height:260px;overflow:auto;font-size:10px;line-height:1.55;margin:0;white-space:pre;word-break:normal;">${fallback.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`;
+    const pre = `<pre id="${uid}" class="code-box" style="max-height:280px;overflow:auto;font-size:11px;line-height:1.6;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;">${fallback.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`;
 
     let _rawText = fallback;
     setTimeout(async () => {
         const preEl   = document.getElementById(uid);
         const copyBtn = document.getElementById(copyId);
+        const fmtBtn  = document.getElementById(fmtId);
         const lblEl   = document.getElementById(uid + '-lbl');
         if (!preEl) return;
 
@@ -653,8 +737,23 @@ function rawSection(item, hostname) {
                 const hcl = await getHostHCL(hostname);
                 if (hcl && preEl.isConnected) {
                     _rawText = hcl;
-                    preEl.textContent = hcl;
+                    // highlightHCL escapes every token; safe for innerHTML.
+                    try { injectHCSS(); preEl.innerHTML = highlightHCL(hcl); }
+                    catch { preEl.textContent = hcl; }
                     if (lblEl) lblEl.textContent = 'HCL';
+                    if (fmtBtn) {
+                        fmtBtn.style.display = '';
+                        fmtBtn.addEventListener('click', () => {
+                            try {
+                                _rawText = formatHCL(_rawText);
+                                try { preEl.innerHTML = highlightHCL(_rawText); }
+                                catch { preEl.textContent = _rawText; }
+                            } catch {
+                                fmtBtn.textContent = 'Invalid';
+                                setTimeout(() => { fmtBtn.textContent = 'Format'; }, 1500);
+                            }
+                        });
+                    }
                 }
             } catch { /* keep JSON fallback */ }
         }
@@ -783,6 +882,7 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
         return [
             routeStatsSummary(itemStats, type),
             section(protoLabel, kvGrid(proxyPairs)),
+            remoteSection(hostname),
             upstreamsSection(hostname, item, itemStats, routeIdx, type),
             rawSection(item, hostname),
         ].filter(Boolean).join('');
@@ -792,6 +892,7 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
     return [
         routeMatchInfo(hostname, item, routeIdx, type),
         routeStatsSummary(itemStats, type),
+        remoteSection(hostname),
         hostLevelSection(hostname),
         certsSection(hostname, certificates),
         // Web engine — web section and git section are separate:
@@ -799,6 +900,9 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
         // gitSection handles git deployment details
         webSection(item.web),
         gitSection(isOn(item.web?.git?.enabled) ? item.web.git : isOn(item.serverless?.git?.enabled) ? item.serverless.git : null, hostname),
+        ...(item.web?.mounts || [])
+            .filter(m => isOn(m.git?.enabled))
+            .map(m => gitSection(m.git, hostname, m.path)),
         serverlessSection(item.serverless),
         upstreamsSection(hostname, item, itemStats, routeIdx, type),
         httpFeaturesSection(item),

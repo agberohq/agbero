@@ -383,6 +383,11 @@ route "/" {
     }
 
     const unsubHclOpen = listen('host:open-edit-hcl', ({ domain, hcl }) => {
+        // A drawer is a modal too. Opening the editor on top of it leaves the
+        // drawer's focus trap in charge and the editor cannot be used, so the
+        // drawers close first.
+        modal.closeById('backendDrawer');
+        modal.closeById('routeDrawer');
         _hclMode     = 'edit';
         _hclOriginal = hcl || '';
         _hclDomain   = domain;
