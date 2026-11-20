@@ -11,7 +11,7 @@
 import { Out, emit, notify, clipboard, chart } from '../lib/oja.full.esm.js';
 import { highlightHCL, formatHCL } from '../js/hcl.js';
 
-const TABS = ['overview', 'backends', 'access', 'relay', 'policy', 'cache', 'hcl'];
+const TABS = ['overview', 'backends', 'mounts', 'access', 'relay', 'policy', 'cache', 'logs', 'hcl'];
 
 export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     const { store, api, utils } = inject('app');
@@ -89,6 +89,103 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         });
     }
 
+    function mountsOf(e) {
+        return (e && e.cfg && e.cfg.web && e.cfg.web.mounts) || [];
+    }
+    function gitStatFor(id) {
+        return (store.get('gitStats') || {})[id] || {};
+    }
+    function mountMode(m) {
+        const g = m.git || {};
+        if (!isOn(g.enabled)) return 'static';
+        const mode = (g.mode || 'auto').toLowerCase();
+        if (mode !== 'auto') return mode;
+        const hasInterval = !!(g.interval && g.interval !== '0s');
+        const hasSecret = !!(g.secret && (typeof g.secret === 'string' ? g.secret !== '' : true));
+        return hasInterval ? (hasSecret ? 'both' : 'pull') : 'push';
+    }
+
+    let logsBusy = false;
+
+    function normLogLevel(v) {
+        const s = String(v || 'INFO').toUpperCase();
+        if (s.startsWith('WARN')) return 'WARN';
+        if (s === 'ERR' || s.startsWith('ERROR') || s === 'FATAL' || s === 'PANIC' || s === 'CRIT') return 'ERROR';
+        if (s.startsWith('DEBUG') || s === 'TRACE') return 'DEBUG';
+        return 'INFO';
+    }
+    function parseLogLine(raw) {
+        let lvl = 'INFO', msg = '', ts = '', fields = {};
+        try {
+            const p = JSON.parse(raw);
+            lvl = p.lvl || p.level || 'INFO';
+            msg = p.msg || p.message || '';
+            ts = p.ts || p.time || '';
+            fields = p.fields ? { ...p.fields } : {};
+        } catch { msg = String(raw); }
+        if (ts.includes('T')) ts = ts.split('T')[1]?.split('.')[0] || ts;
+        return { lvl: normLogLevel(lvl), ts, msg, fields };
+    }
+    function routeLogMatch(x, e) {
+        if (!e) return false;
+        const f = x.fields || {};
+        const host = String(f.host || f.domain || '');
+        if (host && state.host && host !== state.host && !host.startsWith(state.host + ':')) return false;
+        const path = String(f.path || '');
+        const routeField = String(f.route || '');
+        const mounts = mountsOf(e);
+        const mountPaths = mounts.map(m => m.path).filter(Boolean);
+        const gitIDs = mounts.map(m => m.git?.id).filter(Boolean);
+        const isUnder = p => path === p || path.startsWith(p.replace(/\/$/, '') + '/');
+        // Git cook logs carry the git ID in `route` and may have no host field.
+        if (routeField && (routeField === e.cfg.path || gitIDs.includes(routeField))) return true;
+        if (!host) return false;
+        if (path) {
+            if (mountPaths.some(isUnder)) return true;
+            if (routeField) return false;
+            if (e.cfg.path === '/') {
+                const others = (hostCfg().routes || []).map(r => r.path).filter(p => p && p !== '/');
+                return !others.some(isUnder);
+            }
+            return isUnder(e.cfg.path);
+        }
+        return false;
+    }
+    async function renderLogs(e) {
+        const box = find('#rmLogs'), note = find('#rmLogNote');
+        if (!box) return;
+        if (!e) { box.innerHTML = '<div class="rm-empty">No route selected.</div>'; return; }
+        if (logsBusy) return;
+        logsBusy = true;
+        const limit = Number(find('#rmLogLines')?.value || 250);
+        if (note) note.textContent = `Host ${state.host} · route ${e.cfg.path} · last ${limit} log lines (mount traffic included).`;
+        try {
+            const data = await api.fetchLogs(limit);
+            if (!Array.isArray(data)) {
+                box.innerHTML = `<div class="rm-empty">${esc(data?.error || 'Log endpoint unavailable. Enable logging.file in agbero.hcl.')}</div>`;
+                return;
+            }
+            const rows = data.map(parseLogLine).filter(x => routeLogMatch(x, e));
+            if (!rows.length) {
+                box.innerHTML = `<div class="rm-empty">No log entries for this route in the last ${limit} lines.</div>`;
+                return;
+            }
+            box.innerHTML = rows.map(x => {
+                const f = x.fields || {};
+                const method = f.method ? esc(f.method) + ' ' : '';
+                const path = f.path ? esc(f.path) : '';
+                const status = f.status ? ` [${esc(f.status)}]` : '';
+                const dur = f.duration ? ` (${(Number(f.duration) / 1e6).toFixed(1)}ms)` : '';
+                const cls = x.lvl === 'ERROR' ? 'danger' : x.lvl === 'WARN' ? 'warning' : x.lvl === 'DEBUG' ? '' : 'info';
+                return `<div class="rm-log"><span class="rm-log-ts">${esc(x.ts || '')}</span>
+                    <span class="badge ${cls}">${esc(x.lvl)}</span>
+                    <span class="rm-log-msg">${esc(x.msg)} ${method}${path}${status}${dur}</span></div>`;
+            }).join('');
+        } finally {
+            logsBusy = false;
+        }
+    }
+
     // flatten renders any config subtree as dotted key → value rows, so every
     // option set on the route is visible without a bespoke view per block.
     function flatten(obj, prefix = '', out = []) {
@@ -124,6 +221,8 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (chips) chips.innerHTML = entries().map(x => `<button class="rm-chip${e && x.id === e.id ? ' active' : ''}" data-rm-route="${esc(x.id)}">${esc(x.label)}<small>${esc(engineOf(x))}</small></button>`).join('');
         const cnt = find('#rmBeCount');
         if (cnt) cnt.textContent = e ? String(backends(e).length || '') : '';
+        const mcnt = find('#rmMountCount');
+        if (mcnt) mcnt.textContent = e ? String(mountsOf(e).length || '') : '';
     }
 
     function renderOverview(e) {
@@ -148,13 +247,67 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
                 <div class="rm-stat"><b>${p99s.length ? fmtMs(Math.max(...p99s)) : '—'}</b><span>Worst p99</span></div>
             </div>
             ${exposes ? `<div class="rm-badges" style="margin-bottom:12px;">${exposes}</div>` : ''}
+            ${mountsOf(e).length ? `<div class="rm-box" style="margin-bottom:12px;">
+                <h3><span>Mounts (${mountsOf(e).length})</span><button class="btn small" data-rm-goto="mounts">Details</button></h3>
+                <table class="rm-table">
+                    <thead><tr><th>Path</th><th>Source</th><th>State</th></tr></thead>
+                    <tbody>${mountsOf(e).map(m => {
+                        const g = m.git || {};
+                        const gitOn = isOn(g.enabled);
+                        const st = gitOn ? gitStatFor(g.id) : {};
+                        return `<tr><td><code>${esc(m.path)}</code></td>
+                            <td>${gitOn ? `git <code>${esc(g.id || '')}</code>` : `files <code>${esc(m.root || '')}</code>`}</td>
+                            <td>${gitOn ? `<span class="badge ${st.state === 'healthy' ? 'success' : st.state === 'unavailable' ? 'warning' : ''}">${esc(st.state || 'unknown')}</span>` : '<span class="badge">static</span>'}</td></tr>`;
+                    }).join('')}</tbody>
+                </table>
+            </div>` : ''}
             <div class="rm-grid">${kvBox('Engine', engine)}${kvBox('Request shaping', shape, 'No rewrites, prefix stripping or timeouts')}</div>
             <div class="rm-actions">
                 <button class="btn small" data-rm-goto="backends">Backends</button>
                 <button class="btn small" data-rm-goto="access">Access</button>
                 <button class="btn small" data-rm-goto="policy">Traffic policy</button>
+                <button class="btn small" data-rm-goto="logs">Logs</button>
                 <button class="btn small" id="rmOpenDrawer">Quick view</button>
             </div>`;
+    }
+
+    function renderMounts(e) {
+        const el = find('#rmMounts');
+        if (!el) return;
+        if (!e) { el.innerHTML = '<div class="rm-empty">No route selected.</div>'; return; }
+        const mounts = mountsOf(e);
+        if (!mounts.length) {
+            el.innerHTML = `<div class="rm-box"><div class="rm-empty">This route has no mounts. Add a <code>mount "/path"</code> block under <code>web</code> in the host HCL.</div></div>`;
+            return;
+        }
+        const host = state.host;
+        const rows = mounts.map(m => {
+            const g = m.git || {};
+            const gitOn = isOn(g.enabled);
+            const st = gitOn ? gitStatFor(g.id) : {};
+            const mode = mountMode(m);
+            const wh = `${window.location.protocol}//${host}/.well-known/agbero/webhook/git/${g.id || ''}`;
+            const webhook = gitOn && (mode === 'push' || mode === 'both')
+                ? `<code style="font-size:10px;">${esc(wh)}</code> <button class="btn small" data-rm-copy="${esc(wh)}">Copy</button>`
+                : '—';
+            return `<tr>
+                <td><code>${esc(m.path)}</code></td>
+                <td>${gitOn ? 'Git' : 'Files'}</td>
+                <td>${gitOn ? `<code>${esc(g.id || '')}</code>` : `<code>${esc(m.root || '—')}</code>`}</td>
+                <td>${gitOn ? `<span class="badge info">${esc(mode.toUpperCase())}</span>` : '—'}</td>
+                <td>${gitOn ? esc(st.state || 'unknown') : 'static'}</td>
+                <td>${gitOn ? `<code>${esc(String(st.commit || 'none').slice(0, 8))}</code>` : '—'}</td>
+                <td><code style="font-size:10px;">${esc(g.work_dir || m.root || '—')}</code></td>
+                <td>${webhook}</td>
+            </tr>`;
+        }).join('');
+        el.innerHTML = `<div class="rm-box" style="overflow:auto;">
+            <h3><span>Mounts on ${esc(e.label)}</span><span class="rm-sub">Served under the route prefix; each git mount also appears in the drawer.</span></h3>
+            <table class="rm-table">
+                <thead><tr><th>Path</th><th>Source</th><th>Git ID / Root</th><th>Mode</th><th>State</th><th>Commit</th><th>Work dir</th><th>Webhook</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
     }
 
     function renderBackends(e) {
@@ -407,6 +560,8 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         switch (state.tab) {
             case 'overview': renderOverview(e); break;
             case 'backends': renderBackends(e); loadBackendChart(e); break;
+            case 'mounts':   renderMounts(e); break;
+            case 'logs':     renderLogs(e); break;
             case 'access':   renderAccess(e); break;
             case 'relay':    renderRelay(e); break;
             case 'policy':   renderPolicy(e); break;
@@ -462,12 +617,19 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
             if (state.tab === 'overview') renderOverview(e);
             else { renderBackends(e); if (state.range === 'live') loadBackendChart(e); }
         }
+        if (state.tab === 'logs') renderLogs(current());
     }
 
     // ── events ──────────────────────────────────────────────────────────────
     on('#rmHost', 'change', (ev, el) => { state.host = el.value; state.route = ''; state.hcl = ''; setURL(); loadStats().then(renderAll); });
     on('[data-rm-route]', 'click', (ev, el) => { state.route = el.dataset.rmRoute; state.backend = ''; renderAll(); setURL(); });
     on('[data-rm-tab]', 'click', (ev, el) => setTab(el.dataset.rmTab));
+    on('#rmLogRefresh', 'click', () => renderLogs(current()));
+    on('#rmLogLines', 'change', () => renderLogs(current()));
+    on('#rmLogOpen', 'click', () => window.open('/#/logs', '_blank'));
+    on('[data-rm-copy]', 'click', (ev, el) => {
+        clipboard.write(el.dataset.rmCopy).then(() => notify.show('Webhook URL copied', 'success')).catch(() => notify.show('Copy failed', 'error'));
+    });
     on('[data-rm-goto]', 'click', (ev, el) => setTab(el.dataset.rmGoto));
     on('[data-rm-be]', 'click', (ev, el) => { state.backend = el.dataset.rmBe; renderBackends(current()); loadBackendChart(current()); });
     on('#rmBeRange', 'change', (ev, el) => { state.range = el.value; loadBackendChart(current()); });

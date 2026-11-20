@@ -42,6 +42,11 @@
         .rm-form label.rm-check { flex-direction:row; align-items:center; gap:6px; color:var(--text-main); min-height:32px; }
         .rm-form-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:10px; }
         .rm-note { font-size:11px; color:var(--text-mute); margin:6px 0 0; line-height:1.5; }
+        .rm-logs { max-height:60vh; overflow:auto; font-family:var(--font-mono); font-size:11px; }
+        .rm-log { display:flex; gap:8px; padding:5px 0; border-bottom:1px solid var(--border); align-items:baseline; }
+        .rm-log:last-child { border-bottom:none; }
+        .rm-log-ts { color:var(--text-mute); flex:0 0 auto; white-space:nowrap; }
+        .rm-log-msg { word-break:break-all; white-space:pre-wrap; }
         @media (max-width:900px) { .rm-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
     </style>
 
@@ -62,14 +67,17 @@
     <div class="rm-tabs" role="tablist" id="rmTabs">
         <button class="rm-tab active" data-rm-tab="overview">Overview</button>
         <button class="rm-tab" data-rm-tab="backends">Backends <span class="rm-count" id="rmBeCount"></span></button>
+        <button class="rm-tab" data-rm-tab="mounts">Mounts <span class="rm-count" id="rmMountCount"></span></button>
         <button class="rm-tab" data-rm-tab="access">Access</button>
         <button class="rm-tab" data-rm-tab="relay">Relay</button>
         <button class="rm-tab" data-rm-tab="policy">Traffic policy</button>
         <button class="rm-tab" data-rm-tab="cache">Cache</button>
+        <button class="rm-tab" data-rm-tab="logs">Logs</button>
         <button class="rm-tab" data-rm-tab="hcl">HCL</button>
     </div>
 
     <section class="rm-panel active" data-rm-panel="overview"><div id="rmOverview"></div></section>
+    <section class="rm-panel" data-rm-panel="mounts"><div id="rmMounts"></div></section>
     <section class="rm-panel" data-rm-panel="backends">
         <div class="rm-box" style="margin-bottom:12px;">
             <h3><span id="rmBeChartTitle">Requests / sec</span>
@@ -87,6 +95,22 @@
     <section class="rm-panel" data-rm-panel="relay"><div id="rmRelay"></div></section>
     <section class="rm-panel" data-rm-panel="policy"><div id="rmPolicy"></div></section>
     <section class="rm-panel" data-rm-panel="cache"><div id="rmCache"></div></section>
+    <section class="rm-panel" data-rm-panel="logs">
+        <div class="rm-box">
+            <h3><span>Route logs</span><span class="rm-actions">
+                <select id="rmLogLines" class="wz-input" style="max-width:120px;" aria-label="Number of log lines">
+                    <option value="100">Last 100</option>
+                    <option value="250" selected>Last 250</option>
+                    <option value="500">Last 500</option>
+                    <option value="1000">Last 1000</option>
+                </select>
+                <button class="btn small" id="rmLogRefresh">Refresh</button>
+                <button class="btn small" id="rmLogOpen">Open logs page</button>
+            </span></h3>
+            <div class="rm-sub" id="rmLogNote">Scoped to this host and route; mount traffic is included.</div>
+            <div class="rm-logs" id="rmLogs">Loading…</div>
+        </div>
+    </section>
     <section class="rm-panel" data-rm-panel="hcl">
         <div class="rm-box">
             <h3><span>Route block</span><span class="rm-actions"><button class="btn small" id="rmFormatHcl" title="Re-indent and align">Format</button><button class="btn small" id="rmCopyHcl">Copy</button><button class="btn small" id="rmEditHcl2">Edit host HCL</button></span></h3>

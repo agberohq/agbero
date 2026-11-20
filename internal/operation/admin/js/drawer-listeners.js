@@ -113,6 +113,19 @@ listen('drawer:open-route', ({ host, idx, type }) => {
         if (b) { b.dataset.host = host; b.dataset.route = type === 'proxy' ? 'proxy:' + (item.name || idx) : (item.path || '/'); }
     }
 
+    // Logs: jump to the route manager's Logs tab for this host/route.
+    const logsBtn = query('#drawerLogsBtn');
+    if (logsBtn) {
+        logsBtn.dataset.host = host;
+        logsBtn.dataset.route = type === 'proxy' ? 'proxy:' + (item.name || idx) : (item.path || '/');
+        logsBtn.onclick = () => {
+            const target = `/routes?host=${encodeURIComponent(host)}&route=${encodeURIComponent(logsBtn.dataset.route)}&tab=logs`;
+            const close = document.querySelector('[data-action="close-drawer"][data-target="routeDrawer"]');
+            if (close) close.click();
+            emit('app:navigate', { path: target });
+        };
+    }
+
     // Quick actions: reload host button
     const perfBtn = query('#drawerPerfBtn');
     let reloadBtn = query('#drawerReloadBtn');
@@ -229,9 +242,19 @@ function webSection(web) {
         pairs.push(['PHP-FPM', badge(web.php.address || '127.0.0.1:9000', 'info')]);
     }
 
+    // Mounts are sub-folders served by this route, not separate routes.
+    if (mounts.length) {
+        pairs.push(['Mounts', mounts.map(m => {
+            const target = isOn(m.git?.enabled)
+                ? `git <code>${_e(m.git.id)}</code>`
+                : (m.root ? `<code>${_e(m.root)}</code>` : '—');
+            return `<code>${_e(m.path)}</code> → ${target}`;
+        }).join('<br>')]);
+    }
+
     const isBrowse = isOn(md?.enabled) && md?.view === 'browse';
-    const icon     = isBrowse ? '📖' : hasGit ? '🐙' : '📂';
-    const title    = hasGit ? 'Git · Static File Server' : 'Static File Server';
+    const icon     = isBrowse ? '📖' : (hasGit || hasGitMount) ? '🐙' : '📂';
+    const title    = (hasGit || hasGitMount) ? 'Git · Static File Server' : 'Static File Server';
 
     return section(`${icon} ${title}`, kvGrid(pairs));
 }
