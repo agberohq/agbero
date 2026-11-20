@@ -129,9 +129,38 @@ func TestHost_ValidateRelayAgentReferences(t *testing.T) {
 		t.Fatalf("valid host rejected: %v", err)
 	}
 
+	// Per-host validation cannot see agents defined by other hosts.
+	if err := ValidateHosts(map[string]*Host{"local.example.com": &h}); err != nil {
+		t.Fatalf("valid host rejected by ValidateHosts: %v", err)
+	}
+
 	h.Routes[0].Exposes[0].Via = "missing"
-	if err := h.Validate(); err == nil {
+	if err := ValidateHosts(map[string]*Host{"local.example.com": &h}); err == nil {
 		t.Fatal("expose with unknown agent accepted")
+	}
+}
+
+func TestValidateHostsAllowsCentralAgent(t *testing.T) {
+	agentHost := &Host{
+		Domains: []string{"central.example.com"},
+		Agents:  []Agent{validAgentConfig()},
+	}
+	exposeHost := &Host{
+		Domains: []string{"site.example.com"},
+		Routes: []Route{{
+			Path: "/",
+			Exposes: []Expose{{
+				ID:   "site",
+				Via:  validAgentConfig().Name,
+				Path: true,
+			}},
+		}},
+	}
+	if err := ValidateHosts(map[string]*Host{
+		"central.example.com": agentHost,
+		"site.example.com":    exposeHost,
+	}); err != nil {
+		t.Fatalf("central agent reference rejected: %v", err)
 	}
 }
 

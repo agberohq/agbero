@@ -471,6 +471,11 @@ func (hm *Host) loadInternal() error {
 		return err
 	}
 
+	if err := alaye.ValidateHosts(newHosts); err != nil {
+		hm.logger.Fields("err", err).Error("host configuration failed relay-wide validation")
+		return err
+	}
+
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 

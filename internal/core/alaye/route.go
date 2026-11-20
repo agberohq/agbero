@@ -94,7 +94,12 @@ func (r *Route) Validate() error {
 		return fmt.Errorf("route %q: engine conflict. Choose one: web, backend, or serverless", r.Path)
 	}
 
+	// A route with only relay exposures publishes other local hosts and
+	// serves nothing here, so it has no engine to validate.
 	if engines == 0 {
+		if len(r.Exposes) > 0 {
+			return nil
+		}
 		return def.ErrRouteNoBackendOrWeb
 	}
 

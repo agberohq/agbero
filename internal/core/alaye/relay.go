@@ -1,6 +1,7 @@
 package alaye
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"regexp"
@@ -278,4 +279,73 @@ func (r Relay) IsZero() bool { return r.Name == "" }
 func (a Agent) IsZero() bool { return a.Name == "" && a.Relay == "" && a.Enroll == "" && a.Token == "" }
 func (e Expose) IsZero() bool {
 	return e.ID == "" && e.Via == "" && !e.Path && !e.Subdomain && e.TCP == nil && e.UDP == nil
+}
+
+// PublicKeys returns the relay-wide identities an expose claims. Path and
+// subdomain IDs live in separate namespaces; TCP and UDP ports are global
+// resources. The relay uses the same key format for its claims.
+func (e *Expose) PublicKeys() []string {
+	if e == nil {
+		return nil
+	}
+	keys := make([]string, 0, 4)
+	if e.Path {
+		keys = append(keys, "path:/"+e.ID)
+	}
+	if e.Subdomain {
+		keys = append(keys, "sub:"+e.ID)
+	}
+	if e.TCP != nil && e.TCP.PublicPort > 0 {
+		keys = append(keys, fmt.Sprintf("tcp:%d", e.TCP.PublicPort))
+	}
+	if e.UDP != nil && e.UDP.PublicPort > 0 {
+		keys = append(keys, fmt.Sprintf("udp:%d", e.UDP.PublicPort))
+	}
+	return keys
+}
+
+// ValidateHosts checks the relay-wide rules a single host cannot: every expose
+// must reference an agent defined somewhere, and public exposure identities
+// must be unique across hosts. It runs on the complete set after discovery.
+func ValidateHosts(hosts map[string]*Host) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	defined := make(map[string]bool)
+	visited := make(map[*Host]bool, len(hosts))
+	for _, h := range hosts {
+		if h == nil || visited[h] {
+			continue
+		}
+		visited[h] = true
+		for _, a := range h.Agents {
+			defined[a.Name] = true
+		}
+	}
+
+	seen := make(map[string]string)
+	seenHosts := make(map[*Host]bool, len(hosts))
+	for domain, h := range hosts {
+		if h == nil || seenHosts[h] {
+			continue
+		}
+		seenHosts[h] = true
+		for i := range h.Routes {
+			r := &h.Routes[i]
+			for j := range r.Exposes {
+				ex := &r.Exposes[j]
+				if !defined[ex.Via] {
+					return errors.Newf("host %q: route %q: expose %q references unknown agent %q", domain, r.Path, ex.ID, ex.Via)
+				}
+				for _, key := range ex.PublicKeys() {
+					if first, exists := seen[key]; exists {
+						return errors.Newf("host %q: route %q: expose %q: duplicate public identity %q (already used by %s)",
+							domain, r.Path, ex.ID, key, first)
+					}
+					seen[key] = fmt.Sprintf("host %q route %q expose %q", domain, r.Path, ex.ID)
+				}
+			}
+		}
+	}
+	return nil
 }

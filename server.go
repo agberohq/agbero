@@ -1033,75 +1033,130 @@ func (s *Server) startRelay(hosts map[string]*alaye.Host, tlsMgr *tlss.Manager) 
 	s.relayCancel = cancel
 	s.mu.Unlock()
 
+	// Agents are relay-wide identities, not per-host ones. Merge every host
+	// that references an agent name into one client so two hosts using the
+	// same name do not take each other's session over. The definition may
+	// live in any host; exposures from all of them are combined.
+	type agentGroup struct {
+		cfg     alaye.Agent
+		host    *alaye.Host
+		exposes []alaye.Expose
+		seen    map[string]string
+	}
+	agentDefs := make(map[string]alaye.Agent)
+	agentHost := make(map[string]*alaye.Host)
+	var agentOrder []string
 	for _, hcfg := range hosts {
 		for _, acfg := range hcfg.Agents {
-			var exposes []alaye.Expose
-			for _, r := range hcfg.Routes {
-				for _, ex := range r.Exposes {
-					if ex.Via != acfg.Name {
-						continue
-					}
-					if ex.LocalPath == "" {
-						ex.LocalPath = "/"
-					}
-					exposes = append(exposes, ex)
+			if _, exists := agentDefs[acfg.Name]; exists {
+				first := agentDefs[acfg.Name]
+				if first.Relay != acfg.Relay || first.Enroll.String() != acfg.Enroll.String() ||
+					first.Token.String() != acfg.Token.String() || first.Local != acfg.Local ||
+					first.LocalSNI != acfg.LocalSNI || first.LocalInsecure != acfg.LocalInsecure {
+					s.logger.Fields(def.FieldAgent, acfg.Name, def.FieldDomain, hcfg.Domains[0]).
+						Error("relay agent name is defined with different connection settings; using the first definition")
 				}
-			}
-			if len(exposes) == 0 {
 				continue
 			}
-			for i := range exposes {
-				if exposes[i].LocalHost == "" && len(hcfg.Domains) > 0 {
-					exposes[i].LocalHost = hcfg.Domains[0]
+			agentDefs[acfg.Name] = acfg
+			agentHost[acfg.Name] = hcfg
+			agentOrder = append(agentOrder, acfg.Name)
+		}
+	}
+
+	groups := make(map[string]*agentGroup, len(agentDefs))
+	for _, hcfg := range hosts {
+		for _, r := range hcfg.Routes {
+			for _, ex := range r.Exposes {
+				if _, ok := agentDefs[ex.Via]; !ok {
+					s.logger.Fields(def.FieldDomain, hcfg.Domains[0], def.FieldAgent, ex.Via, def.FieldExpose, ex.ID).
+						Error("relay expose references an unknown agent; ignoring")
+					continue
 				}
-			}
-			localURL, localSNI, localInsecure := relayhub.ResolveLocal(hcfg, acfg)
-			if localSNI == "" {
-				for _, ex := range exposes {
-					if ex.LocalHost != "" {
-						localSNI = ex.LocalHost
+				g, ok := groups[ex.Via]
+				if !ok {
+					g = &agentGroup{cfg: agentDefs[ex.Via], host: agentHost[ex.Via], seen: make(map[string]string)}
+					groups[ex.Via] = g
+				}
+				if ex.LocalPath == "" {
+					ex.LocalPath = "/"
+				}
+				if ex.LocalHost == "" && len(hcfg.Domains) > 0 {
+					ex.LocalHost = hcfg.Domains[0]
+				}
+				duplicate := false
+				for _, key := range ex.PublicKeys() {
+					if first, exists := g.seen[key]; exists {
+						s.logger.Fields(def.FieldAgent, ex.Via, def.FieldExpose, ex.ID, "key", key,
+							def.FieldDomain, hcfg.Domains[0], "first_domain", first).
+							Error("duplicate relay exposure identity; the later definition is ignored")
+						duplicate = true
 						break
 					}
 				}
+				if duplicate {
+					continue
+				}
+				for _, key := range ex.PublicKeys() {
+					g.seen[key] = hcfg.Domains[0]
+				}
+				g.exposes = append(g.exposes, ex)
 			}
-			credentialKey := "relay/agents/" + acfg.Name + "/credential"
-			loadCredential := func() string {
-				if s.keeperStore == nil {
-					return ""
-				}
-				b, err := s.keeperStore.Get(credentialKey)
-				if err != nil {
-					return ""
-				}
-				return string(b)
-			}
-			saveCredential := func(v string) error {
-				if s.keeperStore == nil {
-					return nil
-				}
-				if err := s.keeperStore.EnsureBucket(credentialKey); err != nil {
-					return err
-				}
-				return s.keeperStore.Set(credentialKey, []byte(v))
-			}
-			client := relayhub.NewClient(relayhub.ClientConfig{
-				Agent:           acfg.Name,
-				Relay:           acfg.Relay,
-				Enroll:          acfg.Enroll.String(),
-				EnrollTokenFunc: func() string { return acfg.Enroll.String() },
-				Token:           acfg.Token.String(),
-				Local:           localURL,
-				LocalSNI:        localSNI,
-				LocalInsecure:   localInsecure,
-				Insecure:        acfg.Insecure,
-				Pool:            acfg.Pool,
-				Exposes:         exposes,
-				LoadCredential:  loadCredential,
-				SaveCredential:  saveCredential,
-				Logger:          s.logger,
-			})
-			go client.Run(ctx)
 		}
+	}
+
+	for _, name := range agentOrder {
+		g := groups[name]
+		if g == nil || len(g.exposes) == 0 {
+			continue
+		}
+		localURL, localSNI, localInsecure := relayhub.ResolveLocal(g.host, g.cfg)
+		if localSNI == "" {
+			for _, ex := range g.exposes {
+				if ex.LocalHost != "" {
+					localSNI = ex.LocalHost
+					break
+				}
+			}
+		}
+		a := g.cfg
+		credentialKey := "relay/agents/" + a.Name + "/credential"
+		loadCredential := func() string {
+			if s.keeperStore == nil {
+				return ""
+			}
+			b, err := s.keeperStore.Get(credentialKey)
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
+		saveCredential := func(v string) error {
+			if s.keeperStore == nil {
+				return nil
+			}
+			if err := s.keeperStore.EnsureBucket(credentialKey); err != nil {
+				return err
+			}
+			return s.keeperStore.Set(credentialKey, []byte(v))
+		}
+		client := relayhub.NewClient(relayhub.ClientConfig{
+			Agent:           a.Name,
+			Relay:           a.Relay,
+			Enroll:          a.Enroll.String(),
+			EnrollTokenFunc: func() string { return a.Enroll.String() },
+			Token:           a.Token.String(),
+			Local:           localURL,
+			LocalSNI:        localSNI,
+			LocalInsecure:   localInsecure,
+			Insecure:        a.Insecure,
+			Pool:            a.Pool,
+			Exposes:         g.exposes,
+			LoadCredential:  loadCredential,
+			SaveCredential:  saveCredential,
+			Logger:          s.logger,
+		})
+		go client.Run(ctx)
 	}
 }
 

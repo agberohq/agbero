@@ -82,6 +82,22 @@ func (h *Host) Validate() error {
 		}
 	}
 
+	// Exposes are relay-wide identities, so duplicates within a host are
+	// always a configuration error.
+	seenExposes := make(map[string]string)
+	for i := range h.Routes {
+		for j := range h.Routes[i].Exposes {
+			ex := &h.Routes[i].Exposes[j]
+			for _, key := range ex.PublicKeys() {
+				if first, exists := seenExposes[key]; exists {
+					return errors.Newf("route %q: expose %q: duplicate public identity %q (already used by route %q)",
+						h.Routes[i].Path, ex.ID, key, first)
+				}
+				seenExposes[key] = h.Routes[i].Path
+			}
+		}
+	}
+
 	if err := h.TLS.Validate(); err != nil {
 		return errors.Newf("tls: %w", err)
 	}
@@ -107,14 +123,8 @@ func (h *Host) Validate() error {
 		}
 		seenAgents[h.Agents[i].Name] = true
 	}
-	for i := range h.Routes {
-		for j := range h.Routes[i].Exposes {
-			ex := &h.Routes[i].Exposes[j]
-			if !seenAgents[ex.Via] {
-				return errors.Newf("route %q: expose %q references unknown agent %q", h.Routes[i].Path, ex.ID, ex.Via)
-			}
-		}
-	}
+	// Agents are relay-wide, so an expose may reference one defined in another
+	// host; ValidateHosts checks unknown names on the complete set.
 	if err := h.Limits.Validate(); err != nil {
 		return errors.Newf("limits: %w", err)
 	}

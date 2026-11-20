@@ -73,6 +73,9 @@ func NewRoute(cfg resource.Proxy, route *alaye.Route) *Route {
 		primary = xserverless.NewWithNonces(cfg, route, nonceStores)
 	} else if route.Web.Root.IsSet() || route.Web.Git.Enabled.Active() || len(route.Web.Mounts) > 0 {
 		primary = web.NewWebWithNonces(cfg.Resource, route, cfg.CookMgr, nonceStores)
+	} else if len(route.Exposes) > 0 && len(route.Backends.Servers) == 0 && !route.Backends.HasTunnel() {
+		// Expose-only route: nothing is served locally.
+		primary = http.NotFoundHandler()
 	} else {
 		return newProxyRoute(cfg, route)
 	}
