@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"sync"
 	"time"
 
@@ -68,12 +69,8 @@ func newAgentStore(db *oshodi.DB) *agentStore {
 			return true
 		})
 	}
-	if s.claims != nil {
-		_ = s.claims.Scan(func(k, v []byte) bool {
-			s.owners[string(k)] = string(v)
-			return true
-		})
-	}
+	// Claims are runtime ownership, not durable state. Loading them after a
+	// restart would let a stale agent name block exposures forever.
 	return s
 }
 
@@ -153,9 +150,39 @@ func (s *agentStore) setExposures(id string, exposures []registeredExpose) {
 	if !ok {
 		return
 	}
+	keep := make(map[string]bool)
+	for _, ex := range exposures {
+		for _, key := range registeredExposeKeys(ex) {
+			keep[key] = true
+		}
+	}
+	var dropped []string
+	for _, ex := range rec.Exposures {
+		for _, key := range registeredExposeKeys(ex) {
+			if !keep[key] {
+				dropped = append(dropped, key)
+			}
+		}
+	}
+	s.release(id, dropped)
 	rec.Exposures = exposures
 	rec.LastSeen = time.Now().UTC()
 	s.put(rec)
+}
+
+// release drops the keys still owned by owner, when its session closes or a
+// re-registration removes an exposure.
+func (s *agentStore) release(owner string, keys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		if current, exists := s.owners[key]; exists && current == owner {
+			delete(s.owners, key)
+			if s.claims != nil {
+				_ = s.claims.Delete([]byte(key))
+			}
+		}
+	}
 }
 
 func (s *agentStore) claim(owner string, keys []string) bool {
@@ -184,4 +211,22 @@ func newCredential() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+}
+
+// registeredExposeKeys mirrors the relay's claim key format.
+func registeredExposeKeys(ex registeredExpose) []string {
+	keys := make([]string, 0, 4)
+	if ex.Path {
+		keys = append(keys, "path:/"+ex.ID)
+	}
+	if ex.Subdomain {
+		keys = append(keys, "sub:"+ex.ID)
+	}
+	if ex.TCPPort > 0 {
+		keys = append(keys, "tcp:"+strconv.Itoa(ex.TCPPort))
+	}
+	if ex.UDPPort > 0 {
+		keys = append(keys, "udp:"+strconv.Itoa(ex.UDPPort))
+	}
+	return keys
 }

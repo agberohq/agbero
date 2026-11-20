@@ -404,6 +404,11 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn, mux *yamux.Se
 		s.reconnects[agent] = 0
 	}
 	if old := s.sessions[agent]; old != nil {
+		if old.remote != remote {
+			s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, agent,
+				"previous_remote", old.remote, "new_remote", remote).
+				Error("relay agent name collision: the same agent name connected from a different address; replacing the existing session (use a unique agent name or a central agent)")
+		}
 		s.recordEventLocked(agent, SessionEvent{Kind: def.RelayEventReplaced, Remote: old.remote,
 			Reason: "replaced by a new session from " + remote})
 		old.bye("session replaced")
@@ -414,6 +419,8 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn, mux *yamux.Se
 	s.mu.Unlock()
 
 	if err := s.applyRegistration(sess, reg); err != nil {
+		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, agent, def.FieldRemote, remote, def.FieldErr, err).
+			Error("relay registration rejected")
 		_ = writeFrame(conn, ack{Error: err.Error()})
 		s.mu.Lock()
 		if s.sessions[agent] == sess {
@@ -479,6 +486,7 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn, mux *yamux.Se
 	// that case the new session owns the persisted record, so the old one must
 	// not overwrite it with an inactive snapshot.
 	if current {
+		s.agents.release(sess.agent, registrationKeys(sess.reg))
 		s.persistLocked(sess.agent, sess.reg, false)
 	}
 	s.mu.Unlock()
@@ -497,20 +505,13 @@ func (s *Server) applyRegistration(sess *session, reg registration) error {
 		}
 	}
 
-	keys := make([]string, 0, len(reg.Exposes)*3)
-	for _, ex := range reg.Exposes {
-		if ex.Path {
-			keys = append(keys, "path:/"+ex.ID)
+	keys := registrationKeys(reg)
+	seenKeys := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if seenKeys[key] {
+			return fmt.Errorf("relay: duplicate exposure %q in registration", key)
 		}
-		if ex.Subdomain {
-			keys = append(keys, "sub:"+ex.ID)
-		}
-		if ex.TCPPort > 0 {
-			keys = append(keys, fmt.Sprintf("tcp:%d", ex.TCPPort))
-		}
-		if ex.UDPPort > 0 {
-			keys = append(keys, fmt.Sprintf("udp:%d", ex.UDPPort))
-		}
+		seenKeys[key] = true
 	}
 	if !s.agents.claim(sess.agent, keys) {
 		return fmt.Errorf("relay: exposure is already owned by another agent")
@@ -1075,4 +1076,13 @@ func (w *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("hijacking not supported")
 	}
 	return h.Hijack()
+}
+
+// registrationKeys is the relay's claim key format for a registration.
+func registrationKeys(reg registration) []string {
+	keys := make([]string, 0, len(reg.Exposes)*3)
+	for _, ex := range reg.Exposes {
+		keys = append(keys, registeredExposeKeys(ex)...)
+	}
+	return keys
 }
