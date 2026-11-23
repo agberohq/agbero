@@ -105,10 +105,117 @@ route "/" {
 - `agent.local` is the local HTTP target for path/subdomain exposures.
 - `enroll` is only the bootstrap. The issued credential is stored at `relay/agents/<name>/credential` in the local Keeper.
 - `token` can be used instead of `enroll` for a pre-provisioned credential.
-- `local_path` defaults to `/`; `local_host` optionally rewrites the Host header.
+- `local_path` defaults to `/` and is prepended after the public prefix is stripped. Set it when the local app must see the public prefix (for example an SPA built with `base: "/app"`).
+- `local_host` optionally rewrites the Host header.
 - `expose "hello"` derives both public names from the label:
   - `relay.example.com/hello`
   - `hello.relay.example.com`
+
+## Path exposures and SPA base paths
+
+A path exposure strips its public prefix by default: `relay.example.com/app/feed`
+reaches the local target as `/feed`. That is correct for a service that owns its
+path, but wrong for an SPA built with a non-root base. SvelteKit/Vite (or any
+app built with `base: "/app"`) serves routes under `/app` and redirects `/` to
+`/app`. If the relay strips `/app`, the app redirects back to `/app`, the relay
+strips it again, and the browser loops:
+
+```text
+https://relay.example.com/app/  -> 302 /app
+  -> agent /                    -> 302 /app
+  -> ...
+```
+
+The app's base and the exposure's public path must match, and the relay must
+preserve the prefix:
+
+```hcl
+expose "app" {
+  via        = "alice"
+  path       = true
+  subdomain  = false
+  local_path = "/app"          # keep the prefix the app expects
+  local_host = "app.localhost"
+}
+```
+
+Now `https://relay.example.com/app/feed` reaches `app.localhost` as
+`/app/feed`; the app's router handles `/feed` and its `/app/...` assets resolve.
+
+- If the app is built for the root (`base: "/"`), leave `local_path` unset (the
+  default `/` strips the public prefix), or expose it on a subdomain where it
+  is already at `/`.
+- The relay has no SPA fallback setting. The app server (Vite preview, Node) or
+  agbero's `web { spa = "on" }` provides `index.html` for client routes.
+- Keep the app's build base and the exposure's public path identical; cache and
+  asset URLs are generated from that base.
+
+An SPA plus API example:
+
+```hcl
+agent "edge" { ... }
+
+route "/" {
+  backend {
+    server { address = "http://127.0.0.1:3000" }   # built with base "/app"
+  }
+
+  expose "app" {
+    via        = "edge"
+    path       = true
+    local_path = "/app"
+    local_host = "app.localhost"
+  }
+
+  expose "backend" {
+    via        = "edge"
+    path       = true
+    local_path = "/v1"          # public /backend/users -> local /v1/users
+    local_host = "api.localhost"
+  }
+}
+```
+
+The app calls `/backend/...`; the relay maps it to the engine's `/v1/...`.
+
+## Agent identity and centralization
+
+`agent` names are relay-global identities, not host labels. Two machines using
+the same name take over each other's session; the relay logs:
+
+```text
+relay agent name collision: the same agent name connected from a different address
+```
+
+Use one unique name per machine/cluster, or give each its own relay.
+
+One agent can publish exposures for many local hosts. Define the agent once and
+reference it with `via` from any host; the local server opens one session per
+agent name and merges all of those hosts' exposures:
+
+```hcl
+# central.hcl
+domains = ["central.localhost"]
+agent "edge" { ... }
+
+# app.hcl
+domains = ["app.localhost"]
+route "/" {
+  ...
+  expose "app" { via = "edge"; path = true; ... }
+}
+```
+
+Exposure identities are relay-global: `path:/<id>`, `sub:<id>`, `tcp:<port>`,
+`udp:<port>`. Duplicates are rejected by host validation, by relay-wide
+validation at load, and by registration. Use distinct IDs; a different agent
+name does not namespace them.
+
+Renaming an agent releases its old claims when the old session closes, so the
+new name can claim the same exposures. If the old process is still connected,
+the relay logs the collision until it stops.
+
+TCP/UDP ports are global socket resources; an agent name cannot namespace them.
 
 ## Enrollment
 
@@ -142,7 +249,14 @@ tcp:15432
 udp:15353
 ```
 
-Ownership is checked on every registration. An exposure already owned by another agent is rejected; the same agent re-registering is idempotent.
+Ownership is checked on every registration. An exposure already owned by
+another agent is rejected (the relay logs it and returns the error to the
+agent); the same agent re-registering is idempotent. Claims are runtime
+ownership: they are released when the owning session closes and when a
+re-registration drops an exposure, and they are not reloaded from Oshodi on
+restart. A renamed agent therefore cannot be blocked forever by a stale claim.
+Duplicate identities within one host are rejected by host validation;
+duplicates across hosts are rejected by the relay-wide validation at load.
 
 ## Public routing
 
@@ -167,7 +281,7 @@ Ownership is checked on every registration. An exposure already owned by another
 
 ## Reload
 
-Relay listeners and agents rebuild on config reload. Existing sessions reconnect with their stored credentials.
+Relay listeners and agents rebuild on config reload. Existing sessions reconnect with their stored credentials. If an agent name changes while the old process is still connected, the relay logs the name collision until the old session closes. A new relay server binary still requires a restart.
 
 ## Limitations
 

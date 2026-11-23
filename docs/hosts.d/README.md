@@ -36,6 +36,12 @@ parsed and structurally validated during authoring.
 | `serverless-worker.hcl` | HTTP-triggered worker processes |
 | `maintenance-fallback.hcl` | Static maintenance fallback |
 
+## Relay
+
+| File | Use case |
+|---|---|
+| `relay-spa.hcl` | Path exposure for an SPA built with a non-root base, plus an API prefix mapped to the engine's `/v1` |
+
 ## Transport and infrastructure
 
 | File | Use case |

@@ -43,7 +43,10 @@ type RelayPolicy struct {
 }
 
 // Agent is the local side of a reverse tunnel. It makes outbound connections
-// only, so the local Agbero never needs a public listener or certificate.
+// only, so the local Agbero never needs a public listener or certificate. The
+// name is a relay-wide identity: two machines using the same name replace each
+// other's session, so use one name per machine/cluster, or one central agent
+// for several local hosts.
 type Agent struct {
 	Name          string       `hcl:"name,label" json:"name"`
 	Relay         string       `hcl:"relay,attr" json:"relay"`
@@ -59,13 +62,18 @@ type Agent struct {
 	Pool int `hcl:"pool,attr" json:"pool"`
 }
 
-// Expose publishes one route to a connected agent. The ID is a single DNS
+// Expose publishes one public identity on the relay. The ID is a single DNS
 // label; the remote domain is fixed by the relay, never supplied by the agent.
+// Path/subdomain IDs and TCP/UDP ports are relay-global, so duplicates are
+// rejected.
 type Expose struct {
-	ID        string       `hcl:"id,label" json:"id"`
-	Via       string       `hcl:"via,attr" json:"via"`
-	Path      bool         `hcl:"path,attr" json:"path"`
-	Subdomain bool         `hcl:"subdomain,attr" json:"subdomain"`
+	ID        string `hcl:"id,label" json:"id"`
+	Via       string `hcl:"via,attr" json:"via"`
+	Path      bool   `hcl:"path,attr" json:"path"`
+	Subdomain bool   `hcl:"subdomain,attr" json:"subdomain"`
+	// LocalPath is prepended to the suffix left after the public prefix is
+	// stripped. Set it to preserve an app's base path (e.g. an SPA built with
+	// base "/app" needs local_path = "/app" to avoid a redirect loop).
 	LocalPath string       `hcl:"local_path,attr" json:"local_path,omitempty"`
 	LocalHost string       `hcl:"local_host,attr" json:"local_host,omitempty"`
 	TCP       *RelayTarget `hcl:"tcp,block" json:"tcp,omitempty"`
