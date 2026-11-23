@@ -357,7 +357,7 @@ export default async function({ find, on, onUnmount, ready, inject }) {
     // agbero.hcl is missing from this page.
     const ALL_BLOCKS = [
         ['bind', 'Listeners'], ['general', 'General'], ['timeouts', 'Timeouts'], ['storage', 'Storage'],
-        ['admin', 'Admin'], ['api', 'API'], ['mcp', 'MCP'], ['security', 'Security'], ['rateLimits', 'Rate limits'],
+        ['admin', 'Admin'], ['api', 'API'], ['security', 'Security'], ['rateLimits', 'Rate limits'],
         ['logging', 'Logging'], ['gossip', 'Cluster (gossip)'], ['lets_encrypt', "Let's Encrypt"],
         ['fallback', 'Global fallback'], ['error_pages', 'Error pages'], ['tunnels', 'Tunnels'], ['env', 'Environment'],
     ];

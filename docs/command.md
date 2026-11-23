@@ -556,7 +556,7 @@ The path comes from `logging.file.path`; if unset, Agbero uses
 
 ### `scan` - Read-Only Posture Scan
 
-Checks configuration, security, storage permissions, hosts, TLS, MCP, and
+Checks configuration, security, storage permissions, hosts, TLS, and
 Keeper posture without changing anything. It is a report, not a repair command.
 
 **Usage:**

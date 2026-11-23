@@ -36,7 +36,6 @@ import (
 	"github.com/agberohq/agbero/internal/hub/tlss"
 	"github.com/agberohq/agbero/internal/middleware/firewall"
 	"github.com/agberohq/agbero/internal/operation/api"
-	agmcp "github.com/agberohq/agbero/internal/operation/mcp"
 	"github.com/agberohq/agbero/internal/pkg/parser"
 	"github.com/agberohq/agbero/internal/pkg/revoke"
 	"github.com/agberohq/agbero/internal/pkg/security"
@@ -44,7 +43,6 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
 	"github.com/agberohq/keeper"
 	"github.com/agberohq/oshodi"
-	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/olekukonko/errors"
 	"github.com/olekukonko/jack"
 	"github.com/olekukonko/ll"
@@ -94,17 +92,10 @@ type Server struct {
 
 	totpHandler *api.TOTP
 	apiShared   *api.Shared
-
-	mcpSrv       *sdk.Server
-	mcpToken     *agmcp.TokenStore
-	mcpTokens    *agmcp.TokenRegistry
-	mcpStats     *agmcp.Stats
-	mcpAudit     *agmcp.Auditor
-	mcpStartedAt time.Time
 }
 
 func NewServer(opts ...Option) *Server {
-	s := &Server{mcpStartedAt: time.Now()}
+	s := &Server{}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -358,19 +349,9 @@ func (s *Server) Start(configPath string) error {
 		}
 	}
 
-	if s.revokeStore != nil {
-		if reg, err := agmcp.OpenTokenRegistryBucket(s.revokeStore.DB()); err == nil {
-			s.mcpTokens = reg
-		} else {
-			s.logger.Fields("err", err).Warn("mcp token registry unavailable")
-		}
-	}
-
 	if s.controlPath != "" {
 		cs := control.NewServer(s.controlPath)
 		cs.Handle("revoke.add", s.controlRevoke)
-		cs.Handle("token.registry.add", s.controlTokenAdd)
-		cs.Handle("token.registry.list", s.controlTokenList)
 		if err := cs.Start(); err != nil {
 			return errors.Newf("control socket: %w", err)
 		}
@@ -854,30 +835,6 @@ type controlRevokeRequest struct {
 	JTI       string    `json:"jti"`
 	Service   string    `json:"service"`
 	ExpiresAt time.Time `json:"expires_at"`
-}
-
-func (s *Server) controlTokenAdd(_ context.Context, raw json.RawMessage) (any, error) {
-	if s.mcpTokens == nil {
-		return nil, errors.New("MCP token registry unavailable")
-	}
-	var rec agmcp.TokenRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, err
-	}
-	if rec.JTI == "" {
-		return nil, errors.New("jti is required")
-	}
-	if err := s.mcpTokens.Add(rec); err != nil {
-		return nil, err
-	}
-	return map[string]bool{"ok": true}, nil
-}
-
-func (s *Server) controlTokenList(context.Context, json.RawMessage) (any, error) {
-	if s.mcpTokens == nil {
-		return nil, errors.New("MCP token registry unavailable")
-	}
-	return s.mcpTokens.List(), nil
 }
 
 func (s *Server) controlRevoke(_ context.Context, raw json.RawMessage) (any, error) {

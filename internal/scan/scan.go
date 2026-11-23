@@ -64,7 +64,6 @@ func Run(g *alaye.Global, hosts map[string]*alaye.Host, paths Paths) Report {
 	r.checkSecurity(g)
 	r.checkStorage(g, paths)
 	r.checkHosts(g, hosts)
-	r.checkMCP(g)
 	sort.SliceStable(r.Findings, func(i, j int) bool {
 		return rank(r.Findings[i].Severity) > rank(r.Findings[j].Severity)
 	})
@@ -77,7 +76,7 @@ func (r *Report) add(s Severity, code, message, evidence, fix string) {
 
 func (r *Report) checkAdmin(g *alaye.Global) {
 	if !g.Admin.Enabled.Active() {
-		r.add(Low, "admin.disabled", "Admin plane is disabled", "admin.enabled = off", "enable the admin plane if you need UI/token/MCP management")
+		r.add(Low, "admin.disabled", "Admin plane is disabled", "admin.enabled = off", "enable the admin plane if you need the UI or token management")
 		return
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(g.Admin.Address))
@@ -203,24 +202,6 @@ func (r *Report) checkHosts(g *alaye.Global, hosts map[string]*alaye.Host) {
 				}
 			}
 		}
-	}
-}
-
-func (r *Report) checkMCP(g *alaye.Global) {
-	if !g.MCP.Enabled.Active() {
-		return
-	}
-	if broadCIDR(g.MCP.AllowedIPs) {
-		r.add(High, "mcp.allowlist.broad", "MCP allows every address", strings.Join(g.MCP.AllowedIPs, ", "), "restrict mcp.allowed_ips")
-	}
-	if g.MCP.RateLimit == "" {
-		r.add(Low, "mcp.rate_limit.missing", "MCP rate limit is empty", "", "set mcp.rate_limit")
-	}
-	if g.MCP.AuditFile == "" {
-		r.add(Low, "mcp.audit.default", "MCP audit uses the default data-directory file", "", "set mcp.audit_file if you need a dedicated audit destination")
-	}
-	if g.MCP.Read.Enabled.Active() && len(g.MCP.Read.Allow) == 0 {
-		r.add(Medium, "mcp.read.empty", "MCP read class is enabled without capabilities", "", "allow only the capabilities you need")
 	}
 }
 

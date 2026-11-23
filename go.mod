@@ -31,7 +31,6 @@ require (
 	github.com/landlock-lsm/go-landlock v0.11.2
 	github.com/markbates/goth v1.82.0
 	github.com/minio/selfupdate v0.6.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/olekukonko/errors v1.3.0
 	github.com/olekukonko/jack v0.0.0-20261031191033-176ae76d7ebc
 	github.com/olekukonko/ll v0.1.10-0.20261030161600-b146657928ce
@@ -112,7 +111,6 @@ require (
 	github.com/goccy/go-yaml v1.19.2 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
-	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect
 	github.com/hashicorp/go-metrics v0.7.0 // indirect
