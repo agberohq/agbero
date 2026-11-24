@@ -83,26 +83,26 @@ func Logging(cfg *alaye.Logging, devMode bool, sm *jack.Shutdown) (*ll.Logger, e
 			victoria.WithDevMode(devMode),
 		)
 		if err != nil {
-			return nil, err
-		}
-		if err := vl.Ping(); err != nil {
-			return nil, err
-		}
+			fmt.Fprintf(os.Stderr, "WARN: VictoriaLogs sink disabled: %v\n", err)
+		} else if pingErr := vl.Ping(); pingErr != nil {
+			fmt.Fprintf(os.Stderr, "WARN: VictoriaLogs sink disabled: %v\n", pingErr)
+			_ = vl.Close()
+		} else {
+			batchSize := cfg.Victoria.BatchSize
+			if batchSize <= 0 {
+				batchSize = def.DefaultVictoriaBatch
+			}
 
-		batchSize := cfg.Victoria.BatchSize
-		if batchSize <= 0 {
-			batchSize = def.DefaultVictoriaBatch
+			buffered := lh.NewBuffered(vl,
+				lh.WithBatchSize(batchSize),
+				lh.WithFlushInterval(def.DefaultFlushInterval),
+				lh.WithMaxBuffer(def.DefaultMaxBuffer),
+			)
+
+			handlers = append(handlers, buffered)
+			_ = sm.Register(buffered)
+			_ = sm.Register(vl)
 		}
-
-		buffered := lh.NewBuffered(vl,
-			lh.WithBatchSize(batchSize),
-			lh.WithFlushInterval(def.DefaultFlushInterval),
-			lh.WithMaxBuffer(def.DefaultMaxBuffer),
-		)
-
-		handlers = append(handlers, buffered)
-		_ = sm.Register(buffered)
-		_ = sm.Register(vl)
 	}
 
 	multi := lh.NewMultiHandler(handlers...)
