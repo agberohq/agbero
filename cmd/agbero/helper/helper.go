@@ -52,6 +52,7 @@ func (h *Helper) Admin() *Admin          { return &Admin{p: h} }
 func (h *Helper) Run() *Run              { return &Run{p: h} }
 func (h *Helper) Service() *Service      { return &Service{p: h} }
 
-func (h *Helper) Scan() *Scan { return &Scan{p: h} }
+func (h *Helper) Scan() *Scan     { return &Scan{p: h} }
+func (h *Helper) Doctor() *Doctor { return &Doctor{p: h} }
 
 func (h *Helper) Log() *Log { return &Log{p: h} }

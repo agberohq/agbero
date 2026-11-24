@@ -66,4 +66,10 @@ type Config struct {
 	KeeperOutFile    string
 
 	AdminPassword string
+
+	DoctorJSON    bool
+	DoctorLogs    int
+	DoctorTimeout time.Duration
+	DoctorNoLive  bool
+	DoctorVerbose bool
 }

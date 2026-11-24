@@ -566,8 +566,28 @@ agbero scan --json
 ```
 
 Findings include severity, code, evidence, and a suggested fix. JSON output is
-suitable for automation. A future `agbero doctor` command may apply selected
-fixes; `scan` itself never writes.
+suitable for automation. `scan` itself never writes.
+
+---
+
+### `doctor` - Diagnose the Running Installation
+
+Checks configuration, storage, every configured TCP listener, admin/backend
+connections, TLS certificates, logs, process ownership, and system resources.
+`agbero health` is an alias.
+
+**Usage:**
+```bash
+agbero doctor
+agbero doctor --json
+agbero doctor --offline
+agbero doctor --verbose
+```
+
+The result is a table with `Status`, `Area`, `Check`, `Detail`, and `Fix`.
+`FAIL` rows exit with status 1; `WARN` rows exit 0. Use `--json` for automation.
+The command is read-only. See the [Doctor guide](./doctor.md) for the full
+check list.
 
 ---
 

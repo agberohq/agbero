@@ -15,6 +15,7 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
+	"github.com/agberohq/agbero/internal/doctor"
 	"github.com/agberohq/agbero/internal/hub/authority"
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/hub/tlss"
@@ -374,6 +375,20 @@ func main() {
 	var scanJSON bool
 	cmdScan.Bool(&scanJSON, "", "json", "Output findings as JSON")
 
+	cmdDoctor := flaggy.NewSubcommand("doctor")
+	cmdDoctor.Description = "Diagnose config, storage, listeners, connections, TLS, logs, and process"
+	cmdHealth := flaggy.NewSubcommand("health")
+	cmdHealth.Description = "Alias for doctor"
+	cfg.DoctorLogs = 200
+	cfg.DoctorTimeout = 2 * time.Second
+	for _, cmd := range []*flaggy.Subcommand{cmdDoctor, cmdHealth} {
+		cmd.Bool(&cfg.DoctorJSON, "j", "json", "Output the report as JSON")
+		cmd.Int(&cfg.DoctorLogs, "n", "log-lines", "Log lines to inspect")
+		cmd.Duration(&cfg.DoctorTimeout, "t", "timeout", "Per-check timeout")
+		cmd.Bool(&cfg.DoctorNoLive, "o", "offline", "Skip live port and connection probes")
+		cmd.Bool(&cfg.DoctorVerbose, "v", "verbose", "Show untruncated details")
+	}
+
 	cmdHome := flaggy.NewSubcommand("home")
 	cmdHome.Description = "Print or navigate to the agbero configuration directory"
 	var homeTarget, homeAction string
@@ -416,6 +431,8 @@ func main() {
 	flaggy.AttachSubcommand(cmdCluster, 1)
 	flaggy.AttachSubcommand(cmdLog, 1)
 	flaggy.AttachSubcommand(cmdScan, 1)
+	flaggy.AttachSubcommand(cmdDoctor, 1)
+	flaggy.AttachSubcommand(cmdHealth, 1)
 	flaggy.AttachSubcommand(cmdHome, 1)
 	flaggy.AttachSubcommand(cmdServe, 1)
 	flaggy.AttachSubcommand(cmdProxy, 1)
@@ -433,7 +450,7 @@ func main() {
 		return
 	}
 
-	if cmdScan.Used && scanJSON {
+	if (cmdScan.Used && scanJSON) || ((cmdDoctor.Used || cmdHealth.Used) && cfg.DoctorJSON) {
 		cfg.Silent = true
 	}
 	welcome(cfg.Silent)
@@ -516,6 +533,19 @@ func main() {
 		return
 	}
 
+	if cmdDoctor.Used || cmdHealth.Used {
+		opts := doctor.Options{
+			LogLines: cfg.DoctorLogs,
+			Timeout:  cfg.DoctorTimeout,
+			NoLive:   cfg.DoctorNoLive,
+			Verbose:  cfg.DoctorVerbose,
+		}
+		if hel.Doctor().Run(resolvedPath, opts, cfg.DoctorJSON) {
+			os.Exit(1)
+		}
+		return
+	}
+
 	if cmdUninstall.Used {
 		svcConfig := &service.Config{
 			Name:        def.Name,
@@ -527,7 +557,7 @@ func main() {
 		return
 	}
 
-	needsConfig := cmdRun.Used || cmdConfig.Used || cmdHost.Used || cmdServiceStart.Used || cmdKeeper.Used || cmdAdmin.Used || cmdScan.Used || cmdLog.Used || cmdRelay.Used
+	needsConfig := cmdRun.Used || cmdConfig.Used || cmdHost.Used || cmdServiceStart.Used || cmdKeeper.Used || cmdAdmin.Used || cmdScan.Used || cmdDoctor.Used || cmdHealth.Used || cmdLog.Used || cmdRelay.Used
 	if needsConfig && !configExists {
 		if strings.TrimSpace(cfg.ConfigPath) != "" {
 			cli.Abort("config file not found at: ", cfg.ConfigPath)

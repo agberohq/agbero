@@ -48,6 +48,7 @@ Navigate through the documentation to master Agbero:
 
 - [**Installation Guide**](./install.md) - Get Agbero running on Linux, macOS, or Windows.
 - [**Command Line**](./command.md) - Using Agbero from the command line.
+- [**Doctor**](./doctor.md) - Diagnose configuration, storage, listeners, connections, logs, TLS, and process in one table.
 - [**Global Config**](./global.md) - Configure bind addresses, TLS, logging, rate limits, and clustering.
 - [**Host Config**](./host.md) - Define routes, backends, auth, and TLS per virtual host.
 - [**Serverless Guide**](./serverless.md) - REST proxying, workers, and scheduled tasks without the cloud.
