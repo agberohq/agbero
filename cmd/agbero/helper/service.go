@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/agberohq/agbero/internal/setup"
 	"github.com/kardianos/service"
 	"github.com/olekukonko/errors"
+	"github.com/shirou/gopsutil/v3/process"
 )
 
 type Service struct {
@@ -156,11 +158,28 @@ func (s *Service) Start(svc service.Service, configPath string) {
 		return
 	}
 	u := ui.New()
+	stale := serviceStale(svc, configPath)
+	if stale {
+		removeStalePID(configPath)
+		u.Render(func() {
+			u.WarnLine("service manager reports running but the pid is dead; forcing a restart")
+		})
+	}
 	u.Render(func() { u.Step("run", "starting system service") })
-	if err := svc.Start(); err != nil {
+	var err error
+	if stale {
+		err = svc.Restart()
+		if err != nil {
+			_ = svc.Stop()
+			err = svc.Start()
+		}
+	} else {
+		err = svc.Start()
+	}
+	if err != nil {
 		s.p.UI().Abort(s.mapError(err, "start"))
 	}
-	if !waitRunning(svc, 8*time.Second) {
+	if !waitRunning(svc, configPath, 8*time.Second) {
 		s.p.UI().Abort("service did not stay running — check: journalctl -u " + def.Name + " -n 80 --no-pager")
 	}
 	u.Render(func() { u.SuccessLine("service started") })
@@ -184,20 +203,33 @@ func (s *Service) Restart(svc service.Service, configPath string) {
 		return
 	}
 	u := ui.New()
-	u.Render(func() {
-		u.Step("run", "stopping system service")
-	})
-	if err := svc.Stop(); err != nil {
-		s.p.UI().Abort(s.mapError(err, "stop"))
+	stale := serviceStale(svc, configPath)
+	if stale {
+		removeStalePID(configPath)
+		u.Render(func() {
+			u.WarnLine("service manager reports running but the pid is dead; forcing a restart")
+		})
 	}
-	time.Sleep(2 * time.Second)
-	u.Render(func() {
-		u.Step("run", "starting system service")
-	})
-	if err := svc.Start(); err != nil {
-		s.p.UI().Abort(s.mapError(err, "start"))
+	if stale {
+		u.Render(func() { u.Step("run", "restarting system service") })
+		if err := svc.Restart(); err != nil {
+			_ = svc.Stop()
+			if startErr := svc.Start(); startErr != nil {
+				s.p.UI().Abort(s.mapError(startErr, "restart"))
+			}
+		}
+	} else {
+		u.Render(func() { u.Step("run", "stopping system service") })
+		if err := svc.Stop(); err != nil {
+			s.p.UI().Abort(s.mapError(err, "stop"))
+		}
+		time.Sleep(2 * time.Second)
+		u.Render(func() { u.Step("run", "starting system service") })
+		if err := svc.Start(); err != nil {
+			s.p.UI().Abort(s.mapError(err, "start"))
+		}
 	}
-	if !waitRunning(svc, 8*time.Second) {
+	if !waitRunning(svc, configPath, 8*time.Second) {
 		s.p.UI().Abort("service did not stay running — check: journalctl -u " + def.Name + " -n 80 --no-pager")
 	}
 	u.Render(func() { u.SuccessLine("service restarted") })
@@ -210,30 +242,79 @@ func (s *Service) Status(svc service.Service, configPath string) {
 		s.p.UI().Abort(s.mapError(err, "status"))
 	}
 
-	statusStr := "unknown"
-	switch status {
-	case service.StatusRunning:
-		statusStr = "running"
-	case service.StatusStopped:
-		statusStr = "stopped"
-	case service.StatusUnknown:
-		statusStr = "unknown"
+	pidVal, pidFile, _ := servicePID(configPath)
+	pid := ""
+	if pidVal > 0 {
+		pid = strconv.Itoa(int(pidVal))
 	}
+	stale := status == service.StatusRunning && pidVal > 0 && !pidAlive(pidVal)
 
-	var pid string
-	if status == service.StatusRunning {
-		if global, err := loadGlobal(configPath); err == nil && global.Storage.DataDir != "" {
-			pidFile := global.Storage.DataDir.FilePath(def.DefaultPIDName)
-			if data, err := os.ReadFile(pidFile); err == nil {
-				pid = strings.TrimSpace(string(data))
-			}
-		}
+	statusStr := "unknown"
+	switch {
+	case stale:
+		statusStr = "stale"
+	case status == service.StatusRunning:
+		statusStr = "running"
+	case status == service.StatusStopped:
+		statusStr = "stopped"
 	}
 
 	u := ui.New()
 	u.Render(func() {
 		u.ServiceStatus(statusStr, pid, configPath)
+		if stale {
+			u.WarnLine(fmt.Sprintf("the service manager says running, but pid %d is not alive (%s); run: sudo agbero service restart", pidVal, pidFile))
+		}
 	})
+}
+
+// servicePID reads the agbero pid file and returns its process id and path.
+func servicePID(configPath string) (int32, string, error) {
+	global, err := loadGlobal(configPath)
+	if err != nil {
+		return 0, "", err
+	}
+	if global.Storage.DataDir == "" {
+		return 0, "", nil
+	}
+	pidFile := global.Storage.DataDir.FilePath(def.DefaultPIDName)
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return 0, pidFile, err
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 32)
+	if err != nil {
+		return 0, pidFile, err
+	}
+	return int32(value), pidFile, nil
+}
+
+func pidAlive(pid int32) bool {
+	if pid <= 0 {
+		return false
+	}
+	exists, err := process.PidExists(pid)
+	return err == nil && exists
+}
+
+func serviceStale(svc service.Service, configPath string) bool {
+	st, err := svc.Status()
+	if err != nil || st != service.StatusRunning {
+		return false
+	}
+	pid, _, err := servicePID(configPath)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return !pidAlive(pid)
+}
+
+func removeStalePID(configPath string) {
+	pid, path, err := servicePID(configPath)
+	if err != nil || path == "" || pid <= 0 || pidAlive(pid) {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 func (s *Service) mapError(err error, cmd string) error {
@@ -287,12 +368,17 @@ func (s *Service) unlockWaiting(configPath string) {
 	ui.New().SuccessLine("keeper unlocked")
 }
 
-func waitRunning(svc service.Service, timeout time.Duration) bool {
+func waitRunning(svc service.Service, configPath string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
 		status, err := svc.Status()
 		if err == nil && status == service.StatusRunning {
-			return true
+			pid, _, pidErr := servicePID(configPath)
+			// With no pid file there is nothing to verify; trust the service
+			// manager. With one, require the recorded process to be alive.
+			if pidErr != nil || pid <= 0 || pidAlive(pid) {
+				return true
+			}
 		}
 		if time.Now().After(deadline) {
 			return false

@@ -287,7 +287,7 @@ func (u *UI) StatusBadge(status string) *UI {
 		dot, text = u.s(u.theme.Secondary), u.s(u.theme.Secondary)
 	case "unknown", "pending", "starting":
 		dot, text = u.s(u.theme.Warn), u.s(u.theme.Warn)
-	case "error", "failed", "critical":
+	case "error", "failed", "critical", "stale":
 		dot, text = u.s(u.theme.Danger), u.s(u.theme.Danger)
 	default:
 		dot, text = u.s(u.theme.Secondary), u.s(u.theme.Primary)

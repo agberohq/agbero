@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -162,5 +163,41 @@ func TestServicePreflightRejectsInsecurePassphraseFile(t *testing.T) {
 	err := svc.preflightCheck(configPath)
 	if err == nil || !strings.Contains(err.Error(), "accessible by other users") {
 		t.Fatalf("error = %v, want insecure mode rejection", err)
+	}
+}
+
+func TestServicePIDAndStaleRemoval(t *testing.T) {
+	dir := t.TempDir()
+	configPath := writePreflightConfig(t, dir)
+	dataDir := filepath.Join(dir, "data.d")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(dataDir, "agbero.pid")
+
+	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pid, path, err := servicePID(configPath)
+	if err != nil {
+		t.Fatalf("servicePID: %v", err)
+	}
+	if pid != int32(os.Getpid()) || path != pidFile {
+		t.Fatalf("servicePID = %d, %q; want %d, %q", pid, path, os.Getpid(), pidFile)
+	}
+	if !pidAlive(pid) {
+		t.Fatal("current pid should be alive")
+	}
+
+	const deadPID = int32(1 << 30)
+	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", deadPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pidAlive(deadPID) {
+		t.Fatalf("%d should not be alive", deadPID)
+	}
+	removeStalePID(configPath)
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Fatalf("stale pid file was not removed: %v", err)
 	}
 }
