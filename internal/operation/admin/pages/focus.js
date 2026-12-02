@@ -67,7 +67,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (tab === 'logs') loadLogs();
     }
 
-    // ── data shaping ────────────────────────────────────────────────────────
+    // data shaping
 
     function backendState(b) {
         const s = b.health?.status || '';
@@ -126,7 +126,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         prev = s;
     }
 
-    // ── rendering ───────────────────────────────────────────────────────────
+    // rendering
 
     function kpi(label, value, foot = '', cls = '') {
         return `<div class="fw-kpi ${cls}"><div class="fw-kpi-label">${label}</div><div class="fw-kpi-value">${value}</div>${foot ? `<div class="fw-kpi-foot">${foot}</div>` : ''}</div>`;
@@ -236,7 +236,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         el.innerHTML = rows.length ? rows.join('') : '<div class="fw-empty">No recent log lines for this host.</div>';
     }
 
-    // ── loop ────────────────────────────────────────────────────────────────
+    // loop
 
     async function tick() {
         const data = await api.fetchUptime();

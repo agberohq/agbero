@@ -45,7 +45,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         history.replaceState(null, '', '#/routes?' + p.toString());
     }
 
-    // ── model ───────────────────────────────────────────────────────────────
+    // model
     const hostCfg = () => cfg?.hosts?.[state.host] || {};
     const hostStat = () => uptime?.hosts?.[state.host] || {};
 
@@ -212,7 +212,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         return `<div class="rm-box"><h3><span>${esc(title)}</span></h3>${rows.length ? `<dl class="rm-kv">${rows.join('')}</dl>` : `<div class="rm-empty">${esc(empty)}</div>`}</div>`;
     }
 
-    // ── render ──────────────────────────────────────────────────────────────
+    // render
     function renderHead(e) {
         const t = find('#rmTitle'), sub = find('#rmSub');
         if (t) t.textContent = e ? `${state.host}  ${e.label}` : state.host || 'Routes';
@@ -437,7 +437,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         Out.to(slot).module('/pages/intercept.js', '/pages/intercept.html', { embedded: true, host: state.host, route: e.label }).render();
     }
 
-    // ── relay client: agents on the host, exposures on this route ──────────
+    // relay client: agents on the host, exposures on this route
     // Edits go to /api/v1/auth/{host}/relay/*, which patches the HCL in place
     // (comments survive) and validates the whole host before writing.
     // Secrets are write-only: the field is blank and blank means "keep".
@@ -577,7 +577,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         renderTab();
     }
 
-    // ── load ────────────────────────────────────────────────────────────────
+    // load
     async function loadConfig() {
         const fresh = await api.fetchConfig();
         if (fresh?.hosts) { cfg = fresh; store.set('lastConfig', fresh); }
@@ -620,7 +620,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (state.tab === 'logs') renderLogs(current());
     }
 
-    // ── events ──────────────────────────────────────────────────────────────
+    // events
     on('#rmHost', 'change', (ev, el) => { state.host = el.value; state.route = ''; state.hcl = ''; setURL(); loadStats().then(renderAll); });
     on('[data-rm-route]', 'click', (ev, el) => { state.route = el.dataset.rmRoute; state.backend = ''; renderAll(); setURL(); });
     on('[data-rm-tab]', 'click', (ev, el) => setTab(el.dataset.rmTab));

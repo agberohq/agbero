@@ -254,9 +254,9 @@ func TestADMIN_WizardHCLRoundTripsTCPAndServerless(t *testing.T) {
 	}
 }
 
-// TestADMIN_CreateHostHCLWithoutContentType is the regression for the oja `raw`
-// bug: the wizard posts HCL with no Content-Type (oja used to strip the one the
-// caller set), and the handler answered "Invalid JSON payload" because an absent
+// TestADMIN_CreateHostHCLWithoutContentType covers a regression where the
+// wizard posts HCL with no Content-Type (oja used to strip the one the caller
+// set), and the handler answered "Invalid JSON payload" because an absent
 // header was treated as JSON. The server now sniffs the body.
 func TestADMIN_CreateHostHCLWithoutContentType(t *testing.T) {
 	router, hm, _ := newHostAPI(t)
