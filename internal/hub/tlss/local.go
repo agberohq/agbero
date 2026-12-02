@@ -145,9 +145,14 @@ func (ci *Local) HasCertutil() bool {
 
 // EnsureForHost ensures a certificate exists for a specific host and port.
 func (ci *Local) EnsureForHost(host string, port int) (certFile, keyFile string, err error) {
+	return ci.EnsureForHosts([]string{host}, port)
+}
+
+// EnsureForHosts generates one certificate covering every name in hosts.
+func (ci *Local) EnsureForHosts(hosts []string, port int) (certFile, keyFile string, err error) {
 	ci.mu.Lock()
 	defer ci.mu.Unlock()
-	ci.certHosts = []string{host}
+	ci.certHosts = append([]string(nil), hosts...)
 	ci.port = port
 	return ci.ensureLocalhostCertUnlocked()
 }
@@ -250,7 +255,7 @@ func (ci *Local) generateCAFilesOnly() error {
 		return errors.Newf("generate serial: %w", err)
 	}
 
-	commonName := fmt.Sprintf("%s Development CA", def.Name)
+	commonName := localCACommonName()
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
@@ -362,21 +367,22 @@ func (ci *Local) generateLeaf(domain string) error {
 		"ip_addresses", ipAddresses,
 	).Debug("generating local leaf certificate SANs")
 
-	commonName := fmt.Sprintf("%s Development CA", def.Name)
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			Organization:       []string{def.Organization},
 			OrganizationalUnit: []string{fmt.Sprintf("%s Development", def.Name)},
-			CommonName:         commonName,
+			CommonName:         localLeafCommonName(ci.certHosts),
 			Country:            []string{"NG"},
 		},
-		DNSNames:    dnsNames,
-		IPAddresses: ipAddresses,
-		NotBefore:   time.Now(),
-		NotAfter:    time.Now().Add(2 * 365 * 24 * time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              dnsNames,
+		IPAddresses:           ipAddresses,
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(2 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
 	}
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, &template, caCert, &priv.PublicKey, caKey)
@@ -452,6 +458,13 @@ func (ci *Local) validateCertificateBytes(certData, keyData []byte) error {
 	if err != nil {
 		return errors.Newf("parse leaf: %w", err)
 	}
+	if leaf.IsCA {
+		return errors.New("local leaf must not be a CA certificate")
+	}
+	cn := strings.TrimSpace(leaf.Subject.CommonName)
+	if cn == "" || strings.EqualFold(cn, localCACommonName()) {
+		return errors.Newf("local leaf has invalid common name %q", cn)
+	}
 
 	now := time.Now()
 	if now.After(leaf.NotAfter) {
@@ -465,6 +478,9 @@ func (ci *Local) validateCertificateBytes(certData, keyData []byte) error {
 		target, ok := normalizeHostForVerify(raw)
 		if !ok {
 			continue
+		}
+		if !leafHasName(leaf, target) {
+			return errors.Newf("certificate SAN does not contain %q", target)
 		}
 		if strings.HasPrefix(target, "*.") {
 			testHost := "example" + target[1:]
@@ -627,4 +643,67 @@ func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
 		return key, nil
 	}
 	return x509.ParseECPrivateKey(der)
+}
+
+func localCACommonName() string {
+	return fmt.Sprintf("%s Development CA", def.Name)
+}
+
+func localLeafCommonName(hosts []string) string {
+	for _, raw := range hosts {
+		if norm, ok := normalizeHostForVerify(raw); ok && norm != "" {
+			return norm
+		}
+	}
+	return def.Localhost
+}
+
+// localLeafOK reports whether a cached local certificate is a sane leaf for
+// host. This rejects the historical CA-CN leaf and forces regeneration.
+func localLeafOK(cert *tls.Certificate, host string) bool {
+	if cert == nil {
+		return false
+	}
+	leaf := cert.Leaf
+	if leaf == nil && len(cert.Certificate) > 0 {
+		leaf, _ = x509.ParseCertificate(cert.Certificate[0])
+		cert.Leaf = leaf
+	}
+	if leaf == nil || leaf.IsCA {
+		return false
+	}
+	cn := strings.TrimSpace(leaf.Subject.CommonName)
+	if cn == "" || strings.EqualFold(cn, localCACommonName()) {
+		return false
+	}
+	if host != "" {
+		if !leafHasName(leaf, host) {
+			return false
+		}
+		if err := leaf.VerifyHostname(host); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func leafHasName(leaf *x509.Certificate, name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	if ip := net.ParseIP(name); ip != nil {
+		for _, candidate := range leaf.IPAddresses {
+			if candidate.Equal(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, candidate := range leaf.DNSNames {
+		if strings.EqualFold(strings.TrimSpace(candidate), name) {
+			return true
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(leaf.Subject.CommonName), name)
 }
