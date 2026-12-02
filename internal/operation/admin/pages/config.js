@@ -353,6 +353,49 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         el.innerHTML = _highlightJson(config);
     }
 
+    // Every top-level global block, flattened, so nothing configured in
+    // agbero.hcl is missing from this page.
+    const ALL_BLOCKS = [
+        ['bind', 'Listeners'], ['general', 'General'], ['timeouts', 'Timeouts'], ['storage', 'Storage'],
+        ['admin', 'Admin'], ['api', 'API'], ['security', 'Security'], ['rateLimits', 'Rate limits'],
+        ['logging', 'Logging'], ['gossip', 'Cluster (gossip)'], ['lets_encrypt', "Let's Encrypt"],
+        ['fallback', 'Global fallback'], ['error_pages', 'Error pages'], ['tunnels', 'Tunnels'], ['env', 'Environment'],
+    ];
+    const SECRET_KEY = /secret|password|passphrase|token|private|key$|cookie/i;
+    function flattenCfg(obj, prefix = '', out = []) {
+        if (obj == null) return out;
+        if (Array.isArray(obj)) {
+            if (!obj.length) return out;
+            if (obj.every(v => v == null || typeof v !== 'object')) { out.push([prefix, obj.join(', ')]); return out; }
+            obj.forEach((v, i) => flattenCfg(v, `${prefix}[${i}]`, out));
+            return out;
+        }
+        if (typeof obj === 'object') { for (const [k, v] of Object.entries(obj)) flattenCfg(v, prefix ? `${prefix}.${k}` : k, out); return out; }
+        if (obj === '' || obj === 'unknown') return out;
+        out.push([prefix, String(obj)]);
+        return out;
+    }
+    const escHtml = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    function renderAllSettings(g) {
+        const el = find('#configAll');
+        if (!el) return;
+        const term = (find('#configAllSearch')?.value || '').trim().toLowerCase();
+        const html = ALL_BLOCKS.map(([key, title]) => {
+            let value = g[key];
+            if (key === 'env' && value) value = Object.fromEntries(Object.keys(value).map(k => [k, '(set)']));
+            const rows = flattenCfg(value).filter(([k, v]) => !term || (key + '.' + k + ' ' + v).toLowerCase().includes(term));
+            if (!rows.length) return '';
+            const items = rows.map(([k, v]) => {
+                const masked = SECRET_KEY.test(k) && v && !/^(ss|env):\/\/|^env\./.test(v) && v !== 'true' && v !== 'false';
+                return detailItem(escHtml(k), masked ? '••••••' : `<code style="font-size:11px;">${escHtml(v)}</code>`);
+            }).join('');
+            return `<details class="config-section config-collapse" ${term ? 'open' : ''} style="margin:6px 0;">
+                <summary class="config-section-summary"><span>${escHtml(title)}</span><span style="font-size:10px;color:var(--text-mute);">${rows.length}</span></summary>
+                <div class="config-details-grid">${items}</div></details>`;
+        }).join('');
+        el.innerHTML = html || '<div class="config-note">No settings match.</div>';
+    }
+
     function renderAll(config, uptime) {
         if (!config || config.__offline) return;
         const g = config.global || {};
@@ -367,6 +410,7 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         renderRuntimeSettings(uptime);
         renderFeatureFlags(config);
         renderGitSection(uptime?.git || store.get('gitStats') || {});
+        renderAllSettings(g);
         renderRawConfig(config);
     }
 
@@ -407,5 +451,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         if (btn) btn.textContent = _rawExpanded ? 'Collapse' : 'Expand';
     });
 
+    on('#configAllSearch', 'input', () => { const c = _fullConfig || store.get('lastConfig'); if (c?.global) renderAllSettings(c.global); });
     ready();
 }

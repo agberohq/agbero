@@ -54,8 +54,8 @@ func Logging(cfg *alaye.Logging, devMode bool, sm *jack.Shutdown) (*ll.Logger, e
 				timestamp := time.Now().Format("20060102-150405.000000")
 				backupName := logPath + "." + timestamp
 
-				if runtime.GOOS == "windows" {
-					time.Sleep(50 * time.Millisecond)
+				if runtime.GOOS == def.Windows {
+					time.Sleep(def.DefaultLogRenameDelay)
 				}
 
 				if err := os.Rename(logPath, backupName); err != nil {
@@ -83,32 +83,35 @@ func Logging(cfg *alaye.Logging, devMode bool, sm *jack.Shutdown) (*ll.Logger, e
 			victoria.WithDevMode(devMode),
 		)
 		if err != nil {
-			return nil, err
-		}
-		if err := vl.Ping(); err != nil {
-			return nil, err
-		}
+			fmt.Fprintf(os.Stderr, "WARN: VictoriaLogs sink disabled: %v\n", err)
+		} else if pingErr := vl.Ping(); pingErr != nil {
+			fmt.Fprintf(os.Stderr, "WARN: VictoriaLogs sink disabled: %v\n", pingErr)
+			_ = vl.Close()
+		} else {
+			batchSize := cfg.Victoria.BatchSize
+			if batchSize <= 0 {
+				batchSize = def.DefaultVictoriaBatch
+			}
 
-		batchSize := cfg.Victoria.BatchSize
-		if batchSize <= 0 {
-			batchSize = def.DefaultVictoriaBatch
+			buffered := lh.NewBuffered(vl,
+				lh.WithBatchSize(batchSize),
+				lh.WithFlushInterval(def.DefaultFlushInterval),
+				lh.WithMaxBuffer(def.DefaultMaxBuffer),
+			)
+
+			handlers = append(handlers, buffered)
+			_ = sm.Register(buffered)
+			_ = sm.Register(vl)
 		}
-
-		buffered := lh.NewBuffered(vl,
-			lh.WithBatchSize(batchSize),
-			lh.WithFlushInterval(def.DefaultFlushInterval),
-			lh.WithMaxBuffer(def.DefaultMaxBuffer),
-		)
-
-		handlers = append(handlers, buffered)
-		_ = sm.Register(buffered)
-		_ = sm.Register(vl)
 	}
 
 	multi := lh.NewMultiHandler(handlers...)
 	var final lx.Handler
 	if cfg.Deduplicate.Active() {
-		final = lh.NewDedup(multi, 5*time.Second, lh.WithDedupIgnore("duration", "interval", "delay"))
+		final = lh.NewDedup(multi,
+			def.DefaultLogDedupWindow,
+			lh.WithDedupIgnore("duration", "interval", "delay"),
+		)
 	} else {
 		final = multi
 	}

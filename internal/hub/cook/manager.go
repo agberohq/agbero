@@ -80,6 +80,20 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}, nil
 }
 
+// cookAuthUnchanged compares the credentials the running cook actually holds
+// with the currently resolved config. Auth values are expect.Value secrets;
+// resolving them only at registration means a cook registered while the Keeper
+// was locked keeps an empty password forever. Comparing the resolved values
+// makes the reload after unlock (or a secret rotation) replace the cook.
+func cookAuthUnchanged(c *Cook, cfg alaye.Git) bool {
+	if c == nil {
+		return false
+	}
+	return c.config.Auth.Password == cfg.Auth.Password.String() &&
+		c.config.Auth.SSHKey == cfg.Auth.SSHKey.String() &&
+		c.config.Auth.SSHKeyPassphrase == cfg.Auth.SSHKeyPassphrase.String()
+}
+
 func (m *Manager) Register(routeKey string, cfg alaye.Git) error {
 	if cfg.URL == "" {
 		return m.registerPushOnly(routeKey, cfg)
@@ -91,8 +105,10 @@ func (m *Manager) Register(routeKey string, cfg alaye.Git) error {
 			existing.Config.WorkDir == cfg.WorkDir &&
 			existing.Config.Interval == cfg.Interval &&
 			existing.Config.Secret == cfg.Secret &&
+			existing.Config.Mode == cfg.Mode &&
 			existing.Config.Auth.Type == cfg.Auth.Type &&
-			existing.Config.Auth.Username == cfg.Auth.Username
+			existing.Config.Auth.Username == cfg.Auth.Username &&
+			cookAuthUnchanged(existing.Cook, cfg)
 		if unchanged {
 			m.logger.Fields("route_key", routeKey).Debug("git integration already configured, skipping")
 			return nil
@@ -131,7 +147,7 @@ func (m *Manager) Register(routeKey string, cfg alaye.Git) error {
 	m.entries.Set(routeKey, &Entry{Cook: c, Config: cfg, ctx: ctx, cancel: cancel})
 	m.logger.Fields(
 		"route_key", routeKey,
-		"mode", cfg.Mode,
+		"mode", cfg.EffectiveMode(),
 		"webhook", "/.well-known/agbero/webhook/git/"+routeKey,
 	).Info("git integration configured")
 
@@ -269,6 +285,44 @@ func (m *Manager) Stop() {
 	}
 }
 
+// verifyWebhookSignature accepts the header formats used by the common git
+// hosts. Gitea and Gogs send a bare hex SHA-256 digest; GitHub sends
+// "sha256=<hex>"; older servers send "sha1=<hex>"; GitLab sends the secret
+// itself in X-Gitlab-Token instead of an HMAC.
+func verifyWebhookSignature(r *http.Request, body []byte, secret string) error {
+	sha256MAC := func() string {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	sha1MAC := func() string {
+		mac := hmac.New(sha1.New, []byte(secret))
+		mac.Write(body)
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	switch {
+	case r.Header.Get("X-Hub-Signature-256") != "":
+		return constantTimeEqual(r.Header.Get("X-Hub-Signature-256"), "sha256="+sha256MAC())
+	case r.Header.Get("X-Gitea-Signature") != "":
+		return constantTimeEqual(strings.ToLower(r.Header.Get("X-Gitea-Signature")), sha256MAC())
+	case r.Header.Get("X-Gogs-Signature") != "":
+		return constantTimeEqual(strings.ToLower(r.Header.Get("X-Gogs-Signature")), sha256MAC())
+	case r.Header.Get("X-Hub-Signature") != "":
+		return constantTimeEqual(r.Header.Get("X-Hub-Signature"), "sha1="+sha1MAC())
+	case r.Header.Get("X-Gitlab-Token") != "":
+		return constantTimeEqual(r.Header.Get("X-Gitlab-Token"), secret)
+	default:
+		return errors.New("missing webhook signature")
+	}
+}
+
+func constantTimeEqual(got, want string) error {
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
+		return nil
+	}
+	return errors.New("invalid webhook signature")
+}
+
 func (m *Manager) HandleWebhook(w http.ResponseWriter, r *http.Request, routeKey string) {
 	entry, ok := m.entries.Get(routeKey)
 	if !ok {
@@ -276,7 +330,7 @@ func (m *Manager) HandleWebhook(w http.ResponseWriter, r *http.Request, routeKey
 		return
 	}
 
-	if entry.Config.Mode == def.GitModePull {
+	if entry.Config.EffectiveMode() == def.GitModePull {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -289,26 +343,9 @@ func (m *Manager) HandleWebhook(w http.ResponseWriter, r *http.Request, routeKey
 		return
 	}
 
-	if entry.Config.Secret.String() != "" {
-		sig := r.Header.Get("X-Hub-Signature-256")
-		var expected string
-		if sig != "" {
-			// SHA-256 path — the preferred modern signature.
-			mac := hmac.New(sha256.New, []byte(entry.Config.Secret.String()))
-			mac.Write(body)
-			expected = "sha256=" + hex.EncodeToString(mac.Sum(nil))
-		} else {
-			// SHA-1 fallback — used by older GitHub Enterprise and other
-			// Git providers that only send X-Hub-Signature.
-			// Must compute SHA-1 HMAC and compare against "sha1=..." prefix,
-			// not SHA-256. Computing SHA-256 here always produces a mismatch.
-			sig = r.Header.Get("X-Hub-Signature")
-			mac := hmac.New(sha1.New, []byte(entry.Config.Secret.String()))
-			mac.Write(body)
-			expected = "sha1=" + hex.EncodeToString(mac.Sum(nil))
-		}
-		if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
-			m.logger.Fields("route", routeKey).Warn("invalid webhook signature")
+	if secret := entry.Config.Secret.String(); secret != "" {
+		if err := verifyWebhookSignature(r, body, secret); err != nil {
+			m.logger.Fields("route", routeKey, "err", err).Warn("invalid webhook signature")
 			http.Error(w, "Invalid signature", http.StatusForbidden)
 			return
 		}

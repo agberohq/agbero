@@ -9,9 +9,18 @@ import (
 	"github.com/olekukonko/errors"
 )
 
+// AcceptAlias is a routing-only host alias. It selects this host and its
+// routes without becoming a TLS/ACME identity.
+type AcceptAlias struct {
+	Host  string `hcl:"host,label" json:"host"`
+	Path  string `hcl:"path,attr,omitempty" json:"path,omitempty"`
+	Strip bool   `hcl:"strip,attr,omitempty" json:"strip,omitempty"`
+}
+
 type Host struct {
 	Protected    expect.Toggle `hcl:"protected,attr" json:"protected"`
 	Domains      []string      `hcl:"domains,attr" json:"domains"`
+	Accept       []AcceptAlias `hcl:"accept,block" json:"accept,omitempty"`
 	Bind         []string      `hcl:"bind,attr" json:"bind"`
 	NotFoundPage string        `hcl:"not_found_page,attr" json:"not_found_page"`
 	Compression  bool          `hcl:"compression,attr" json:"compression"`
@@ -23,6 +32,11 @@ type Host struct {
 
 	Routes  []Route `hcl:"route,block" json:"routes"`
 	Proxies []Proxy `hcl:"proxy,block" json:"proxies"`
+
+	// Relays configure the remote end of Agbero-to-Agbero reverse tunnels.
+	// Agents configure the local outbound end.
+	Relays []Relay `hcl:"relay,block" json:"relays,omitempty"`
+	Agents []Agent `hcl:"agent,block" json:"agents,omitempty"`
 
 	// source
 	SourceFile string `hcl:"-" json:"source_file,omitempty"`
@@ -52,6 +66,51 @@ func (h *Host) Validate() error {
 		h.Domains[i] = domain
 	}
 
+	seenDomains := make(map[string]bool, len(h.Domains))
+	for _, domain := range h.Domains {
+		seenDomains[domain] = true
+	}
+	seenAccept := make(map[string]bool, len(h.Accept))
+	for i := range h.Accept {
+		alias := strings.ToLower(strings.TrimSpace(h.Accept[i].Host))
+		if alias == "" {
+			return errors.Newf("accept[%d]: %w", i, def.ErrCannotBeEmpty)
+		}
+		if strings.Contains(alias, def.ProtocolSeparator) {
+			return errors.Newf("accept[%d]: %q %w", i, alias, def.ErrDomainHasProtocol)
+		}
+		if strings.ContainsAny(alias, `/\`) || strings.Contains(alias, "..") || strings.ContainsAny(alias, " \t\r\n") {
+			return errors.Newf("accept[%d]: %q is not a valid host alias", i, alias)
+		}
+		if strings.Contains(alias, "*") {
+			return errors.Newf("accept[%d]: %q wildcard aliases are not supported", i, alias)
+		}
+		if seenDomains[alias] {
+			return errors.Newf("accept[%d]: %q is already one of this host's domains", i, alias)
+		}
+		acceptPath := strings.TrimSpace(h.Accept[i].Path)
+		if acceptPath == "" {
+			acceptPath = "/"
+		}
+		if !strings.HasPrefix(acceptPath, "/") {
+			return errors.Newf("accept[%d] %q: path must start with /", i, alias)
+		}
+		if strings.ContainsAny(acceptPath, "?# \t\r\n") || strings.Contains(acceptPath, "..") {
+			return errors.Newf("accept[%d] %q: path %q is invalid", i, alias, acceptPath)
+		}
+		acceptPath = strings.TrimRight(acceptPath, "/")
+		if acceptPath == "" {
+			acceptPath = "/"
+		}
+		key := alias + "|" + acceptPath
+		if seenAccept[key] {
+			return errors.Newf("accept[%d]: duplicate alias %q path %q", i, alias, acceptPath)
+		}
+		seenAccept[key] = true
+		h.Accept[i].Host = alias
+		h.Accept[i].Path = acceptPath
+	}
+
 	for i, port := range h.Bind {
 		port = strings.TrimSpace(port)
 		if port == "" {
@@ -66,7 +125,9 @@ func (h *Host) Validate() error {
 		h.Bind[i] = port
 	}
 
-	if len(h.Routes) == 0 {
+	// A remote relay endpoint may exist only to accept agents; it does not need
+	// a local route. Every other host still needs at least one route.
+	if len(h.Routes) == 0 && len(h.Relays) == 0 {
 		return def.ErrNoRoutes
 	}
 	for i, route := range h.Routes {
@@ -75,9 +136,49 @@ func (h *Host) Validate() error {
 		}
 	}
 
+	// Exposes are relay-wide identities, so duplicates within a host are
+	// always a configuration error.
+	seenExposes := make(map[string]string)
+	for i := range h.Routes {
+		for j := range h.Routes[i].Exposes {
+			ex := &h.Routes[i].Exposes[j]
+			for _, key := range ex.PublicKeys() {
+				if first, exists := seenExposes[key]; exists {
+					return errors.Newf("route %q: expose %q: duplicate public identity %q (already used by route %q)",
+						h.Routes[i].Path, ex.ID, key, first)
+				}
+				seenExposes[key] = h.Routes[i].Path
+			}
+		}
+	}
+
 	if err := h.TLS.Validate(); err != nil {
 		return errors.Newf("tls: %w", err)
 	}
+
+	seenRelays := make(map[string]bool, len(h.Relays))
+	for i := range h.Relays {
+		if err := h.Relays[i].Validate(); err != nil {
+			return errors.Newf("relays[%d]: %w", i, err)
+		}
+		if seenRelays[h.Relays[i].Name] {
+			return errors.Newf("relays[%d]: duplicate name %q", i, h.Relays[i].Name)
+		}
+		seenRelays[h.Relays[i].Name] = true
+	}
+
+	seenAgents := make(map[string]bool, len(h.Agents))
+	for i := range h.Agents {
+		if err := h.Agents[i].Validate(); err != nil {
+			return errors.Newf("agents[%d]: %w", i, err)
+		}
+		if seenAgents[h.Agents[i].Name] {
+			return errors.Newf("agents[%d]: duplicate name %q", i, h.Agents[i].Name)
+		}
+		seenAgents[h.Agents[i].Name] = true
+	}
+	// Agents are relay-wide, so an expose may reference one defined in another
+	// host; ValidateHosts checks unknown names on the complete set.
 	if err := h.Limits.Validate(); err != nil {
 		return errors.Newf("limits: %w", err)
 	}

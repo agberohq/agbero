@@ -2,6 +2,7 @@ package tlss
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -59,6 +60,12 @@ func TestGetCertificateLocal_StorageKeyMismatch(t *testing.T) {
 	}
 	if cert.Leaf == nil {
 		t.Fatal("cert.Leaf is nil — ParseCertificate was not called")
+	}
+	if cert.Leaf.IsCA {
+		t.Fatal("local leaf must not be a CA certificate")
+	}
+	if cert.Leaf.Subject.CommonName != domain {
+		t.Fatalf("leaf common name = %q, want %q", cert.Leaf.Subject.CommonName, domain)
 	}
 
 	// Second call must come from cache — no error.
@@ -291,5 +298,100 @@ func TestGetCertificateLocal_CacheKeyIsFullDomain(t *testing.T) {
 	}
 	if _, hit := mgr.cache.Get("admin"); hit {
 		t.Errorf("cache entry under storage prefix %q — should be keyed by full domain", "admin")
+	}
+}
+
+func TestLocalCertificateIncludesAllHostAliases(t *testing.T) {
+	domain := "papapa.localhost"
+	alias := "papapa.172.16.38.160.nip.io"
+	mgr := setupLocalManager(t, domain)
+
+	storageKey, _, err := mgr.installer.EnsureForHosts([]string{domain, alias}, 443)
+	if err != nil {
+		t.Fatalf("EnsureForHosts: %v", err)
+	}
+	certPEM, keyPEM, err := mgr.storage.Load(storageKey)
+	if err != nil {
+		t.Fatalf("load cert: %v", err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	for _, name := range []string{domain, alias} {
+		if !leafHasName(leaf, name) {
+			t.Errorf("leaf SAN does not contain %q: %v", name, leaf.DNSNames)
+		}
+		if err := leaf.VerifyHostname(name); err != nil {
+			t.Errorf("VerifyHostname(%q): %v", name, err)
+		}
+	}
+}
+
+func TestAcceptAliasUsesLocalAutoCertificate(t *testing.T) {
+	domain := "laliga.localhost"
+	alias := "lali.localhost"
+	tmpDir := t.TempDir()
+	global := &alaye.Global{
+		Storage: alaye.Storage{
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
+		},
+	}
+	hm := discovery.NewHost(expect.NewFolder(tmpDir))
+	hm.Set(domain, &alaye.Host{
+		Domains: []string{domain},
+		Accept:  []alaye.AcceptAlias{{Host: alias}},
+		TLS:     alaye.TLS{Mode: def.ModeLocalAuto},
+	})
+	mgr := NewManager(testLogger, hm, global, nil)
+	if mgr.installer != nil {
+		mgr.installer.SetMockMode(true)
+		if err := mgr.installer.InstallCARootIfNeeded(); err != nil {
+			t.Fatalf("InstallCARootIfNeeded: %v", err)
+		}
+	}
+	t.Cleanup(func() { mgr.Close() })
+
+	cert, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: alias})
+	if err != nil {
+		t.Fatalf("GetCertificate(%q): %v", alias, err)
+	}
+	if cert.Leaf == nil {
+		t.Fatal("cert.Leaf is nil")
+	}
+	if cert.Leaf.Subject.CommonName != domain {
+		t.Fatalf("leaf CN = %q, want %q", cert.Leaf.Subject.CommonName, domain)
+	}
+	if !leafHasName(cert.Leaf, alias) {
+		t.Fatalf("leaf SAN does not contain %q: %v", alias, cert.Leaf.DNSNames)
+	}
+}
+
+func TestAcceptAliasOnLetsEncryptHostHasNoLocalCert(t *testing.T) {
+	domain := "laliga.example.com"
+	alias := "lali.example.com"
+	tmpDir := t.TempDir()
+	global := &alaye.Global{
+		Storage: alaye.Storage{
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
+		},
+	}
+	hm := discovery.NewHost(expect.NewFolder(tmpDir))
+	hm.Set(domain, &alaye.Host{
+		Domains: []string{domain},
+		Accept:  []alaye.AcceptAlias{{Host: alias}},
+		TLS:     alaye.TLS{Mode: def.ModeLetsEncrypt},
+	})
+	mgr := NewManager(testLogger, hm, global, nil)
+	t.Cleanup(func() { mgr.Close() })
+
+	if _, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: alias}); err == nil {
+		t.Fatal("accept alias on a Let's Encrypt host must not get a local certificate")
 	}
 }

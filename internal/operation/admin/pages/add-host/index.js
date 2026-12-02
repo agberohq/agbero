@@ -20,8 +20,9 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
             { key:'type',   label:'Type',   html:'/pages/add-host/step-type.html',   js:'/pages/add-host/step-type.js'   },
             { key:'domain', label:'Domain', html:'/pages/add-host/step-domain.html', js:'/pages/add-host/step-domain.js' },
         ];
+        // Relay hosts configure the relay on the domain step, so they skip routes.
         if (type === 'tcp') steps.push({ key:'tcp',    label:'Proxy',  html:'/pages/add-host/step-tcp.html',    js:'/pages/add-host/step-tcp.js'    });
-        else if (type)      steps.push({ key:'routes', label:'Routes', html:'/pages/add-host/step-routes.html', js:'/pages/add-host/step-routes.js' });
+        else if (type && type !== 'relay') steps.push({ key:'routes', label:'Routes', html:'/pages/add-host/step-routes.html', js:'/pages/add-host/step-routes.js' });
         steps.push({ key:'review', label:'Review', html:'/pages/add-host/step-review.html', js:'/pages/add-host/step-review.js' });
         return steps;
     }
@@ -104,15 +105,30 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     }
 
     listen('wizard:set-validate',  ({ validate }) => { _validate = validate; });
-    listen('wizard:type-selected', ({ type }) => { draftSet('host_type', type); draftSet('_step', 1); _goStep(1); });
+    listen('wizard:type-selected', ({ type }) => {
+        draftSet('host_type', type);
+        if (type === 'relay') draftSet('relay_mode', 'server');
+        draftSet('_step', 1); _goStep(1);
+    });
     listen('wizard:submit-success', ({ domain }) => { draftClear(); p.done(); emit('hosts:refresh'); emit('config:reload'); emit('app:navigate', { path: '/hosts' }); });
     listen('wizard:submit-error',  () => p.fail());
 
     on('[data-action="jump-step"]', 'click', (e, el) => { const idx=parseInt(el?.dataset.idx); if(!isNaN(idx)&&idx<_step)_goStep(idx); });
     on('#addHostBackBtn', 'click', () => emit('app:navigate', { path: '/hosts' }));
 
+    // Edit mode: the draft was prepared by the hosts page (hostToDraft) and
+    // checked to round-trip exactly; there is nothing to resume.
+    const editing = draftGet('_edit');
+    if (editing) {
+        const h2 = find('.add-host-page h2'), sub = h2?.nextElementSibling;
+        if (h2) h2.textContent = 'Edit ' + editing;
+        if (sub) sub.textContent = 'Saving rewrites the host file from these settings; comments in the file are not kept. Use Edit HCL to keep them.';
+    }
+
     // Draft resume banner
-    if (!draftHas()) {
+    if (editing) {
+        _goStep(draftGet('_step') || 1);
+    } else if (!draftHas()) {
         _goStep(0);
     } else {
         const banner=find('#draftResumeBanner'), desc=find('#draftResumeDesc');

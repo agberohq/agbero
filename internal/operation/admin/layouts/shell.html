@@ -398,15 +398,18 @@
         <div class="drawer-title">
             <div class="drawer-breadcrumb"><span class="drawer-back-link" data-action="close-drawer" data-target="routeDrawer">← All hosts</span></div>
             <h2 id="drawerRoutePath">/</h2>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px;">
+            <div class="drawer-host-row">
                 <span id="drawerHostName" class="clickable-host" title="Open in new tab"
                       style="cursor:pointer;font-family:var(--font-mono);font-size:12px;color:var(--text-mute);display:inline-flex;align-items:center;gap:3px;">
                     example.com <span style="opacity:0.45;font-size:10px;">↗</span>
                 </span>
-                <div style="display:flex;align-items:center;gap:8px;">
-                    <div id="drawerSparkline" style="opacity:0.75;" title="Requests/sec — last 60s"></div>
-                    <button id="drawerPerfBtn" class="btn small" style="font-size:10px;padding:3px 10px;">📈 Perf</button>
-                </div>
+            </div>
+            <div class="drawer-actions-row" id="drawerHeadlineActions">
+                <div id="drawerSparkline" style="opacity:0.75;" title="Requests/sec — last 60s"></div>
+                <button id="drawerPerfBtn" class="btn small" style="font-size:10px;padding:3px 10px;">📈 Perf</button>
+                <button id="drawerEditBtn" class="btn small" style="font-size:10px;padding:3px 10px;" title="Edit this host's HCL">✏️ Edit</button>
+                <button id="drawerLogsBtn" class="btn small" style="font-size:10px;padding:3px 10px;" title="Open logs for this route">📋 Logs</button>
+                <button id="drawerManageBtn" class="btn small primary" style="font-size:10px;padding:3px 10px;" title="Open this route in the route manager">Manage →</button>
             </div>
         </div>
         <button class="drawer-close" data-action="close-drawer" data-target="routeDrawer">&times;</button>

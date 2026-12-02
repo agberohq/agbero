@@ -1,0 +1,13 @@
+<div class="page active">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
+        <div style="position:relative;width:min(560px,100%);">
+            <input type="text" id="adminSearch" class="search-input" autocomplete="off"
+                   placeholder="Search hosts, relay servers, relay clients, agents, routes, certificates…"
+                   style="width:100%;padding-right:30px;box-sizing:border-box;">
+            <button id="adminSearchClear" title="Clear search"
+                    style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-mute);font-size:13px;padding:0;line-height:1;display:none;">✕</button>
+        </div>
+        <span id="adminSearchStats" style="font-size:12px;color:var(--text-mute);"></span>
+    </div>
+    <div id="adminSearchResults"></div>
+</div>

@@ -291,15 +291,25 @@ func (m *Manager) GetCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, er
 		return nil, def.ErrInvalidSNI
 	}
 
-	if cert, hit := m.cache.Get(name); hit {
-		if m.needsRenewal(cert) {
-			m.triggerRenewal(name, nil)
+	host := m.hostManager.GetDomain(name)
+	if host == nil {
+		// Accept aliases are routing-only, but on a ModeLocalAuto host the
+		// local CA leaf covers them, so no ACME request is involved.
+		if aliasHost := m.hostManager.Get(name); aliasHost != nil && aliasHost.TLS.Mode == def.ModeLocalAuto {
+			host = aliasHost
 		}
-		return cert, nil
 	}
-
-	host := m.hostManager.Get(name)
 	mode := m.determineTLSMode(host, name)
+
+	if cert, hit := m.cache.Get(name); hit {
+		if mode != def.ModeLocalAuto || localLeafOK(cert, name) {
+			if m.needsRenewal(cert) {
+				m.triggerRenewal(name, nil)
+			}
+			return cert, nil
+		}
+		m.cache.Delete(name)
+	}
 
 	if host == nil && mode == def.ModeLocalNone {
 		return nil, def.ErrCertNotfound
@@ -360,7 +370,7 @@ func (m *Manager) needsRenewal(cert *tls.Certificate) bool {
 }
 
 func (m *Manager) renewCertificateSync(domain string) error {
-	host := m.hostManager.Get(domain)
+	host := m.hostManager.GetDomain(domain)
 	mode := m.determineTLSMode(host, domain)
 	switch mode {
 	case def.ModeLocalAuto:
@@ -408,10 +418,16 @@ func (m *Manager) triggerRenewal(domain string, onComplete func(response respons
 // the TLS layer, producing "no certificate found" handshake errors.
 func (m *Manager) getCertificateLocal(host string) (*tls.Certificate, error) {
 	v, err, _ := m.localFlight.Do(host, func() (any, error) {
-		// storageKey is the normalised key EnsureForHost actually saved the cert
-		// under (e.g. "admin" for host "admin.localhost").  It must be used for
-		// the subsequent storage.Load — using the raw host would miss the cert.
-		storageKey, _, err := m.installer.EnsureForHost(host, 443)
+		// One leaf per host: the storage key is derived from the first domain,
+		// so all domains and aliases must go into the same SAN list.
+		hosts := []string{host}
+		if h := m.hostManager.Get(host); h != nil && len(h.Domains) > 0 {
+			hosts = append([]string{}, h.Domains...)
+			for _, a := range h.Accept {
+				hosts = append(hosts, a.Host)
+			}
+		}
+		storageKey, _, err := m.installer.EnsureForHosts(hosts, 443)
 		if err != nil {
 			return nil, err
 		}
@@ -507,9 +523,13 @@ func (m *Manager) PreloadLocalCertificates(hosts map[string]*alaye.Host) {
 			continue
 		}
 		// Already loaded from persistent storage by loadFromStorage — skip.
-		if _, hit := m.cache.Get(domain); hit {
-			m.logger.Fields("domain", domain).Debug("local cert already in cache, skipping preload")
-			continue
+		if cached, hit := m.cache.Get(domain); hit {
+			if localLeafOK(cached, domain) {
+				m.logger.Fields("domain", domain).Debug("local cert already in cache, skipping preload")
+				continue
+			}
+			m.cache.Delete(domain)
+			m.logger.Fields("domain", domain).Debug("invalid local cert in cache; regenerating")
 		}
 		m.logger.Fields("domain", domain).Debug("preloading local TLS certificate")
 		if _, err := m.getCertificateLocal(domain); err != nil {
@@ -528,7 +548,7 @@ func (m *Manager) GetConfigForClient(chi *tls.ClientHelloInfo) (*tls.Config, err
 		return cfg, nil
 	}
 
-	host := m.hostManager.Get(chi.ServerName)
+	host := m.hostManager.GetDomain(chi.ServerName)
 	if host != nil && host.TLS.ClientAuth != "" {
 		switch strings.ToLower(host.TLS.ClientAuth) {
 		case def.TlsRequireAndVerify:

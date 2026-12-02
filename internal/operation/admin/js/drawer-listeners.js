@@ -22,8 +22,14 @@
 
 import { listen, emit, on, clipboard, notify, query, modal, countdown } from '../lib/oja.full.esm.js';
 import { store } from './store.js';
-import { fmtNum, getHostHCL } from './api.js';
+import { fmtNum, formatBytes, getHostHCL } from './api.js';
 import { isOn } from './utils.js';
+import { formatHCL, highlightHCL, injectHCSS } from './hcl.js';
+
+// Escape user/config values before interpolating them into drawer HTML.
+const _e = (v) => String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // Drawer open / close
 // All opens/closes through Oja modal so the stack stays consistent and
@@ -59,6 +65,24 @@ on('[data-action="perf-node"]', 'click', (e, btn) => {
     emit('perf:open', { hostname: btn.dataset.hostname });
 });
 
+// Drawer header actions (wired once; target comes from data attributes)
+
+document.addEventListener('click', async (ev) => {
+    const btn = ev.target?.closest?.('#drawerEditBtn, #drawerManageBtn');
+    if (!btn) return;
+    const host = btn.dataset.host, route = btn.dataset.route;
+    if (!host) return;
+    closeDrawer('backendDrawer');
+    closeDrawer('routeDrawer');
+    if (btn.id === 'drawerManageBtn') {
+        emit('app:navigate', { path: '/routes?host=' + encodeURIComponent(host) + '&route=' + encodeURIComponent(route || '/') });
+        return;
+    }
+    const hcl = await getHostHCL(host);
+    if (hcl) emit('host:open-edit-hcl', { domain: host, hcl });
+    else notify.show('Could not load HCL for ' + host, 'error');
+});
+
 // Listen for drawer open events
 
 listen('drawer:open-route', ({ host, idx, type }) => {
@@ -83,6 +107,25 @@ listen('drawer:open-route', ({ host, idx, type }) => {
     const body = query('#drawerBody');
     if (body) body.innerHTML = buildRouteHTML(host, item, itemStats || {}, type, store.get('certificates') || [], idx);
 
+    // Read from data attributes so a reopened drawer never acts on the old route.
+    for (const id of ['#drawerEditBtn', '#drawerManageBtn', '#drawerReloadBtn']) {
+        const b = query(id);
+        if (b) { b.dataset.host = host; b.dataset.route = type === 'proxy' ? 'proxy:' + (item.name || idx) : (item.path || '/'); }
+    }
+
+    // Logs: jump to the route manager's Logs tab for this host/route.
+    const logsBtn = query('#drawerLogsBtn');
+    if (logsBtn) {
+        logsBtn.dataset.host = host;
+        logsBtn.dataset.route = type === 'proxy' ? 'proxy:' + (item.name || idx) : (item.path || '/');
+        logsBtn.onclick = () => {
+            const target = `/routes?host=${encodeURIComponent(host)}&route=${encodeURIComponent(logsBtn.dataset.route)}&tab=logs`;
+            const close = document.querySelector('[data-action="close-drawer"][data-target="routeDrawer"]');
+            if (close) close.click();
+            emit('app:navigate', { path: target });
+        };
+    }
+
     // Quick actions: reload host button
     const perfBtn = query('#drawerPerfBtn');
     let reloadBtn = query('#drawerReloadBtn');
@@ -94,12 +137,13 @@ listen('drawer:open-route', ({ host, idx, type }) => {
             reloadBtn.id = 'drawerReloadBtn';
             reloadBtn.className = 'btn small';
             reloadBtn.style.cssText = 'font-size:10px;padding:3px 10px;';
-            reloadBtn.textContent = '↻ Reload';
-            reloadBtn.title = 'Reload config for this host';
+            reloadBtn.textContent = '↻ Refresh';
+            reloadBtn.title = 'Refresh configuration data';
+            reloadBtn.dataset.host = host;
             reloadBtn.addEventListener('click', () => {
-                emit('host:reload', { hostname: host });
+                emit('host:reload', { hostname: reloadBtn.dataset.host });
                 reloadBtn.textContent = '...';
-                setTimeout(() => { reloadBtn.textContent = '↻ Reload'; }, 2000);
+                setTimeout(() => { reloadBtn.textContent = '↻ Refresh'; }, 2000);
             });
             container.insertBefore(reloadBtn, perfBtn);
         }
@@ -162,9 +206,11 @@ function badge(text, cls = '') {
 function webSection(web) {
     if (!web) return '';
     // Only render if there is actual web content
-    const hasRoot = !!web.root;
-    const hasGit  = isOn(web.git?.enabled);
-    if (!hasRoot && !hasGit) return '';
+    const mounts   = web.mounts || [];
+    const hasRoot  = !!web.root;
+    const hasGit   = isOn(web.git?.enabled);
+    const hasGitMount = mounts.some(m => isOn(m.git?.enabled));
+    if (!hasRoot && !hasGit && !mounts.length) return '';
 
     const pairs = [];
 
@@ -196,16 +242,26 @@ function webSection(web) {
         pairs.push(['PHP-FPM', badge(web.php.address || '127.0.0.1:9000', 'info')]);
     }
 
+    // Mounts are sub-folders served by this route, not separate routes.
+    if (mounts.length) {
+        pairs.push(['Mounts', mounts.map(m => {
+            const target = isOn(m.git?.enabled)
+                ? `git <code>${_e(m.git.id)}</code>`
+                : (m.root ? `<code>${_e(m.root)}</code>` : '—');
+            return `<code>${_e(m.path)}</code> → ${target}`;
+        }).join('<br>')]);
+    }
+
     const isBrowse = isOn(md?.enabled) && md?.view === 'browse';
-    const icon     = isBrowse ? '📖' : hasGit ? '🐙' : '📂';
-    const title    = hasGit ? 'Git · Static File Server' : 'Static File Server';
+    const icon     = isBrowse ? '📖' : (hasGit || hasGitMount) ? '🐙' : '📂';
+    const title    = (hasGit || hasGitMount) ? 'Git · Static File Server' : 'Static File Server';
 
     return section(`${icon} ${title}`, kvGrid(pairs));
 }
 
 // Git section
 
-function gitSection(git, hostname) {
+function gitSection(git, hostname, mountPath) {
     if (!isOn(git?.enabled)) return '';
     const gitStats = store.get('gitStats') || {};
     const gs       = gitStats[git.id]      || {};
@@ -213,14 +269,16 @@ function gitSection(git, hostname) {
     const commit   = gs.commit ? gs.commit.substring(0, 8) : 'none';
     const sCls     = state === 'healthy' ? 'success' : state === 'unavailable' ? 'warning' : 'error';
 
-    const mode = git.mode || (
-        (git.interval && git.interval !== '0s') && git.secret?.value ? 'both'
-            : (git.interval && git.interval !== '0s') ? 'pull'
-                : 'push'
-    );
+    const configuredMode = (git.mode || 'auto').toLowerCase();
+    const hasSecret = !!(git.secret && (typeof git.secret === 'string' ? git.secret !== '' : git.secret.value));
+    const hasInterval = !!(git.interval && git.interval !== '0s');
+    const mode = configuredMode === 'auto'
+        ? (hasInterval ? (hasSecret ? 'both' : 'pull') : 'push')
+        : configuredMode;
     const modeColor = mode === 'pull' ? 'info' : mode === 'push' ? 'warning' : 'success';
 
     const pairs = [
+        mountPath ? ['Mount', `<code>${_e(mountPath)}</code>`] : null,
         ['ID',      `<code>${git.id}</code>`],
         ['Mode',    badge(mode.toUpperCase(), modeColor)],
         ['URL',     git.url ? `<a href="${git.url}" target="_blank" rel="noopener" style="color:var(--accent);word-break:break-all;font-size:11px;">${git.url}</a>` : '—'],
@@ -245,7 +303,7 @@ function gitSection(git, hostname) {
             </div>
         </div>` : '';
 
-    return section('🐙 Git Deployment', kvGrid(pairs) + whHtml);
+    return section('🐙 Git Deployment' + (mountPath ? ' · ' + _e(mountPath) : ''), kvGrid(pairs) + whHtml);
 }
 
 // Serverless section
@@ -333,6 +391,10 @@ function backendRow(b, cfgB, bStat, hostname, routeIdx, bIdx, type) {
     const activeConn = bStat.active_connections || 0;
     const maxConn = cfgB.max_connections || 0;
     const hasConnPool = activeConn > 0 && maxConn > 0;
+    const wsActive = bStat.websockets || 0;
+    const bytesIn = bStat.bytes_in || 0;
+    const bytesOut = bStat.bytes_out || 0;
+    const datagrams = bStat.datagrams || 0;
 
     return `<div class="drawer-row clickable" data-action="open-backend"
             data-host="${hostname}" data-route-idx="${routeIdx}"
@@ -352,6 +414,9 @@ function backendRow(b, cfgB, bStat, hostname, routeIdx, bIdx, type) {
             <span class="be-tag be-tag-${wCls}">W: ${w}</span>
             <span class="be-tag">${fmtNum(reqs)} reqs</span>
             ${hasConnPool ? `<span class="be-tag be-tag-info">conn: ${activeConn}/${maxConn}</span>` : ''}
+            ${wsActive > 0 ? `<span class="be-tag be-tag-info">WS: ${wsActive}</span>` : ''}
+            ${(bytesIn + bytesOut) > 0 ? `<span class="be-tag be-tag-info">${formatBytes(bytesIn)} in / ${formatBytes(bytesOut)} out</span>` : ''}
+            ${datagrams > 0 ? `<span class="be-tag be-tag-info">${fmtNum(datagrams)} datagrams</span>` : ''}
             ${hasErrorBreakdown ? `<span class="be-tag be-tag-danger">4xx:${err4xx} 5xx:${err5xx}</span>` : ''}
         </div>
     </div>`;
@@ -575,11 +640,61 @@ function certsSection(hostname, certificates) {
     ]));
 }
 
+// Remote links — the public URLs the relay exposes for the host's agent.
+// Derived from the agent endpoint plus each expose, so the drawer doesn't make
+// operators read the HCL to find out where the host is reachable.
+
+function remoteLinks(hostname) {
+    const cfg = (store.get('lastConfig') || {}).hosts?.[hostname] || {};
+    const agents = cfg.agents || [];
+    if (!agents.length) return [];
+    const items = [...(cfg.routes || []), ...(cfg.proxies || [])];
+    const out = [];
+    const seen = new Set();
+    for (const agent of agents) {
+        let relay;
+        try { relay = new URL(agent.relay); } catch { continue; }
+        if (!/^https?:$/.test(relay.protocol) || !relay.hostname) continue;
+        for (const route of items) {
+            for (const ex of (route.exposes || [])) {
+                if (!ex.id || ex.via !== agent.name) continue;
+                const urls = [];
+                if (ex.path)      urls.push(`https://${relay.hostname}/${ex.id}`);
+                if (ex.subdomain) urls.push(`https://${ex.id}.${relay.hostname}`);
+                for (const url of urls) {
+                    if (seen.has(url)) continue;
+                    seen.add(url);
+                    out.push({ url, agent: agent.name });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function remoteSection(hostname) {
+    const links = remoteLinks(hostname);
+    if (!links.length) return '';
+    const rows = links.map(l => `<div class="remote-link-row">
+        <a class="remote-link mono" href="${_e(l.url)}" target="_blank" rel="noopener">${_e(l.url)}</a>
+        <button class="btn small" data-action="copy-url" data-url="${_e(l.url)}" title="Copy URL">Copy</button>
+        <span class="remote-link-agent">${_e(l.agent)}</span>
+    </div>`).join('');
+    return section('🌐 Remote', `<div class="remote-links">${rows}</div>`);
+}
+
 // Host-level section
 
 function hostLevelSection(hostname) {
     const hostCfg = (store.get('lastConfig') || {}).hosts?.[hostname] || {};
+    const hostStats = (store.get('hostsData')?.stats || {})[hostname] || {};
     const items = [];
+
+    if (hostStats.websockets > 0) items.push(['WebSockets', `${hostStats.websockets} active`]);
+    if ((hostStats.bytes_in || 0) + (hostStats.bytes_out || 0) > 0) {
+        items.push(['Bytes', `${formatBytes(hostStats.bytes_in || 0)} in / ${formatBytes(hostStats.bytes_out || 0)} out`]);
+    }
+    if (hostStats.datagrams > 0) items.push(['Datagrams', fmtNum(hostStats.datagrams)]);
 
     if (hostCfg.compression)                               items.push(['Compression', badge('Enabled', 'success')]);
     if (hostCfg.limits?.max_body_size)                     items.push(['Max Body', hostCfg.limits.max_body_size + ' B']);
@@ -595,6 +710,21 @@ function hostLevelSection(hostname) {
         if (req + res > 0) items.push(['Headers', `${req} req, ${res} resp`]);
     }
     if (hostCfg.bind?.length) items.push(['Bind', hostCfg.bind.map(b => `<code>${b}</code>`).join(' ')]);
+    if ((hostCfg.accept || []).length) {
+        items.push(['Accept aliases', hostCfg.accept.map(a => {
+            const name = typeof a === 'string' ? a : (a.host || '');
+            const prefix = typeof a === 'object' && a && a.path && a.path !== '/' ? ' ' + a.path : '';
+            return name ? `<code>${_e(name + prefix)}</code>` : '';
+        }).filter(Boolean).join(' ')]);
+    }
+    if ((hostCfg.relays||[]).length) {
+        items.push(['Relay Server', hostCfg.relays.map(r => `<code>${r.name||'agents'}</code> :${r.listen?.port||''}`).join(' ')]);
+    }
+    if ((hostCfg.agents||[]).length) {
+        items.push(['Relay Agents', hostCfg.agents.map(a =>
+            `<code>${_e(a.name || '')}</code> → ${a.relay ? `<span class="mono">${_e(a.relay)}</span>` : '—'}`
+        ).join('<br>')]);
+    }
 
     if (!items.length) return '';
     return section('🏠 Host Settings', kvGrid(items));
@@ -605,6 +735,7 @@ function hostLevelSection(hostname) {
 function rawSection(item, hostname) {
     const uid    = 'raw-' + Math.random().toString(36).slice(2, 8);
     const copyId = 'cp-'  + uid;
+    const fmtId  = 'fm-'  + uid;
 
     const clean = JSON.parse(JSON.stringify(item, (k, v) => {
         if (v === 'unknown' || v === null) return undefined;
@@ -616,14 +747,18 @@ function rawSection(item, hostname) {
 
     const header = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
         <span style="font-size:10px;color:var(--text-mute);font-family:var(--font-mono);" id="${uid}-lbl">JSON</span>
-        <button class="btn small" id="${copyId}">Copy</button>
+        <span class="config-actions">
+            <button class="btn small" id="${fmtId}" style="display:none;" title="Format this HCL">Format</button>
+            <button class="btn small" id="${copyId}">Copy</button>
+        </span>
     </div>`;
-    const pre = `<pre id="${uid}" class="code-box" style="max-height:260px;overflow:auto;font-size:10px;line-height:1.55;margin:0;white-space:pre;word-break:normal;">${fallback.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`;
+    const pre = `<pre id="${uid}" class="code-box" style="max-height:280px;overflow:auto;font-size:11px;line-height:1.6;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;">${fallback.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`;
 
     let _rawText = fallback;
     setTimeout(async () => {
         const preEl   = document.getElementById(uid);
         const copyBtn = document.getElementById(copyId);
+        const fmtBtn  = document.getElementById(fmtId);
         const lblEl   = document.getElementById(uid + '-lbl');
         if (!preEl) return;
 
@@ -632,8 +767,23 @@ function rawSection(item, hostname) {
                 const hcl = await getHostHCL(hostname);
                 if (hcl && preEl.isConnected) {
                     _rawText = hcl;
-                    preEl.textContent = hcl;
+                    // highlightHCL escapes every token; safe for innerHTML.
+                    try { injectHCSS(); preEl.innerHTML = highlightHCL(hcl); }
+                    catch { preEl.textContent = hcl; }
                     if (lblEl) lblEl.textContent = 'HCL';
+                    if (fmtBtn) {
+                        fmtBtn.style.display = '';
+                        fmtBtn.addEventListener('click', () => {
+                            try {
+                                _rawText = formatHCL(_rawText);
+                                try { preEl.innerHTML = highlightHCL(_rawText); }
+                                catch { preEl.textContent = _rawText; }
+                            } catch {
+                                fmtBtn.textContent = 'Invalid';
+                                setTimeout(() => { fmtBtn.textContent = 'Format'; }, 1500);
+                            }
+                        });
+                    }
                 }
             } catch { /* keep JSON fallback */ }
         }
@@ -752,10 +902,17 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
             if (itemStats?.active_sessions > 0) {
                 proxyPairs.push(['Active Sessions', badge(fmtNum(itemStats.active_sessions), 'warning')]);
             }
+            if (itemStats?.datagrams > 0) {
+                proxyPairs.push(['Datagrams', fmtNum(itemStats.datagrams)]);
+            }
+            if ((itemStats?.bytes_in || 0) + (itemStats?.bytes_out || 0) > 0) {
+                proxyPairs.push(['Bytes', `${formatBytes(itemStats.bytes_in || 0)} in / ${formatBytes(itemStats.bytes_out || 0)} out`]);
+            }
         }
         return [
             routeStatsSummary(itemStats, type),
             section(protoLabel, kvGrid(proxyPairs)),
+            remoteSection(hostname),
             upstreamsSection(hostname, item, itemStats, routeIdx, type),
             rawSection(item, hostname),
         ].filter(Boolean).join('');
@@ -765,6 +922,7 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
     return [
         routeMatchInfo(hostname, item, routeIdx, type),
         routeStatsSummary(itemStats, type),
+        remoteSection(hostname),
         hostLevelSection(hostname),
         certsSection(hostname, certificates),
         // Web engine — web section and git section are separate:
@@ -772,6 +930,9 @@ function buildRouteHTML(hostname, item, itemStats, type, certificates, routeIdx)
         // gitSection handles git deployment details
         webSection(item.web),
         gitSection(isOn(item.web?.git?.enabled) ? item.web.git : isOn(item.serverless?.git?.enabled) ? item.serverless.git : null, hostname),
+        ...(item.web?.mounts || [])
+            .filter(m => isOn(m.git?.enabled))
+            .map(m => gitSection(m.git, hostname, m.path)),
         serverlessSection(item.serverless),
         upstreamsSection(hostname, item, itemStats, routeIdx, type),
         httpFeaturesSection(item),
@@ -816,33 +977,30 @@ function buildBackendHTML(cfg, stat) {
             ['Connections', (stat.active_connections || 0) > 0 ? `${stat.active_connections}${cfg.max_connections ? '/' + cfg.max_connections : ''}` : null],
             ['4xx Errors',  stat.errors_4xx > 0 ? badge(fmtNum(stat.errors_4xx), 'warning') : null],
             ['5xx Errors',  stat.errors_5xx > 0 ? badge(fmtNum(stat.errors_5xx), 'error') : null],
+            ['WebSockets',  stat.websockets > 0 ? `${stat.websockets} active` : null],
+            ['Bytes In',    stat.bytes_in > 0 ? formatBytes(stat.bytes_in) : null],
+            ['Bytes Out',   stat.bytes_out > 0 ? formatBytes(stat.bytes_out) : null],
+            ['Datagrams',   stat.datagrams > 0 ? fmtNum(stat.datagrams) : null],
         ])}
-            ${stat.latency_history ? `
+            ${stat.latency_history && stat.latency_history.length ? (() => {
+                const data = stat.latency_history.map(Number);
+                let max = 1;
+                data.forEach(v => { if (v > max) max = v; });
+                const w = 380, h = 40, pad = 2;
+                const step = w / Math.max(1, data.length - 1);
+                const pts = data.map((v, i) => {
+                    const x = (i * step).toFixed(1);
+                    const y = (h - (v / max) * (h - 4) - pad).toFixed(1);
+                    return x + ',' + y;
+                }).join(' ');
+                return `
                 <div style="margin-top:10px;">
                     <div style="font-size:10px;color:var(--text-mute);text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px;">Latency trend (p99)</div>
-                    <canvas id="backendLatencySpark" class="backend-sparkline" width="380" height="40"></canvas>
-                </div>
-                <script>
-                    (function() {
-                        var data = ${JSON.stringify(stat.latency_history || [])};
-                        if (!data.length) return;
-                        var canvas = document.getElementById('backendLatencySpark');
-                        if (!canvas) return;
-                        var ctx = canvas.getContext('2d');
-                        var w = canvas.width, h = canvas.height;
-                        var max = Math.max(...data, 1);
-                        var step = w / (data.length - 1 || 1);
-                        ctx.strokeStyle = '${gaugeColor}';
-                        ctx.lineWidth = 1.5;
-                        ctx.beginPath();
-                        data.forEach(function(v, i) {
-                            var x = i * step;
-                            var y = h - (v / max) * (h - 4) - 2;
-                            i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-                        });
-                        ctx.stroke();
-                    })();
-                </script>` : ''}
+                    <svg class="backend-sparkline" width="100%" height="40" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Latency trend">
+                        <polyline points="${pts}" fill="none" stroke="${gaugeColor}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+                    </svg>
+                </div>`;
+            })() : ''}
         `));
     }
 

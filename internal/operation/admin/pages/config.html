@@ -91,6 +91,18 @@
         <div class="config-details-grid" id="configGitDetails"></div>
     </details>
 
+    <!-- Every global block, flattened -->
+    <details class="config-section config-collapse" id="configAllSection" open>
+        <summary class="config-section-summary">
+            <span>⚙️ All settings</span>
+            <span class="config-section-actions" onclick="event.stopPropagation()">
+                <input type="text" id="configAllSearch" class="search-input" placeholder="Filter settings…" style="width:180px;height:var(--btn-h-sm);font-size:12px;padding:0 8px;">
+            </span>
+        </summary>
+        <div id="configAll"></div>
+        <div class="config-note">Read from the running configuration (agbero.hcl). Secrets are masked. Most global settings apply after a restart.</div>
+    </details>
+
     <!-- Raw Config -->
     <details class="config-section config-collapse">
         <summary class="config-section-summary">

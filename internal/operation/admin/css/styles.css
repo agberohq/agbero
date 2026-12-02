@@ -3767,3 +3767,67 @@ textarea.wz-input { height: auto; min-height: 80px; }
 }
 .keeper-tab:hover { color: var(--fg); }
 .keeper-tab-active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 500; }
+
+
+/* Map toolbar: controls on one row, legend below */
+.map-toolbar-main { align-items: center; gap: 10px; }
+.map-toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.map-toolbar-actions {
+    display: flex; align-items: center; gap: 6px;
+    margin-left: auto; flex-wrap: wrap;
+}
+.map-legend-row {
+    width: 100%;
+    padding-top: 8px;
+    margin-top: 4px;
+    border-top: 1px dashed var(--border);
+}
+.map-legend-row .graph-legend { width: 100%; }
+.map-topology-row { padding-top: 8px; border-top: 1px dashed var(--border); }
+@media (max-width: 768px) {
+    .map-toolbar-actions { margin-left: 0; }
+    .map-toolbar-main { gap: 6px; }
+}
+
+/* Logs toolbar: filters on one row, status and actions on the next */
+.logs-toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+.logs-toolbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }
+.logs-toolbar-filters .logs-search { margin-left: auto; }
+.logs-search { position: relative; }
+.logs-search .search-input {
+    width: 200px; height: var(--btn-h-sm);
+    padding: 0 26px 0 8px; font-size: 12px; box-sizing: border-box;
+}
+.logs-search button {
+    position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+    background: none; border: none; cursor: pointer; color: var(--text-mute);
+    font-size: 12px; padding: 0; line-height: 1; display: none;
+}
+.logs-select { width: auto; margin: 0; font-size: 11px; }
+.logs-toolbar-footer { justify-content: space-between; }
+.logs-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.logs-summary { font-size: 11px; color: var(--text-mute); font-family: var(--font-mono); }
+@media (max-width: 768px) {
+    .logs-toolbar-filters .logs-search { margin-left: 0; }
+    .logs-search .search-input { width: 100%; min-width: 160px; }
+}
+
+/* Drawer header: name and host, actions on their own line */
+.drawer-host-row { margin-top: 2px; }
+.drawer-actions-row {
+    display: flex; align-items: center; gap: 6px;
+    flex-wrap: wrap; margin-top: 10px;
+}
+.config-actions { display: inline-flex; align-items: center; gap: 6px; }
+.remote-links { display: flex; flex-direction: column; gap: 6px; }
+.remote-link-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.remote-link { color: var(--accent); text-decoration: none; font-size: 11px; word-break: break-all; }
+.remote-link:hover { text-decoration: underline; }
+.remote-link-agent { font-size: 10px; color: var(--text-mute); }
+
+/* Map: the header is inside a zero-padding full-width page, so it carries its
+   own gutter; the toolbar aligns to the same left edge. */
+.graph-toolbar { padding: 10px 24px; }
+@media (max-width: 768px) {
+    .graph-toolbar { padding: 8px 16px; }
+}

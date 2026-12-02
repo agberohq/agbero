@@ -886,8 +886,11 @@ export function formatHCL(src) {
             indent = Math.max(0, indent - 1);
             out = out.trimEnd();
             out += '\n' + ind() + '}';
-            needIndent = false;
-            lastWasNewline = true;
+            needIndent = true;
+            // The source newline after a closing brace is still meaningful.
+            // Setting this true suppressed it and glued the next block to the
+            // brace (e.g. "}route \"/\" {").
+            lastWasNewline = false;
             lastTokenType = t.type;
             inBlock = false;
             continue;
@@ -1101,6 +1104,21 @@ export function highlightHCL(src, options = {}) {
     let html = '', currentLine = startLine, lineHtml = '';
     const tokens = _tokenise(src);
 
+    // The lexer skips spaces and tabs, so rebuild the text between tokens from
+    // the source. Without this, highlighting collapses `a = b` into `a=b` and
+    // strips indentation, which made the drawer's HCL look mangled.
+    const lineStarts = [0];
+    for (let i = 0; i < src.length; i++) {
+        if (src[i] === '\n') lineStarts.push(i + 1);
+    }
+    let lastEnd = 0;
+    const leadOf = (t) => {
+        const start = (lineStarts[t.line - 1] ?? 0) + Math.max(0, t.column - 1);
+        const lead = start > lastEnd ? _escHtml(src.slice(lastEnd, start)) : '';
+        lastEnd = Math.max(lastEnd, start + (t.raw ? t.raw.length : 0));
+        return lead;
+    };
+
     if (lineNumbers) {
         html += `<div class="${wrapperClass}"><div class="hcl-line-numbers">`;
     } else {
@@ -1108,13 +1126,15 @@ export function highlightHCL(src, options = {}) {
     }
 
     for (const t of tokens) {
+        const lead = leadOf(t);
         if (t.type === TT.NEWLINE) {
             if (lineNumbers) {
+                lineHtml += lead;
                 html += `<div class="hcl-line"><span class="hcl-line-number">${currentLine}</span><span class="hcl-line-content">${lineHtml}</span></div>`;
                 lineHtml = '';
                 currentLine++;
             } else {
-                html += '\n';
+                html += lead + '\n';
             }
             continue;
         }
@@ -1123,6 +1143,11 @@ export function highlightHCL(src, options = {}) {
         let raw;
 
         if (t.type === TT.STRING) {
+            // Heredocs are lexed as STRING with their raw text; re-wrapping
+            // them as a quoted string would rewrite the config in the viewer.
+            if (t.raw && t.raw.startsWith('<<')) {
+                raw = _escHtml(t.raw);
+            } else {
             let res = '';
             let idx = 0;
             while (idx < t.value.length) {
@@ -1159,6 +1184,7 @@ export function highlightHCL(src, options = {}) {
                 }
             }
             raw = '"' + res + '"';
+            }
         } else if (t.type === TT.TEMPLATE_INTERPOLATION || t.type === TT.TEMPLATE_DIRECTIVE) {
             raw = _escHtml(t.raw);
         } else {
@@ -1168,19 +1194,22 @@ export function highlightHCL(src, options = {}) {
         const span = cls ? `<span class="${cls}">${raw}</span>` : raw;
 
         if (lineNumbers) {
-            lineHtml += span;
+            lineHtml += lead + span;
         } else {
-            html += span;
+            html += lead + span;
         }
     }
 
+    const tail = lastEnd < src.length ? _escHtml(src.slice(lastEnd)) : '';
     if (lineNumbers) {
+        lineHtml += tail;
         if (lineHtml) {
             html += `<div class="hcl-line"><span class="hcl-line-number">${currentLine}</span><span class="hcl-line-content">${lineHtml}</span></div>`;
         }
         html += '</div></div>';
     } else {
         if (lineHtml) html += lineHtml;
+        html += tail;
         html += '</div>';
     }
     return html;
