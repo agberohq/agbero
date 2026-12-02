@@ -233,7 +233,7 @@ async function bootstrapApp() {
             if (rd?.classList.contains('active')) { modal.closeById('routeDrawer'); return; }
         },
         'r':      () => { const path = router.current(); if (path) router.refresh(); },
-        '/':      () => query('#hostSearch')?.focus(),
+        '/':      () => query('#adminSearch, #hostSearch')?.focus(),
         'ctrl+?': () => modal.open('shortcutsModal'),
     }, { preventDefault: true });
 
@@ -255,6 +255,7 @@ async function bootstrapApp() {
     appGroup.Get('/',         Out.page('/pages/dashboard.html', '/pages/dashboard.js'));
     appGroup.Get('/hosts',    Out.page('/pages/hosts/index.html', '/pages/hosts/index.js'));
     appGroup.Get('/relay',    Out.page('/pages/relay.html', '/pages/relay.js'));
+    appGroup.Get('/search',   Out.page('/pages/search.html', '/pages/search.js'));
     appGroup.Get('/intercept', Out.page('/pages/intercept.html', '/pages/intercept.js'));
     appGroup.Get('/routes',   Out.page('/pages/routes.html', '/pages/routes.js'));
     appGroup.Get('/focus',    Out.page('/pages/focus.html', '/pages/focus.js'));

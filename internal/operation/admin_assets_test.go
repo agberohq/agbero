@@ -461,3 +461,56 @@ func TestAdminAcceptAliasUI(t *testing.T) {
 		t.Error("host drawer does not render accept aliases")
 	}
 }
+
+func TestAdminSearchAndRelayClientUI(t *testing.T) {
+	searchHTML, err := fs.ReadFile(adminFS, "admin/pages/search.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(searchHTML), `id="adminSearch"`) {
+		t.Error("search page is missing adminSearch")
+	}
+	searchJS, err := fs.ReadFile(adminFS, "admin/pages/search.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"new Search(", "Relay client", "Relay server", "GROUP_ORDER"} {
+		if !strings.Contains(string(searchJS), want) {
+			t.Errorf("search.js is missing %q", want)
+		}
+	}
+	shell, err := fs.ReadFile(adminFS, "admin/layouts/shell.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(shell), `path: '/search'`) {
+		t.Error("shell nav is missing /search")
+	}
+	relayHTML, err := fs.ReadFile(adminFS, "admin/pages/relay.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`data-relay-tab="servers"`, `data-relay-tab="clients"`, `id="relayClients"`} {
+		if !strings.Contains(string(relayHTML), want) {
+			t.Errorf("relay page is missing %q", want)
+		}
+	}
+	relayJS, err := fs.ReadFile(adminFS, "admin/pages/relay.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"configuredClients", "relay.tab", "relay.search"} {
+		if !strings.Contains(string(relayJS), want) {
+			t.Errorf("relay.js is missing %q", want)
+		}
+	}
+	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"relay relay-server", "relay relay-client", "cleanURL"} {
+		if !strings.Contains(string(hosts), want) {
+			t.Errorf("host search is missing %q", want)
+		}
+	}
+}
