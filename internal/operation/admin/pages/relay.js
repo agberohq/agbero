@@ -1,9 +1,11 @@
 import { getApi, fmtNum, formatBytes } from '../js/api.js';
 
-export default async function({ find, on, onUnmount, ready, inject }) {
-    const { utils } = inject('app');
+export default async function({ find, findAll, on, onUnmount, ready, inject }) {
+    const { utils, store } = inject('app');
     const api = getApi();
     let timer = null;
+    let lastData = null;
+
     const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     const age = (iso) => {
         if (!iso) return '—';
@@ -14,6 +16,9 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         if (d < 86400) return Math.round(d / 3600) + 'h ago';
         return Math.round(d / 86400) + 'd ago';
     };
+
+    let search = (store.get('relay.search') || '').toLowerCase();
+    let tab = store.get('relay.tab') || 'servers';
 
     function exposures(ex = []) {
         return ex.map(e => {
@@ -58,12 +63,18 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             </table>`;
     }
 
-    function render(data) {
+    function serverMatches(s) {
+        if (!search) return true;
+        return [s.name, s.domain, s.listen, ...(s.agents || []).map(a => a.id)]
+            .filter(Boolean).join(' ').toLowerCase().includes(search);
+    }
+
+    function renderServers(data) {
         const root = find('#relayServers');
         if (!root) return;
-        const servers = data?.servers || [];
+        const servers = (data?.servers || []).filter(serverMatches);
         if (!servers.length) {
-            root.innerHTML = '<div class="empty-state"><span>No relay servers configured</span></div>';
+            root.innerHTML = `<div class="empty-state"><span>${search ? 'No matching relay servers' : 'No relay servers configured'}</span></div>`;
             return;
         }
         let html = summary(servers);
@@ -71,7 +82,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             const agents = s.agents || [];
             const rows = agents.map(a => {
                 const since = a.connected_at ? new Date(a.connected_at).toLocaleString() : '—';
-                const bytes = (a.bytes_in || 0) + (a.bytes_out || 0);
                 const reconnects = fmtNum(a.reconnects || 0);
                 return `<tr>
                     <td><span class="dot ok"></span> <strong>${esc(a.id)}</strong></td>
@@ -106,15 +116,137 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         root.innerHTML = html;
     }
 
+    function configuredClients() {
+        const cfg = store.get('lastConfig') || {};
+        const out = [];
+        for (const [hostname, h] of Object.entries(cfg.hosts || {})) {
+            for (const a of (h.agents || [])) {
+                out.push({
+                    host: hostname,
+                    name: a.name || '',
+                    relay: a.relay || '',
+                    local: a.local || '',
+                    exposes: a.exposes || [],
+                });
+            }
+            // Exposes can reference an agent defined in another host (relay-wide).
+            for (const exp of (h.exposes || [])) {
+                if (exp.via && !out.some(c => c.name === exp.via)) {
+                    out.push({
+                        host: hostname, name: exp.via, relay: '', local: exp.local || '',
+                        exposes: [exp],
+                    });
+                }
+            }
+        }
+        return out;
+    }
+
+    function clientMatches(c) {
+        if (!search) return true;
+        return [c.host, c.name, c.relay, c.local, ...(c.exposes || []).map(e => e.id)]
+            .filter(Boolean).join(' ').toLowerCase().includes(search);
+    }
+
+    function renderClients(data) {
+        const root = find('#relayClients');
+        if (!root) return;
+
+        // Client-side health can only be inferred when this host is also the
+        // relay server: the server snapshot has the connected agent IDs.
+        const liveAgents = new Map();
+        for (const s of (data?.servers || [])) {
+            for (const a of (s.agents || [])) liveAgents.set(a.id, a);
+        }
+
+        const clients = configuredClients().filter(clientMatches);
+        if (!clients.length) {
+            root.innerHTML = `<div class="empty-state"><span>${search ? 'No matching relay clients' : 'No relay clients configured'}</span>
+                <span style="color:var(--text-mute);font-size:12px;">Relay clients are <code>agent</code> blocks in host configs.</span></div>`;
+            return;
+        }
+
+        const rows = clients.map(c => {
+            const live = liveAgents.get(c.name);
+            const status = live
+                ? '<span class="dot ok"></span> connected'
+                : '<span class="dot warn"></span> configured';
+            return `<tr>
+                <td class="mono">${esc(c.host)}</td>
+                <td><strong>${esc(c.name || '—')}</strong></td>
+                <td class="mono">${esc(c.relay || '—')}</td>
+                <td class="mono">${esc(c.local || '—')}</td>
+                <td>${exposures(c.exposes)}</td>
+                <td>${status}</td>
+                <td>${live?.last_error
+                    ? `<span style="color:var(--danger);font-size:11px;">${esc(live.last_error)}</span>`
+                    : '<span style="color:var(--text-mute);">—</span>'}</td>
+            </tr>`;
+        }).join('');
+
+        root.innerHTML = `<div class="detail-section">
+            <div class="detail-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span>Relay clients</span><span class="badge">${clients.length}</span>
+            </div>
+            <div style="font-size:12px;color:var(--text-mute);margin:6px 0 10px;">
+                Outbound <code>agent</code> connections. “Configured” means the client exists in config;
+                “connected” is only known when the relay server snapshot includes it.
+                Check Logs for relay-agent dial errors such as DNS failures.
+            </div>
+            <table class="simple-table">
+                <thead><tr><th>Host</th><th>Agent</th><th>Relay</th><th>Local</th><th>Exposes</th><th>Status</th><th>Last error</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
+    }
+
+    function applyTab(next) {
+        tab = next || 'servers';
+        store.set('relay.tab', tab);
+        findAll('[data-relay-tab]').forEach(btn => {
+            btn.classList.toggle('primary', btn.dataset.relayTab === tab);
+        });
+        const servers = find('#relayServers');
+        const clients = find('#relayClients');
+        if (servers) servers.style.display = tab === 'servers' ? '' : 'none';
+        if (clients) clients.style.display = tab === 'clients' ? '' : 'none';
+    }
+
     async function refresh() {
-        try { render(await api.get('/api/v1/relay')); }
-        catch (err) {
-            const root = find('#relayServers');
-            if (root) root.innerHTML = `<div class="empty-state"><span>Failed to load relay status</span><span>${esc(err?.message || '')}</span></div>`;
+        try {
+            const data = await api.get('/api/v1/relay');
+            lastData = data;
+            renderServers(data);
+            renderClients(data);
+        } catch (err) {
+            const servers = find('#relayServers');
+            const clients = find('#relayClients');
+            const html = `<div class="empty-state"><span>Failed to load relay status</span><span>${esc(err?.message || '')}</span></div>`;
+            if (servers) servers.innerHTML = html;
+            if (clients) clients.innerHTML = html;
         }
     }
 
+    function applySearch(value) {
+        search = String(value || '').trim().toLowerCase();
+        store.set('relay.search', value || '');
+        if (lastData) {
+            renderServers(lastData);
+            renderClients(lastData);
+        }
+    }
+
+    const searchInput = find('#relaySearch');
+    if (searchInput) searchInput.value = store.get('relay.search') || '';
+
+    on('[data-relay-tab]', 'click', (e) => {
+        const btn = e.target?.closest?.('[data-relay-tab]');
+        if (btn) applyTab(btn.dataset.relayTab);
+    });
+    on('#relaySearch', 'input', (e) => applySearch(e.target.value));
     on('#relayRefreshBtn', 'click', refresh);
+
+    applyTab(tab);
     await refresh();
     timer = setInterval(refresh, 5000);
     onUnmount(() => { if (timer) clearInterval(timer); });

@@ -1,7 +1,14 @@
 <div class="page active">
     <div class="config-header">
         <h2>Relay</h2>
-        <button class="btn" id="relayRefreshBtn">Refresh</button>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button class="btn small primary relay-tab" data-relay-tab="servers">Servers</button>
+            <button class="btn small relay-tab" data-relay-tab="clients">Clients</button>
+            <input type="text" id="relaySearch" class="search-input" placeholder="Filter relay servers/clients…"
+                   autocomplete="off" style="width:220px;">
+            <button class="btn" id="relayRefreshBtn">Refresh</button>
+        </div>
     </div>
     <div id="relayServers"></div>
+    <div id="relayClients" style="display:none;"></div>
 </div>
