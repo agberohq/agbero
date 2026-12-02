@@ -408,6 +408,27 @@ func TestAdminRouteManagerAssets(t *testing.T) {
 	}
 }
 
+func TestAdminCertsPageHasSearchAndPager(t *testing.T) {
+	html, err := fs.ReadFile(adminFS, "admin/pages/certs.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"certSearch", "certStatusFilter", "certsClearFilters", "certsPager"} {
+		if !strings.Contains(string(html), `id="`+id+`"`) {
+			t.Errorf("certs page is missing %s", id)
+		}
+	}
+	js, err := fs.ReadFile(adminFS, "admin/pages/certs.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"pagination(", "pg.mount", "pg.updateTotal", "pg.slice", "certs.search"} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("certs page is missing %q", want)
+		}
+	}
+}
+
 func TestAdminAcceptAliasUI(t *testing.T) {
 	step, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-domain.html")
 	if err != nil {

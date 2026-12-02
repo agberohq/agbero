@@ -1,14 +1,63 @@
 /**
  * pages/certs.js — Certificates page.
  */
-import { listen, notify, ui, countdown } from '../lib/oja.full.esm.js';
+import { listen, notify, ui, countdown, pagination } from '../lib/oja.full.esm.js';
 
 export default async function({ find, on, onUnmount, ready, inject }) {
     const { store, api, oja } = inject('app');
     const { emit } = oja;
     const _certCountdowns = new Map();
+    let certs = [];
+    let loadFailed = false;
+    let stopPager = null;
+
+    const storedPageSize = Number(store.get('certs.pageSize')) || 25;
+    const pg = pagination({
+        pageSize: storedPageSize,
+        pageSizes: [10, 25, 50, 100],
+        onPageChange: (_p, size) => { store.set('certs.pageSize', size); render(); },
+    });
 
     function _destroyCertCountdowns() { for (const h of _certCountdowns.values()) h.destroy(); _certCountdowns.clear(); }
+
+    function esc(value) {
+        return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function _certExpired(c) { return c.is_expired || (c.days_left !== null && c.days_left < 0); }
+    function _certExpiring(c) { return !_certExpired(c) && c.days_left !== null && c.days_left <= 30; }
+    function _filtersActive() {
+        return !!(store.get('certs.search') || '').trim() || (store.get('certs.status') || 'all') !== 'all';
+    }
+    function _filteredCerts() {
+        const query  = (store.get('certs.search') || '').trim().toLowerCase();
+        const status = store.get('certs.status') || 'all';
+        return certs.filter(c => {
+            if (status === 'expired'  && !_certExpired(c)) return false;
+            if (status === 'expiring' && !_certExpiring(c)) return false;
+            if (status === 'valid'    && (_certExpired(c) || _certExpiring(c))) return false;
+            if (!query) return true;
+            const hay = [c.domain, c.issuer, c.subject, c.source, c.key_type, c.key_bits, c.serial_number, ...(c.sans || [])]
+                .join(' ').toLowerCase();
+            return hay.includes(query);
+        });
+    }
+    function _updateFilterButton() {
+        const btn = find('#certsClearFilters');
+        if (btn) btn.style.display = _filtersActive() ? '' : 'none';
+    }
+    function _clearFilters() {
+        store.set('certs.search', '');
+        store.set('certs.status', 'all');
+        const search = find('#certSearch');
+        const status = find('#certStatusFilter');
+        const clear  = find('#certSearchClear');
+        if (search) search.value = '';
+        if (status) status.value = 'all';
+        if (clear) clear.style.display = 'none';
+        pg.reset();
+        render();
+    }
 
     function emptyRow(html) { return `<tr><td colspan="5" style="padding:24px;"><div class="empty-state">${html}</div></td></tr>`; }
 
@@ -60,16 +109,48 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         }
     }
 
-    function render(parsed) {
+    function render() {
         const tbody   = find('#certsTable');
         const countEl = find('#certsCount');
         if (!tbody) return;
         _destroyCertCountdowns();
-        if (!parsed) { tbody.innerHTML = emptyRow('⚠️ Could not load certificates'); if (countEl) countEl.textContent = '—'; return; }
-        if (countEl) countEl.textContent = String(parsed.length);
-        if (!parsed.length) { tbody.innerHTML = emptyRow('<span>📜 No custom certificates</span><span>Agbero manages Let\'s Encrypt certificates automatically.</span>'); return; }
-        tbody.innerHTML = parsed.map(certRow).join('');
-        requestAnimationFrame(() => _attachCertCountdowns(parsed));
+        _updateFilterButton();
+        if (loadFailed) {
+            tbody.innerHTML = emptyRow('⚠️ Could not load certificates');
+            if (countEl) countEl.textContent = '—';
+            pg.updateTotal(0);
+            return;
+        }
+        if (!certs.length) {
+            tbody.innerHTML = emptyRow('<span>📜 No certificates</span><span>Upload a custom certificate or enable automatic TLS.</span>');
+            if (countEl) countEl.textContent = '0';
+            pg.updateTotal(0);
+            return;
+        }
+
+        const filtered = _filteredCerts();
+        const active   = _filtersActive();
+        if (countEl) countEl.textContent = active ? `${filtered.length} / ${certs.length}` : String(certs.length);
+        if (!filtered.length) {
+            const query  = (store.get('certs.search') || '').trim();
+            const status = store.get('certs.status') || 'all';
+            let message  = '🔍 No certificates match';
+            if (query) message += ` "${esc(query)}"`;
+            if (status !== 'all') message += ` with status ${esc(status)}`;
+            tbody.innerHTML = emptyRow(`<span>${message}</span><span>Try a different search or clear the filters.</span>`);
+            pg.updateTotal(0);
+            return;
+        }
+
+        pg.updateTotal(filtered.length);
+        let page = pg.slice(filtered);
+        if (!page.length) {
+            pg.reset();
+            pg.updateTotal(filtered.length);
+            page = pg.slice(filtered);
+        }
+        tbody.innerHTML = page.map(certRow).join('');
+        requestAnimationFrame(() => _attachCertCountdowns(page));
     }
 
     async function refresh() {
@@ -78,8 +159,14 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         const data = await api.fetchCerts();
         if (btn) ui.btn.reset(btn);
         const parsed = data ? api.parseCertificates(data) : null;
-        if (parsed) store.set('certificates', parsed);
-        render(parsed);
+        loadFailed = !parsed;
+        if (parsed) {
+            store.set('certificates', parsed);
+            certs = parsed;
+        } else {
+            certs = [];
+        }
+        render();
     }
 
     function _populateDomainList() {
@@ -182,15 +269,53 @@ export default async function({ find, on, onUnmount, ready, inject }) {
 
     const unsubRefresh = listen('certs:refresh', refresh);
 
+    // Restore search/status and mount the pager before the first render.
+    const savedSearch = store.get('certs.search') || '';
+    const savedStatus = store.get('certs.status') || 'all';
+    const searchInput = find('#certSearch');
+    const statusInput = find('#certStatusFilter');
+    if (searchInput) searchInput.value = savedSearch;
+    if (statusInput) statusInput.value = savedStatus;
+    if (savedSearch && find('#certSearchClear')) find('#certSearchClear').style.display = '';
+
+    const pagerEl = find('#certsPager');
+    if (pagerEl) stopPager = pg.mount(pagerEl);
+
+    let searchTimer;
+    on('#certSearch', 'input', (e, el) => {
+        clearTimeout(searchTimer);
+        const clear = find('#certSearchClear');
+        if (clear) clear.style.display = el.value ? '' : 'none';
+        searchTimer = setTimeout(() => {
+            store.set('certs.search', el.value.trim());
+            pg.reset();
+            render();
+        }, 150);
+    });
+    on('#certSearchClear', 'click', () => {
+        if (searchInput) { searchInput.value = ''; searchInput.focus(); }
+        const clear = find('#certSearchClear');
+        if (clear) clear.style.display = 'none';
+        store.set('certs.search', '');
+        pg.reset();
+        render();
+    });
+    on('#certStatusFilter', 'change', (e, el) => {
+        store.set('certs.status', el.value || 'all');
+        pg.reset();
+        render();
+    });
+    on('#certsClearFilters', 'click', _clearFilters);
+
     // Show skeleton while loading if no cached data
     const cached = store.get('certificates');
-    if (cached) render(cached);
+    if (cached) { certs = cached; render(); }
     else {
         const tbody = find('#certsTable');
         if (tbody) tbody.innerHTML = `<tr><td colspan="5"><div class="loading-rows"><div class="loading-row"></div><div class="loading-row"></div><div class="loading-row"></div></div></td></tr>`;
     }
     refresh();
 
-    onUnmount(() => { unsubRefresh(); _destroyCertCountdowns(); });
+    onUnmount(() => { unsubRefresh(); _destroyCertCountdowns(); stopPager?.(); stopPager = null; });
     ready();
 }

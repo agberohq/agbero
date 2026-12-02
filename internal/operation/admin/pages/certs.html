@@ -9,6 +9,22 @@
         <button class="btn small" id="certsRefreshBtn">⟳</button>
     </div>
 
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
+        <div style="position:relative;width:320px;max-width:100%;flex:0 1 320px;">
+            <input type="text" id="certSearch" class="search-input" placeholder="Search domain, issuer, SAN, serial…" autocomplete="off" style="width:100%;padding-right:30px;box-sizing:border-box;">
+            <button id="certSearchClear" title="Clear search"
+                    style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-mute);font-size:13px;padding:0;line-height:1;display:none;">✕</button>
+        </div>
+        <select id="certStatusFilter" class="search-input" style="width:auto;min-width:175px;height:32px;">
+            <option value="all">All statuses</option>
+            <option value="valid">Valid (&gt; 30 days)</option>
+            <option value="expiring">Expiring ≤ 30 days</option>
+            <option value="expired">Expired</option>
+        </select>
+        <div style="flex:1;"></div>
+        <button class="btn small" id="certsClearFilters" style="display:none;">Clear filters</button>
+    </div>
+
     <!-- Upload form (hidden by default) -->
     <div id="certsUploadForm" style="display:none;background:var(--panel-bg);border:1px solid var(--border);border-radius:8px;padding:20px;margin-bottom:20px;">
         <div style="font-size:14px;font-weight:500;margin-bottom:16px;">Upload Custom Certificate</div>
@@ -78,4 +94,5 @@
             <tbody id="certsTable"></tbody>
         </table>
     </div>
+    <div id="certsPager" style="margin-top:12px;"></div>
 </div>
