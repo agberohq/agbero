@@ -710,6 +710,13 @@ function hostLevelSection(hostname) {
         if (req + res > 0) items.push(['Headers', `${req} req, ${res} resp`]);
     }
     if (hostCfg.bind?.length) items.push(['Bind', hostCfg.bind.map(b => `<code>${b}</code>`).join(' ')]);
+    if ((hostCfg.accept || []).length) {
+        items.push(['Accept aliases', hostCfg.accept.map(a => {
+            const name = typeof a === 'string' ? a : (a.host || '');
+            const prefix = typeof a === 'object' && a && a.path && a.path !== '/' ? ' ' + a.path : '';
+            return name ? `<code>${_e(name + prefix)}</code>` : '';
+        }).filter(Boolean).join(' ')]);
+    }
     if ((hostCfg.relays||[]).length) {
         items.push(['Relay Server', hostCfg.relays.map(r => `<code>${r.name||'agents'}</code> :${r.listen?.port||''}`).join(' ')]);
     }

@@ -407,3 +407,36 @@ func TestAdminRouteManagerAssets(t *testing.T) {
 		t.Error("intercept page rewrites the URL when embedded in the route manager")
 	}
 }
+
+func TestAdminAcceptAliasUI(t *testing.T) {
+	step, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-domain.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(step), `id="wzAcceptAliases"`) {
+		t.Error("add-host wizard is missing the accept aliases field")
+	}
+	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"host.accept", "accept ${_hq(name)} {}"} {
+		if !strings.Contains(string(builder), want) {
+			t.Errorf("host builder is missing %q", want)
+		}
+	}
+	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hosts), "cfgHost.accept") {
+		t.Error("hosts list does not render accept aliases")
+	}
+	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(drawer), "Accept aliases") {
+		t.Error("host drawer does not render accept aliases")
+	}
+}

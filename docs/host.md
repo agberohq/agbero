@@ -37,6 +37,57 @@ route "/api" {
 
 ---
 
+## Accept aliases (routing-only)
+
+`domains` are the names this host owns and may request certificates for. `accept`
+adds extra incoming Host names that route to the same host and routes without
+making them certificate/ACME identities:
+
+```hcl
+domains = ["laliga.localhost"]
+
+accept "lali.localhost" {
+}
+
+accept "liga.example.com" {
+}
+
+# Optional path mount: public /laliga/* -> this host with /laliga stripped.
+accept "wo.egungun.xyz" {
+  path  = "/laliga"
+  strip = true
+}
+
+route "/" {
+  backend {
+    server { address = "http://127.0.0.1:4030" }
+  }
+}
+```
+
+- `https://lali.localhost/` and `https://liga.example.com/` select the same
+  host and routes as `https://laliga.localhost/`.
+- Accept aliases never trigger Let's Encrypt/ACME. On `tls.mode = "auto"` they
+  are added to the local CA leaf, so local HTTPS works. On `letsencrypt` or
+  `local` certificate hosts they are routing-only: a direct HTTPS request to the
+  alias needs a certificate that covers it (add it to `domains` or terminate at
+  the tunnel/edge).
+- An accept alias must be unique across all hosts and must not equal another
+  host's domain.
+- A block may add an optional `path` prefix. `strip = true` removes it before
+  route matching; `X-Forwarded-Prefix` carries it to the app. Longest prefix
+  wins.
+- The same public host may be split across hosts by distinct paths, e.g.
+  `/laliga` to one host and `/papapa` to another.
+- A host-only accept (`path` omitted, i.e. `/`) cannot be mixed with another
+  host's path entries for the same public host.
+- Wildcards are not supported by `accept`.
+- Path mounts do not change the browser URL. For an SPA, build it with a base
+  matching the public path; `strip` only affects what the backend receives.
+- For a Cloudflare tunnel, the public certificate is Cloudflare's edge
+  certificate; the origin can use the local auto leaf or a Cloudflare Origin
+  Certificate.
+
 ## 2. Route Structure
 
 Each route has a path label and various configuration blocks:

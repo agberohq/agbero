@@ -28,6 +28,11 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
     const d = wizard.draftGet();
     const domainInput=find('#wzDomainInput');
     if(domainInput)domainInput.value=d.domain||'';
+    const acceptInput=find('#wzAcceptAliases');
+    if(acceptInput)acceptInput.value=(d.accept||[]).join('\n');
+    acceptInput?.addEventListener('input',()=>{
+        wizard.draftSet('accept',acceptInput.value.split(/\r?\n/).map(s=>s.trim().toLowerCase()).filter(Boolean));
+    });
     if(find('#wzLEEmail'))find('#wzLEEmail').value=d.tls_le_email||'';
     if(find('#wzLEStaging'))find('#wzLEStaging').checked=d.tls_le_staging==='on';
     if(find('#wzTLSCert'))find('#wzTLSCert').value=d.tls_cert||'';
@@ -113,6 +118,14 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
         if(!dom)return{msg:'Domain is required',field:'wzDomainInput'};
         if(dom.includes('://'))return{msg:'Domain must not include a protocol prefix',field:'wzDomainInput'};
         if(dom.includes('..'))return{msg:'Invalid domain',field:'wzDomainInput'};
+        const aliases=wizard.draftGet('accept')||[];
+        const badAlias=aliases.find(a=>{
+            const parts=(a||'').trim().split(/\s+/);
+            if(!parts[0]||parts[0].includes('://')||parts[0].includes('*')||parts.length>2)return true;
+            if(parts[1]&&!parts[1].startsWith('/'))return true;
+            return false;
+        });
+        if(badAlias)return{msg:`Invalid accept alias "${badAlias}" — use "host" or "host /path"`,field:'wzAcceptAliases'};
         const mode=wizard.draftGet('tls_mode')||'auto',local=_isLocal(dom);
         if(!local){
             if(mode==='auto'&&!(wizard.draftGet('tls_le_email')||'').includes('@'))return{msg:"Let's Encrypt requires a valid email address",field:'wzLEEmail'};

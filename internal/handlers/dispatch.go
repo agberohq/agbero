@@ -73,7 +73,18 @@ func (m *Manager) handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		host = zulu.NormalizeHost(r.Host)
-		hcfg = m.cfg.HostManager.Get(host)
+		hcfg = m.cfg.HostManager.GetDomain(host)
+
+		if hcfg == nil {
+			if resolved, path, prefix, ok := m.cfg.HostManager.Resolve(host, r.URL.Path); ok {
+				hcfg = resolved
+				if r.URL != nil {
+					r.URL.Path = path
+					r.URL.RawPath = ""
+				}
+				r.Header.Set("X-Forwarded-Prefix", prefix)
+			}
+		}
 
 		if hcfg == nil && hasLctx && lctx.Port != "" {
 			if portMatch := m.cfg.HostManager.GetByPort(lctx.Port); portMatch != nil {

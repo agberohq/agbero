@@ -66,6 +66,16 @@ export function buildHostConfig(data) {
     }
 
     const host = { domains: [domain] };
+    const acceptAliases = (Array.isArray(data.accept) ? data.accept : [])
+        .map(a => String(a || '').trim()).filter(Boolean)
+        .map(line => {
+            const parts = line.split(/\s+/);
+            const name = (parts[0] || '').toLowerCase();
+            const path = parts[1] && parts[1] !== '/' ? parts[1] : '';
+            if (!name) return null;
+            return path ? { host: name, path, strip: true } : { host: name };
+        }).filter(Boolean);
+    if (acceptAliases.length) host.accept = acceptAliases;
     if (tls) host.tls = tls;
 
     const prot = data.host_protected;
@@ -692,6 +702,23 @@ function _hostToHCL(host) {
     // domains = [...]
     if (Array.isArray(host.domains) && host.domains.length)
         lines.push(`domains = ${_strList(host.domains)}`);
+
+    // accept "alias" {} — routing-only Host aliases
+    if (Array.isArray(host.accept) && host.accept.length) {
+        for (const alias of host.accept) {
+            const name = typeof alias === 'string' ? alias : alias.host;
+            const prefix = typeof alias === 'object' && alias ? (alias.path || '') : '';
+            if (!name) continue;
+            if (prefix && prefix !== '/') {
+                lines.push(`accept ${_hq(name)} {`);
+                lines.push(`  path  = ${_hq(prefix)}`);
+                if (alias.strip !== false) lines.push(`  strip = true`);
+                lines.push(`}`);
+            } else {
+                lines.push(`accept ${_hq(name)} {}`);
+            }
+        }
+    }
 
     // protected / not_found_page / compression / bind
     if (host.protected && host.protected !== 'unknown')

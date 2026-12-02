@@ -817,3 +817,140 @@ func TestHost_SetRuntimeDoesNotNotify(t *testing.T) {
 	}
 	assertNoChanged(t, h.Changed(), 100*time.Millisecond)
 }
+
+func TestAcceptAliasResolution(t *testing.T) {
+	hm := NewHost(expect.NewFolder(t.TempDir()), WithLogger(testLogger))
+	hm.Set("laliga.localhost", &alaye.Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []alaye.AcceptAlias{{Host: "lali.localhost"}, {Host: "liga.example.com"}},
+		Routes: []alaye.Route{{
+			Path:     "/",
+			Backends: alaye.Backend{Enabled: expect.Active, Servers: []alaye.Server{alaye.NewServer("http://127.0.0.1:4030")}},
+		}},
+	})
+
+	for _, alias := range []string{"lali.localhost", "liga.example.com"} {
+		if h := hm.Get(alias); h == nil {
+			t.Fatalf("Get(%q) returned nil", alias)
+		}
+		if h := hm.GetDomain(alias); h != nil {
+			t.Fatalf("GetDomain(%q) must ignore accept aliases", alias)
+		}
+		if r := hm.GetRouter(alias); r == nil {
+			t.Fatalf("GetRouter(%q) returned nil", alias)
+		}
+	}
+	if h := hm.Get("laliga.localhost"); h == nil {
+		t.Fatal("canonical domain not found")
+	}
+	if len(hm.hosts) != 1 {
+		t.Fatalf("host table has %d entries, want 1 (aliases must not become hosts)", len(hm.hosts))
+	}
+}
+
+func TestAcceptAliasHCLBlock(t *testing.T) {
+	dir := t.TempDir()
+	hcl := `domains = ["laliga.localhost"]
+
+accept "lali.localhost" {}
+accept "liga.example.com" {}
+accept "wo.egungun.xyz" {
+  path  = "/laliga"
+  strip = true
+}
+
+route "/" {
+  backend {
+    server { address = "http://127.0.0.1:4030" }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "laliga.localhost.hcl"), []byte(hcl), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hm := NewHost(expect.NewFolder(dir), WithLogger(testLogger))
+	if err := hm.loadInternal(); err != nil {
+		t.Fatalf("load host with accept blocks: %v", err)
+	}
+	if h := hm.Get("lali.localhost"); h == nil {
+		t.Fatal("Get(lali.localhost) returned nil")
+	}
+	if h := hm.GetDomain("lali.localhost"); h != nil {
+		t.Fatal("GetDomain must ignore accept aliases")
+	}
+	host, path, prefix, ok := hm.Resolve("wo.egungun.xyz", "/laliga/users")
+	if !ok || host == nil || host.Domains[0] != "laliga.localhost" || path != "/users" || prefix != "/laliga" {
+		t.Fatalf("Resolve path = %v %q %q %v", host, path, prefix, ok)
+	}
+}
+
+func TestAcceptAliasPathResolution(t *testing.T) {
+	hm := NewHost(expect.NewFolder(t.TempDir()), WithLogger(testLogger))
+	hm.Set("laliga.localhost", &alaye.Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []alaye.AcceptAlias{{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true}},
+		Routes: []alaye.Route{{
+			Path:     "/",
+			Backends: alaye.Backend{Enabled: expect.Active, Servers: []alaye.Server{alaye.NewServer("http://127.0.0.1:4030")}},
+		}},
+	})
+	hm.Set("papapa.localhost", &alaye.Host{
+		Domains: []string{"papapa.localhost"},
+		Accept:  []alaye.AcceptAlias{{Host: "wo.egungun.xyz", Path: "/papapa", Strip: true}},
+		Routes: []alaye.Route{{
+			Path:     "/",
+			Backends: alaye.Backend{Enabled: expect.Active, Servers: []alaye.Server{alaye.NewServer("http://127.0.0.1:3001")}},
+		}},
+	})
+
+	cases := []struct {
+		path   string
+		domain string
+		want   string
+		prefix string
+		ok     bool
+	}{
+		{"/laliga", "laliga.localhost", "/", "/laliga", true},
+		{"/laliga/", "laliga.localhost", "/", "/laliga", true},
+		{"/laliga/users", "laliga.localhost", "/users", "/laliga", true},
+		{"/papapa", "papapa.localhost", "/", "/papapa", true},
+		{"/papapa/app", "papapa.localhost", "/app", "/papapa", true},
+		{"/laliga2", "", "", "", false},
+		{"/", "", "", "", false},
+	}
+	for _, tc := range cases {
+		h, got, prefix, ok := hm.Resolve("wo.egungun.xyz", tc.path)
+		if ok != tc.ok {
+			t.Fatalf("Resolve(%q) ok = %v, want %v", tc.path, ok, tc.ok)
+		}
+		if !ok {
+			continue
+		}
+		if h.Domains[0] != tc.domain || got != tc.want || prefix != tc.prefix {
+			t.Fatalf("Resolve(%q) = %v %q %q, want %s %q %q", tc.path, h.Domains, got, prefix, tc.domain, tc.want, tc.prefix)
+		}
+	}
+}
+
+func TestAcceptAliasResolveLongestPrefix(t *testing.T) {
+	hm := NewHost(expect.NewFolder(t.TempDir()), WithLogger(testLogger))
+	hm.Set("laliga.localhost", &alaye.Host{
+		Domains: []string{"laliga.localhost"},
+		Accept: []alaye.AcceptAlias{
+			{Host: "wo.egungun.xyz", Path: "/", Strip: false},
+			{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true},
+		},
+		Routes: []alaye.Route{{
+			Path:     "/",
+			Backends: alaye.Backend{Enabled: expect.Active, Servers: []alaye.Server{alaye.NewServer("http://127.0.0.1:4030")}},
+		}},
+	})
+	h, path, prefix, ok := hm.Resolve("wo.egungun.xyz", "/laliga/users")
+	if !ok || h.Domains[0] != "laliga.localhost" || path != "/users" || prefix != "/laliga" {
+		t.Fatalf("longest prefix = %v %q %q %v", h, path, prefix, ok)
+	}
+	_, path, prefix, ok = hm.Resolve("wo.egungun.xyz", "/other")
+	if !ok || path != "/other" || prefix != "/" {
+		t.Fatalf("host-only fallback = %q %q %v", path, prefix, ok)
+	}
+}

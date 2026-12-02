@@ -9,9 +9,18 @@ import (
 	"github.com/olekukonko/errors"
 )
 
+// AcceptAlias is a routing-only host alias. It selects this host and its
+// routes without becoming a TLS/ACME identity.
+type AcceptAlias struct {
+	Host  string `hcl:"host,label" json:"host"`
+	Path  string `hcl:"path,attr,omitempty" json:"path,omitempty"`
+	Strip bool   `hcl:"strip,attr,omitempty" json:"strip,omitempty"`
+}
+
 type Host struct {
 	Protected    expect.Toggle `hcl:"protected,attr" json:"protected"`
 	Domains      []string      `hcl:"domains,attr" json:"domains"`
+	Accept       []AcceptAlias `hcl:"accept,block" json:"accept,omitempty"`
 	Bind         []string      `hcl:"bind,attr" json:"bind"`
 	NotFoundPage string        `hcl:"not_found_page,attr" json:"not_found_page"`
 	Compression  bool          `hcl:"compression,attr" json:"compression"`
@@ -55,6 +64,51 @@ func (h *Host) Validate() error {
 			return errors.Newf("domains[%d]: %q must not contain path separators or \"..\"", i, domain)
 		}
 		h.Domains[i] = domain
+	}
+
+	seenDomains := make(map[string]bool, len(h.Domains))
+	for _, domain := range h.Domains {
+		seenDomains[domain] = true
+	}
+	seenAccept := make(map[string]bool, len(h.Accept))
+	for i := range h.Accept {
+		alias := strings.ToLower(strings.TrimSpace(h.Accept[i].Host))
+		if alias == "" {
+			return errors.Newf("accept[%d]: %w", i, def.ErrCannotBeEmpty)
+		}
+		if strings.Contains(alias, def.ProtocolSeparator) {
+			return errors.Newf("accept[%d]: %q %w", i, alias, def.ErrDomainHasProtocol)
+		}
+		if strings.ContainsAny(alias, `/\`) || strings.Contains(alias, "..") || strings.ContainsAny(alias, " \t\r\n") {
+			return errors.Newf("accept[%d]: %q is not a valid host alias", i, alias)
+		}
+		if strings.Contains(alias, "*") {
+			return errors.Newf("accept[%d]: %q wildcard aliases are not supported", i, alias)
+		}
+		if seenDomains[alias] {
+			return errors.Newf("accept[%d]: %q is already one of this host's domains", i, alias)
+		}
+		acceptPath := strings.TrimSpace(h.Accept[i].Path)
+		if acceptPath == "" {
+			acceptPath = "/"
+		}
+		if !strings.HasPrefix(acceptPath, "/") {
+			return errors.Newf("accept[%d] %q: path must start with /", i, alias)
+		}
+		if strings.ContainsAny(acceptPath, "?# \t\r\n") || strings.Contains(acceptPath, "..") {
+			return errors.Newf("accept[%d] %q: path %q is invalid", i, alias, acceptPath)
+		}
+		acceptPath = strings.TrimRight(acceptPath, "/")
+		if acceptPath == "" {
+			acceptPath = "/"
+		}
+		key := alias + "|" + acceptPath
+		if seenAccept[key] {
+			return errors.Newf("accept[%d]: duplicate alias %q path %q", i, alias, acceptPath)
+		}
+		seenAccept[key] = true
+		h.Accept[i].Host = alias
+		h.Accept[i].Path = acceptPath
 	}
 
 	for i, port := range h.Bind {

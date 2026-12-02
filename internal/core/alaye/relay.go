@@ -331,6 +331,73 @@ func ValidateHosts(hosts map[string]*Host) error {
 		}
 	}
 
+	// Accept aliases must not shadow another host's domains or each other.
+	domainOwners := make(map[string]string)
+	aliasOwners := make(map[string]string)
+	hostOnlyOwner := make(map[string]string)
+	hostPaths := make(map[string]map[string]bool)
+	domainHosts := make(map[*Host]bool, len(hosts))
+	for domain, h := range hosts {
+		if h == nil || domainHosts[h] {
+			continue
+		}
+		domainHosts[h] = true
+		for _, d := range h.Domains {
+			d = strings.ToLower(strings.TrimSpace(d))
+			if d != "" {
+				domainOwners[d] = domain
+			}
+		}
+	}
+	aliasHosts := make(map[*Host]bool, len(hosts))
+	for domain, h := range hosts {
+		if h == nil || aliasHosts[h] {
+			continue
+		}
+		aliasHosts[h] = true
+		for _, a := range h.Accept {
+			alias := strings.ToLower(strings.TrimSpace(a.Host))
+			if alias == "" {
+				continue
+			}
+			acceptPath := strings.TrimSpace(a.Path)
+			if acceptPath == "" {
+				acceptPath = "/"
+			}
+			acceptPath = "/" + strings.Trim(strings.TrimRight(acceptPath, "/"), "/")
+			if acceptPath == "" {
+				acceptPath = "/"
+			}
+			if owner, exists := domainOwners[alias]; exists {
+				return errors.Newf("host %q: accept alias %q is already a domain of host %q", domain, alias, owner)
+			}
+			key := alias + "|" + acceptPath
+			if owner, exists := aliasOwners[key]; exists {
+				return errors.Newf("host %q: accept alias %q path %q is already used by host %q", domain, alias, acceptPath, owner)
+			}
+			if acceptPath == "/" {
+				if owner, exists := hostOnlyOwner[alias]; exists && owner != domain {
+					return errors.Newf("host %q: accept alias %q host-only entry conflicts with host %q", domain, alias, owner)
+				}
+				for other := range hostPaths[alias] {
+					if other != domain {
+						return errors.Newf("host %q: accept alias %q host-only entry conflicts with paths from host %q", domain, alias, other)
+					}
+				}
+				hostOnlyOwner[alias] = domain
+			} else {
+				if owner, exists := hostOnlyOwner[alias]; exists && owner != domain {
+					return errors.Newf("host %q: accept alias %q path %q conflicts with host %q's host-only entry", domain, alias, acceptPath, owner)
+				}
+				if hostPaths[alias] == nil {
+					hostPaths[alias] = make(map[string]bool)
+				}
+				hostPaths[alias][domain] = true
+			}
+			aliasOwners[key] = domain
+		}
+	}
+
 	seen := make(map[string]string)
 	seenHosts := make(map[*Host]bool, len(hosts))
 	for domain, h := range hosts {

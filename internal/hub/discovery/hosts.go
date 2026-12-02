@@ -47,6 +47,12 @@ type ClusterRouteWrapper struct {
 	ExpiresAt time.Time   `json:"expires_at"`
 }
 
+type acceptEntry struct {
+	prefix string
+	strip  bool
+	host   *alaye.Host
+}
+
 type Host struct {
 	hostsDir expect.Folder
 
@@ -54,9 +60,12 @@ type Host struct {
 	hosts         map[string]*alaye.Host
 	clusterRoutes map[string]alaye.Route
 
-	lookupMap  atomic.Value
-	portLookup atomic.Value
-	routers    atomic.Value
+	lookupMap    atomic.Value
+	aliasLookup  atomic.Value
+	acceptIndex  atomic.Value
+	portLookup   atomic.Value
+	routers      atomic.Value
+	aliasRouters atomic.Value
 
 	watcher *fsnotify.Watcher
 	logger  *ll.Logger
@@ -115,8 +124,11 @@ func NewHost(hostsDir expect.Folder, opts ...Option) *Host {
 	}
 
 	h.lookupMap.Store(make(map[string]*alaye.Host))
+	h.aliasLookup.Store(make(map[string]*alaye.Host))
+	h.acceptIndex.Store(make(map[string][]acceptEntry))
 	h.portLookup.Store(make(map[string]*alaye.Host))
 	h.routers.Store(make(map[string]*matcher.Tree))
+	h.aliasRouters.Store(make(map[string]*matcher.Tree))
 
 	if h.lifetimes == nil {
 		h.lifetimes = jack.NewLifetime(
@@ -554,11 +566,74 @@ func (hm *Host) Get(hostname string) *alaye.Host {
 	}
 
 	m := hm.lookupMap.Load().(map[string]*alaye.Host)
+	if h, ok := m[hostname]; ok {
+		return h
+	}
+	if am, ok := hm.aliasLookup.Load().(map[string]*alaye.Host); ok {
+		if h, ok := am[hostname]; ok {
+			return h
+		}
+	}
 	key := hm.resolveDomain(m, hostname)
 	if key == emptyString {
 		return nil
 	}
 	return m[key]
+}
+
+// GetDomain returns the host that owns hostname as a domain. Unlike Get it
+// deliberately ignores accept aliases; TLS and ACME identities come from
+// domains, not ingress aliases.
+func (hm *Host) GetDomain(hostname string) *alaye.Host {
+	hostname = zulu.NormalizeHost(hostname)
+	if hostname == emptyString {
+		return nil
+	}
+	m := hm.lookupMap.Load().(map[string]*alaye.Host)
+	key := hm.resolveDomain(m, hostname)
+	if key == emptyString {
+		return nil
+	}
+	return m[key]
+}
+
+// Resolve maps a public accept host + path to the canonical host and the path
+// that should be used for route matching. Longest prefix wins; strip removes the
+// accepted prefix. Host-only accepts use "/" and match every path.
+func (hm *Host) Resolve(hostname, requestPath string) (*alaye.Host, string, string, bool) {
+	hostname = zulu.NormalizeHost(hostname)
+	if hostname == emptyString {
+		return nil, "", "", false
+	}
+	if requestPath == "" {
+		requestPath = def.Slash
+	}
+	idx, _ := hm.acceptIndex.Load().(map[string][]acceptEntry)
+	entries := idx[hostname]
+	for _, entry := range entries {
+		prefix := entry.prefix
+		if prefix == def.Slash {
+			return entry.host, requestPath, prefix, true
+		}
+		if requestPath == prefix {
+			path := def.Slash
+			if !entry.strip {
+				path = requestPath
+			}
+			return entry.host, path, prefix, true
+		}
+		if strings.HasPrefix(requestPath, prefix+def.Slash) {
+			path := requestPath[len(prefix):]
+			if path == "" {
+				path = def.Slash
+			}
+			if !entry.strip {
+				path = requestPath
+			}
+			return entry.host, path, prefix, true
+		}
+	}
+	return nil, "", "", false
 }
 
 // GetRouter returns the compiled fast-matching radix tree for the given host.
@@ -570,6 +645,15 @@ func (hm *Host) GetRouter(hostname string) *matcher.Tree {
 	}
 
 	m := hm.lookupMap.Load().(map[string]*alaye.Host)
+	if _, ok := m[hostname]; ok {
+		r := hm.routers.Load().(map[string]*matcher.Tree)
+		return r[hostname]
+	}
+	if ar, ok := hm.aliasRouters.Load().(map[string]*matcher.Tree); ok {
+		if tr, ok := ar[hostname]; ok {
+			return tr
+		}
+	}
 	key := hm.resolveDomain(m, hostname)
 	if key == emptyString {
 		return nil
@@ -761,9 +845,55 @@ func (hm *Host) rebuildLookupLocked() {
 		newRouters[domain] = tr
 	}
 
+	newAliasLookup := make(map[string]*alaye.Host)
+	newAliasRouters := make(map[string]*matcher.Tree)
+	newAcceptIndex := make(map[string][]acceptEntry)
+	for _, cfg := range hm.hosts {
+		if cfg == nil || len(cfg.Domains) == 0 || len(cfg.Accept) == 0 {
+			continue
+		}
+		canonical := strings.ToLower(strings.TrimSpace(cfg.Domains[0]))
+		base := newLookup[canonical]
+		if base == nil {
+			continue
+		}
+		tree := newRouters[canonical]
+		for _, a := range cfg.Accept {
+			alias := strings.ToLower(strings.TrimSpace(a.Host))
+			if alias == "" {
+				continue
+			}
+			prefix := strings.TrimSpace(a.Path)
+			if prefix == "" {
+				prefix = "/"
+			}
+			prefix = strings.TrimRight(prefix, "/")
+			if prefix == "" {
+				prefix = "/"
+			}
+			newAliasLookup[alias] = base
+			if tree != nil {
+				newAliasRouters[alias] = tree
+			}
+			newAcceptIndex[alias] = append(newAcceptIndex[alias], acceptEntry{
+				prefix: prefix,
+				strip:  a.Strip,
+				host:   base,
+			})
+		}
+	}
+	for alias := range newAcceptIndex {
+		sort.SliceStable(newAcceptIndex[alias], func(i, j int) bool {
+			return len(newAcceptIndex[alias][i].prefix) > len(newAcceptIndex[alias][j].prefix)
+		})
+	}
+
 	hm.lookupMap.Store(newLookup)
+	hm.aliasLookup.Store(newAliasLookup)
+	hm.acceptIndex.Store(newAcceptIndex)
 	hm.portLookup.Store(newPortLookup)
 	hm.routers.Store(newRouters)
+	hm.aliasRouters.Store(newAliasRouters)
 }
 
 // loadOne extracts structure definitions directly from raw HCL representations.

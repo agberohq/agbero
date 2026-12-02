@@ -1257,3 +1257,31 @@ route "/" {
 		t.Fatalf("expose = %+v", ex)
 	}
 }
+
+func TestMarshalHostAcceptBlocks(t *testing.T) {
+	h := &alaye.Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []alaye.AcceptAlias{{Host: "lali.localhost"}, {Host: "wo.egungun.xyz", Path: "/laliga", Strip: true}},
+		Routes: []alaye.Route{{
+			Path:     "/",
+			Backends: alaye.Backend{Enabled: expect.Active, Servers: []alaye.Server{alaye.NewServer("http://127.0.0.1:4030")}},
+		}},
+	}
+	data, err := MarshalBytes(h)
+	if err != nil {
+		t.Fatalf("MarshalBytes: %v", err)
+	}
+	for _, want := range []string{`accept "lali.localhost"`, `accept "wo.egungun.xyz"`, `path  = "/laliga"`, `strip = true`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("marshalled HCL missing %q:\n%s", want, data)
+		}
+	}
+	path := writeTemp(t, string(data))
+	var got alaye.Host
+	if err := NewParser(path).Unmarshal(&got); err != nil {
+		t.Fatalf("Unmarshal marshalled host: %v\n%s", err, data)
+	}
+	if len(got.Accept) != 2 || got.Accept[0].Host != "lali.localhost" || got.Accept[1].Path != "/laliga" || !got.Accept[1].Strip {
+		t.Fatalf("accept round-trip = %+v", got.Accept)
+	}
+}

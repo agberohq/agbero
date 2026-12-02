@@ -189,6 +189,7 @@ Each host is a separate `.hcl` file in `hosts_dir`. The file may contain multipl
 | Field | Type | HCL key | Description |
 |-------|------|---------|-------------|
 | `domains` | `[]string` | `domains` | **Required.** Domain names this host responds to. Supports wildcards (`*.example.com`). |
+| `accept` | `[]AcceptAlias` | `accept` blocks | Optional routing aliases. Each block is `accept "host" {}`; extra Host headers route to this host without becoming certificate identities. Never added to ACME/LE, do not bind, and must not collide with another host's domain. On `tls.mode = "auto"` host aliases are included in the local CA leaf so HTTPS works locally. A block may add `path` and `strip`; the path is matched longest-first and stripped before route matching, with `X-Forwarded-Prefix` set. Host-only and path entries for the same public host cannot be split across hosts. |
 | `bind` | `[]string` | `bind` | Specific ports this host binds to (overrides global). |
 | `not_found_page` | `string` | `not_found_page` | Path to custom 404 page. |
 | `compression` | `bool` | `compression` | Enable gzip compression globally for this host. |

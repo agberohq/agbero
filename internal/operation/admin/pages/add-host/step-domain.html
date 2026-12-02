@@ -9,6 +9,14 @@
     <div class="wz-hint">No protocol prefix — e.g. <code>app.example.com</code> or <code>localhost</code></div>
 </div>
 
+<div class="wz-field-group">
+    <label class="wz-label">Accept aliases</label>
+    <textarea id="wzAcceptAliases" class="wz-input" rows="3"
+              placeholder="lali.localhost&#10;liga.example.com&#10;wo.egungun.xyz /laliga"
+              style="resize:vertical;font-family:var(--font-mono);font-size:12px;"></textarea>
+    <div class="wz-hint">Extra Host names, one per line. Optional second column is a path prefix, e.g. <code>wo.egungun.xyz /laliga</code>. Routing only — no certificate/ACME request. A path prefix is stripped before routing.</div>
+</div>
+
 <!-- TLS section — shown/collapsed based on domain type -->
 <div class="wz-field-group wz-collapsible wz-collapsed" id="wzTLSSection">
     <label class="wz-label">TLS / HTTPS</label>

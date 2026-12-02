@@ -141,6 +141,11 @@ export function hostToDraft(host) {
     const mode = tls.mode === 'letsencrypt' ? 'auto' : (tls.mode || '');
     const d = {
         domain: (h.domains || [])[0] || '',
+        accept: (h.accept || []).map(a => {
+            if (typeof a === 'string') return a;
+            if (!a || !a.host) return '';
+            return a.host + (a.path && a.path !== '/' ? ' ' + a.path : '');
+        }).filter(Boolean),
         host_type: type,
         tls_mode: mode,
         tls_le_email: tls.lets_encrypt?.email || '', tls_le_staging: on(tls.lets_encrypt?.staging) ? 'on' : 'off',
