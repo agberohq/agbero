@@ -171,9 +171,6 @@ func (r *Route) validateAuth() error {
 		return errors.Newf("protect: %w", err)
 	}
 	if err := r.ForwardAuth.Validate(); err != nil {
-		return errors.Newf("basic_auth: %w", err)
-	}
-	if err := r.ForwardAuth.Validate(); err != nil {
 		return errors.Newf("forward_auth: %w", err)
 	}
 	if err := r.JWTAuth.Validate(); err != nil {

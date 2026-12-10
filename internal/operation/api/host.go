@@ -139,10 +139,12 @@ func mergeRedactedSecrets(existing, incoming *alaye.Host) {
 		if isRedactedExpectValue(in.JWTAuth.Secret) {
 			in.JWTAuth.Secret = ex.JWTAuth.Secret
 		}
-		if in.OAuth.ClientSecret == def.RedactedValue {
+		// OAuth secrets are expect.Value: they marshal as "[REDACTED]", never as
+		// the plain def.RedactedValue sentinel, so both forms must be recognised.
+		if isRedactedExpectValue(in.OAuth.ClientSecret) {
 			in.OAuth.ClientSecret = ex.OAuth.ClientSecret
 		}
-		if in.OAuth.CookieSecret == def.RedactedValue {
+		if isRedactedExpectValue(in.OAuth.CookieSecret) {
 			in.OAuth.CookieSecret = ex.OAuth.CookieSecret
 		}
 		if in.ForwardAuth.URL == def.RedactedValue {
@@ -763,6 +765,12 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Config.Domains = []string{domain}
 
+	// The admin posts the redacted host straight back for a preview, so restore
+	// the real credentials before validation.
+	if existing := h.discovery.Get(domain); existing != nil {
+		mergeRedactedSecrets(existing, req.Config)
+	}
+
 	// Apply defaults so the preview reflects what would actually be stored.
 	woos.DefaultHost(req.Config)
 
@@ -791,8 +799,71 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ?compare=1 answers the "can this be edited in the form" question against
+	// the host as stored, not the redacted copy the admin read.
+	if isTruthyQuery(r.URL.Query().Get("compare")) {
+		h.writeCompare(w, domain, hclBytes)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/hcl")
 	w.Write(hclBytes)
+}
+
+// writeCompare answers the form round-trip question for domain: does the
+// submitted config reproduce what is on disk byte-for-byte?
+func (h *Host) writeCompare(w http.ResponseWriter, domain string, incoming []byte) {
+	live := h.discovery.Get(domain)
+	if live == nil {
+		http.Error(w, "host not found", http.StatusNotFound)
+		return
+	}
+
+	// Compare against the live config: both sides are rendered verbatim, so it
+	// must not be redacted or JSON round-tripped first. The encoder only reads.
+	base, err := parser.MarshalBytes(live)
+	if err != nil {
+		http.Error(w, "Failed to render HCL", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":    "ok",
+		"identical": string(base) == string(incoming),
+		"diff":      hclLineDiff(base, incoming),
+	})
+}
+
+// hclLineDiff lists lines present in base but missing from incoming, the same
+// shape the admin renders in its "can't be edited in the form" warning.
+func hclLineDiff(base, incoming []byte) []string {
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(string(incoming), "\n") {
+		seen[strings.TrimSpace(line)] = struct{}{}
+	}
+	diff := make([]string, 0, 8)
+	for _, line := range strings.Split(string(base), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == "{" || trimmed == "}" {
+			continue
+		}
+		if _, ok := seen[trimmed]; !ok {
+			diff = append(diff, trimmed)
+			if len(diff) == 14 {
+				break
+			}
+		}
+	}
+	return diff
+}
+
+func isTruthyQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // sanitizeHostConfigs returns redacted deep copies of the given host configs.
