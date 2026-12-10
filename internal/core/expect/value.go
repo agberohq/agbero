@@ -130,18 +130,33 @@ func (v *Value) UnmarshalText(text []byte) error {
 	return nil
 }
 
+// MarshalText renders a Value for HCL, hiding real secrets. An unset Value stays
+// empty so a redacted round trip cannot invent a credential that was never set.
 func (v Value) MarshalText() ([]byte, error) {
 	if v.IsSecretStoreRef() {
 		return []byte(v), nil
 	}
+	if v.empty() {
+		return []byte(""), nil
+	}
 	return []byte("[REDACTED]"), nil
 }
 
+// MarshalJSON renders a Value for API responses, with the same rules.
 func (v Value) MarshalJSON() ([]byte, error) {
 	if v.IsSecretStoreRef() {
 		return []byte(`"` + string(v) + `"`), nil
 	}
+	if v.empty() {
+		return []byte(`""`), nil
+	}
 	return []byte(`"[REDACTED]"`), nil
+}
+
+// empty reports whether the Value holds nothing. A secret-store reference counts
+// as configured even when the store is locked.
+func (v Value) empty() bool {
+	return strings.TrimSpace(string(v)) == ""
 }
 
 func (v *Value) UnmarshalJSON(data []byte) error {

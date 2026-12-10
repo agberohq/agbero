@@ -26,9 +26,17 @@ func RedactRoute(r *Route) {
 	r.JWTAuth.Secret = def.RedactedValue
 	r.OAuth.ClientSecret = def.RedactedValue
 	r.OAuth.CookieSecret = def.RedactedValue
-	r.ForwardAuth.URL = def.RedactedValue
-	r.ForwardAuth.TLS.ClientCert = def.RedactedValue
-	r.ForwardAuth.TLS.ClientKey = def.RedactedValue
+	// Only redact fields that hold a value: defaultForwardAuth enables the block
+	// as soon as url is set, so a placeholder in an unset block fails validation.
+	if r.ForwardAuth.URL != "" {
+		r.ForwardAuth.URL = def.RedactedValue
+	}
+	if r.ForwardAuth.TLS.ClientCert != "" {
+		r.ForwardAuth.TLS.ClientCert = def.RedactedValue
+	}
+	if r.ForwardAuth.TLS.ClientKey != "" {
+		r.ForwardAuth.TLS.ClientKey = def.RedactedValue
+	}
 
 	if len(r.Wasm.Config) > 0 {
 		r.Wasm.Config = map[string]string{def.RedactedValue: def.RedactedValue}

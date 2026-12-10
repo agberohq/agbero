@@ -99,3 +99,28 @@ func TestRedactHostPreservesMounts(t *testing.T) {
 		t.Fatal("redacted host JSON is missing mounts")
 	}
 }
+
+// A host with no forward_auth must come back with an empty url, not "***".
+func TestRedactRouteDoesNotInventForwardAuthURL(t *testing.T) {
+	h := &Host{Routes: []Route{{Path: "/"}}}
+	r := RedactHost(h)
+	if got := r.Routes[0].ForwardAuth.URL; got != "" {
+		t.Fatalf("forward_auth.url = %q for a host without forward auth, want empty", got)
+	}
+	if !r.Routes[0].ForwardAuth.IsZero() {
+		t.Fatal("redaction made the empty forward_auth block non-zero")
+	}
+
+	// A real forward_auth block still hides its target.
+	live := &Host{Routes: []Route{{
+		Path:        "/",
+		ForwardAuth: ForwardAuth{Enabled: expect.Active, URL: "http://auth.internal:9000"},
+	}}}
+	red := RedactHost(live)
+	if red.Routes[0].ForwardAuth.URL != def.RedactedValue {
+		t.Fatalf("forward_auth.url = %q, want %q", red.Routes[0].ForwardAuth.URL, def.RedactedValue)
+	}
+	if live.Routes[0].ForwardAuth.URL != "http://auth.internal:9000" {
+		t.Fatal("RedactHost mutated the live forward_auth url")
+	}
+}
