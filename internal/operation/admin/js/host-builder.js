@@ -541,10 +541,15 @@ function applyExtras(route, data) {
 }
 
 function applyAuth(route, data) {
-    if (data.basic_enabled) {
-        const users = (data.basic_users || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
-        if (users.length) route.basic_auth = { enabled: 'on', users };
-        if (data.basic_realm?.trim()) route.basic_auth.realm = data.basic_realm.trim();
+    const basicRealm = (data.basic_realm || '').trim();
+    const basicUsers = (data.basic_users || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
+    if (data.basic_enabled || basicRealm || basicUsers.length) {
+        route.basic_auth = route.basic_auth || {};
+        if (basicUsers.length) route.basic_auth.users = basicUsers;
+        if (basicRealm) route.basic_auth.realm = basicRealm;
+        // Only assert "on" when users exist: writing `enabled = off` for a
+        // realm-only block rewrote the host on every save.
+        if (data.basic_enabled && basicUsers.length) route.basic_auth.enabled = 'on';
     }
     if (data.jwt_enabled) {
         route.jwt_auth = { enabled: 'on', secret: (data.jwt_secret || '').trim() };
@@ -557,10 +562,14 @@ function applyAuth(route, data) {
         const claims = _kvLines(data.jwt_claims);
         if (Object.keys(claims).length) route.jwt_auth.claim_map = claims;
     }
-    if (data.forward_enabled && data.forward_url?.trim()) {
+    if (data.forward_enabled) {
+        const forwardURL = (data.forward_url || '').trim();
+        if (!/^https?:\/\//i.test(forwardURL)) {
+            throw new Error('Forward Auth URL must start with http:// or https://');
+        }
         route.forward_auth = {
             enabled:    'on',
-            url:        data.forward_url.trim(),
+            url:        forwardURL,
             on_failure: (data.forward_on_failure || 'deny').trim(),
             timeout:    (data.forward_timeout || '10s').trim(),
         };
