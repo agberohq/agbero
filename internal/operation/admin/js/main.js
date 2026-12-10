@@ -14,7 +14,7 @@ import {
     fetchStatus, logout,
     refreshToken,
     fetchFirewall, addFirewallRule, deleteFirewallRule,
-    addHost, addHostHCL, previewHost, deleteHost, updateHost, updateHostHCL, getHostHCL, checkHostExists,
+    addHost, addHostHCL, previewHost, compareHostForm, deleteHost, updateHost, updateHostHCL, getHostHCL, checkHostExists,
     hostOpOK, hostOpError,
     fetchRouteAuth, updateRouteAuthConfig, addRouteAuthUser, resetRouteAuthUser, deleteRouteAuthUser,
     fetchLogs, uploadCert, deleteCert,
@@ -128,7 +128,7 @@ async function bootstrapApp() {
         store,
         api: {
             fetchUptime, fetchConfig, fetchCerts, fetchFirewall, fetchLogs, fetchStatus,
-            addHost, addHostHCL, previewHost, deleteHost, updateHost, updateHostHCL, getHostHCL, checkHostExists,
+            addHost, addHostHCL, previewHost, compareHostForm, deleteHost, updateHost, updateHostHCL, getHostHCL, checkHostExists,
             hostOpOK, hostOpError,
             fetchRouteAuth, updateRouteAuthConfig, addRouteAuthUser, resetRouteAuthUser, deleteRouteAuthUser,
             uploadCert, deleteCert, addFirewallRule, deleteFirewallRule,

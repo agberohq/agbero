@@ -218,6 +218,40 @@ export async function previewHost(domain, config) {
     }
 }
 
+// compareHostForm POSTs a rebuilt JSON config to /discovery/preview?compare=1.
+// The server renders both the submitted config and the host as stored (never the
+// redacted copy the admin read) and reports whether they are identical.
+// Returns { identical, diff } on success, { error, status } on failure.
+export async function compareHostForm(domain, config) {
+    try {
+        const api    = getApi();
+        const base   = api._base  || window.location.origin;
+        const token  = api._token || '';
+        const headers = {
+            'Content-Type':  'application/json',
+            ...(token ? { 'Authorization': 'Bearer ' + token } : {}),
+        };
+        const res = await fetch(`${base}/api/v1/discovery/preview?compare=1`, {
+            method:  'POST',
+            headers,
+            body:    JSON.stringify({ domain, config }),
+        });
+        if (res.status === 422) {
+            const body = await res.json().catch(() => ({}));
+            return { error: body.error || 'Validation failed', status: 'invalid' };
+        }
+        if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            return { error: text || `Server error ${res.status}`, status: 'error' };
+        }
+        const body = await res.json().catch(() => null);
+        if (!body) return { error: 'The server returned an unreadable comparison', status: 'error' };
+        return { identical: !!body.identical, diff: Array.isArray(body.diff) ? body.diff : [] };
+    } catch (err) {
+        return { error: err.message || 'Comparison request failed', status: 'error' };
+    }
+}
+
 export async function updateHost(domain, config) {
     return _safe(() => getApi().put(
         `/api/v1/discovery/${encodeURIComponent(domain)}`,

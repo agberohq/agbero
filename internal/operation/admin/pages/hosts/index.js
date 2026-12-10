@@ -164,7 +164,17 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
                     }
                     // The form would drop something: say what, and edit the HCL instead.
                     const lines = (check.diff || []).slice(0, 4).join('  ·  ');
-                    notify.warn(`${h} can't be edited in the form: ${check.reason}${lines ? ' (' + lines + ')' : ''}. Opening HCL.`, { duration: 9000 });
+                    const editMessage = `${h} can't be edited in the form: ${check.reason}${lines ? ' (' + lines + ')' : ''}. Opening HCL.`;
+                    notify.warn(editMessage, {
+                        duration: 12000,
+                        action: {
+                            label: 'Copy',
+                            fn: () => clipboard.write(editMessage)
+                                .then(() => notify.show('Copied', 'success'))
+                                .catch(() => {}),
+                            autoDismiss: false,
+                        },
+                    });
                     const hcl = await api.getHostHCL(h);
                     if (hcl) emit('host:open-edit-hcl', { domain: h, hcl });
                 }});
