@@ -111,7 +111,7 @@ func New(cfg Config) *RateLimiter {
 // Prevents memory leaks during proxy hot-reloads and shutdowns.
 func (rl *RateLimiter) Close() {
 	if rl.scheduler != nil {
-		_ = rl.scheduler.Stop()
+		_ = rl.scheduler.Terminate(true) // with its worker pool
 	}
 	rl.data.Clear()
 }

@@ -269,7 +269,7 @@ func (p *connPool) close() {
 	p.once.Do(func() {
 		close(p.quit)
 		if p.scheduler != nil {
-			_ = p.scheduler.Stop()
+			_ = p.scheduler.Terminate(true) // with its worker pool
 		}
 	})
 

@@ -50,7 +50,7 @@ func NewCounters() *Counters {
 // Clears all map data to prevent memory leaks during hot reloads
 func (c *Counters) Stop() {
 	if c.scheduler != nil {
-		_ = c.scheduler.Stop()
+		_ = c.scheduler.Terminate(true) // with its worker pool
 	}
 	c.data.Clear()
 }

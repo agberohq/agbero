@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -166,5 +167,22 @@ func TestRateLimiter_Blocks(t *testing.T) {
 	handler.ServeHTTP(w2, req2)
 	if w2.Code != http.StatusOK {
 		t.Errorf("Different IP should be allowed, got %d", w2.Code)
+	}
+}
+
+// Every reload builds new limiters and closes the old ones; each closed limiter
+// used to leave the worker goroutine of its cleanup job behind.
+func TestRateLimiter_CloseStopsItsWorker(t *testing.T) {
+	const limiters = 50
+	before := runtime.NumGoroutine()
+	for range limiters {
+		New(Config{TTL: time.Minute, CleanupInterval: time.Minute}).Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() >= before+limiters/2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after >= before+limiters/2 {
+		t.Errorf("%d goroutines before, %d after closing %d limiters", before, after, limiters)
 	}
 }

@@ -186,7 +186,7 @@ func (t *sessionTable) len() int64 { return t.count.Load() }
 func (t *sessionTable) stopSweeper() {
 	t.stopOnce.Do(func() {
 		if t.sweeper != nil {
-			_ = t.sweeper.Stop()
+			_ = t.sweeper.Terminate(true) // with its worker pool
 		}
 		t.lifetime.StopAll()
 	})
