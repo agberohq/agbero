@@ -1129,16 +1129,21 @@ func TestRouteHandler_WithCache(t *testing.T) {
 	}
 	defer h.Close()
 
-	req := httptest.NewRequest("GET", "/test.txt", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-
-	if w.Header().Get("X-Cache") != "MISS" {
-		t.Errorf("Expected X-Cache: MISS, got %q", w.Header().Get("X-Cache"))
+	// A real connection: a recorder also shows headers set after the response was sent.
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	for _, want := range []string{"MISS", "HIT"} {
+		resp, err := http.Get(srv.URL + "/test.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Cache"); got != want {
+			t.Errorf("X-Cache = %q, want %q", got, want)
+		}
 	}
 }
 

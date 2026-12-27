@@ -129,6 +129,8 @@ func (m *CacheMiddleware) Handler(next http.Handler) http.Handler {
 		// where N concurrent hard misses each buffer the full response.
 		res, err := m.flight.DoCtx(r.Context(), key, func() (interface{}, error) {
 			rec := newRecorder(w, m.maxCacheableSize)
+			// Set before the upstream runs: later is too late, the header is already sent.
+			setCacheHeaders(w, "MISS")
 			next.ServeHTTP(rec, r)
 
 			if !rec.Cacheable() {
@@ -139,8 +141,6 @@ func (m *CacheMiddleware) Handler(next http.Handler) http.Handler {
 				}
 				return nil, nil
 			}
-
-			setCacheHeaders(w, "MISS")
 
 			if !isResponseCacheable(rec.StatusCode(), rec.Header()) {
 				return nil, nil

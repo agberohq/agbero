@@ -97,7 +97,12 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		return next
 	}
 	// Let Coraza natively handle detection/blocking based on SecRuleEngine
-	return txhttp.WrapHandler(e.waf, next)
+	inspected := txhttp.WrapHandler(e.waf, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hw := newHeaderWriter(w)
+		inspected.ServeHTTP(hw, r)
+		hw.finish()
+	})
 }
 
 // buildWAF creates a Coraza WAF from directives and an optional rules directory.
