@@ -47,7 +47,8 @@ type ConfigBackend struct {
 	TunnelPool *tunnel.Pool
 
 	// BulkheadPartition is the partition name used when the resource Bulkhead
-	// is configured. Typically set to the route path or name. Empty = no bulkhead.
+	// is configured. It must name the host as well as the route, or hosts with the
+	// same path would share one budget. Empty = no bulkhead.
 	BulkheadPartition string
 	// UseHedger enables speculative retry on slow responses using the shared
 	// resource.Hedger. Off by default — only enable for idempotent backends.

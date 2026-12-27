@@ -172,7 +172,7 @@ func (m *Manager) handleRoute(w http.ResponseWriter, r *http.Request, route *ala
 	// contained the prefix more than once (e.g. /api/api/users → /users
 	// instead of /api/users). The rewrite middleware is the canonical location.
 
-	routeKey := route.Key()
+	routeKey := m.RouteKey(route, host)
 	var handler http.Handler = m.routeBuilder(route, host)
 
 	if route.Wasm.Enabled.Active() {
@@ -194,10 +194,30 @@ func (m *Manager) handleRoute(w http.ResponseWriter, r *http.Request, route *ala
 	handler.ServeHTTP(w, reqOut)
 }
 
+// RouteKey returns the cache key of the handler this manager would build for
+// route. It covers the host, the route and the global settings, so a handler is
+// reused only while nothing it was built from has changed.
+func (m *Manager) RouteKey(route *alaye.Route, host *alaye.Host) string {
+	key := route.HandlerKey
+	if key == "" {
+		var domain string
+		if host != nil && len(host.Domains) > 0 {
+			domain = host.Domains[0]
+		}
+		key = alaye.HostRouteKey(domain, host, route)
+	}
+	// These handlers hold the shared-state client or the firewall engine, both
+	// of which are replaced (and the old ones closed) on every reload.
+	if m.cfg.SharedState != nil || (m.firewall != nil && route.Firewall.Status.Active()) {
+		return key + m.instanceKey
+	}
+	return key + m.globalKey
+}
+
 // routeBuilder - constructs and caches the handler chain for a given route
 // Injects orchestrator to support serverless operations safely
 func (m *Manager) routeBuilder(route *alaye.Route, host *alaye.Host) *Route {
-	key := route.Key()
+	key := m.RouteKey(route, host)
 	if it, ok := m.cfg.Resource.RouteCache.Load(key); ok {
 		if h, ok := it.Value.(*Route); ok {
 			now := time.Now().Unix()

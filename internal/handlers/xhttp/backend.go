@@ -50,6 +50,12 @@ type Backend struct {
 	bulkheadPartition string
 	hedger            *jack.Hedger
 	resource          *resource.Resource
+
+	// streaming mirrors the route's `streaming { enabled = true }` setting. The
+	// listener's WriteTimeout bounds the whole response and ReadTimeout the whole
+	// request, both of which kill long-lived streams and slow uploads. When set,
+	// ServeHTTP clears those connection deadlines for this request.
+	streaming bool
 }
 
 // NewBackend constructs an HTTP reverse proxy backend from the given config.
@@ -139,6 +145,7 @@ func newHTTPBackend(xhttpCfg ConfigBackend) (*Backend, error) {
 		Fallback:          xhttpCfg.Fallback,
 		bulkheadPartition: xhttpCfg.BulkheadPartition,
 		resource:          xhttpCfg.Resource,
+		streaming:         xhttpCfg.Server.Streaming.Enabled.Active(),
 	}
 
 	if xhttpCfg.UseHedger && xhttpCfg.Resource != nil && xhttpCfg.Resource.Hedger != nil {
@@ -510,6 +517,22 @@ func (b *Backend) initHealth(res *resource.Resource, targetURL string) error {
 // For cgi:// backends, WebSocket upgrade requests are rejected immediately
 // with 501 Not Implemented — the FastCGI protocol cannot tunnel WebSockets.
 func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if b.streaming {
+		// http.Server.WriteTimeout is a deadline on the entire response write, and
+		// ReadTimeout on the entire request read — neither can be outlasted by a
+		// media pull, SSE feed or long upload even when the route's own request
+		// timeout allows it. Clear both for opted-in streaming routes; the route
+		// timeout still bounds the handler context. ResponseController walks the
+		// wrapper chain, so every ResponseWriter wrapper must implement Unwrap().
+		// Errors are expected when an enclosing wrapper (notably the Coraza WAF
+		// middleware) does not implement Unwrap(); wrapHandler clears the same
+		// deadlines above every wrapper, so a failure here is not fatal. This call
+		// still covers direct Backend callers that have no route chain.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+
 	// FastCGI does not support WebSocket upgrades.
 	if b.FastCGI != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "WebSocket upgrades are not supported on FastCGI backends", http.StatusNotImplemented)
@@ -528,11 +551,10 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Acquire a bulkhead slot for this route partition when configured.
 	// This gives per-route concurrency isolation — a slow backend can only
 	// consume its own partition budget, not the entire proxy's connections.
-	if b.bulkheadPartition != "" && b.resource != nil && b.resource.Bulkhead != nil {
-		if err := b.resource.Bulkhead.Call(r.Context(), b.bulkheadPartition, jack.PriorityHigh, func(ctx context.Context) error {
-			b.serveInner(w, r.WithContext(ctx))
-			return nil
-		}); err != nil {
+	// Long-lived connections are mostly idle and must not use the budget up.
+	if b.bulkheadPartition != "" && b.resource != nil && b.resource.Bulkhead != nil && !b.streaming && !isLongLived(r) {
+		slots := b.resource.Bulkhead.Gate(b.bulkheadPartition)
+		if err := slots.Enter(r.Context()); err != nil {
 			if b.Fallback != nil {
 				b.Fallback.ServeHTTP(w, r)
 			} else {
@@ -540,10 +562,16 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		return
+		defer slots.Leave()
 	}
 
 	b.serveInner(w, r)
+}
+
+// isLongLived reports whether the client asks for a WebSocket or an event stream.
+func isLongLived(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get(def.HeaderKeyUpgrade), "websocket") ||
+		strings.Contains(r.Header.Get("Accept"), "text/event-stream")
 }
 
 // serveInner executes the actual proxied request, wrapped in the circuit
@@ -552,7 +580,7 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // WrapWithBreaker handles the circuit check internally via AcquireCircuit —
 // no need for a separate pre-check here.
 func (b *Backend) serveInner(w http.ResponseWriter, r *http.Request) {
-	release, err := b.AcquireSem(r.Context(), jack.PriorityHigh)
+	release, err := b.AcquireSem(r.Context())
 	if err != nil {
 		if b.Fallback != nil {
 			b.Fallback.ServeHTTP(w, r)

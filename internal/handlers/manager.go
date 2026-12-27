@@ -6,8 +6,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -60,6 +62,8 @@ type ManagerConfig struct {
 	FirewallStore *firewall.Store
 }
 
+var managerSeq atomic.Uint64
+
 type Manager struct {
 	cfg                ManagerConfig
 	wasmCache          sync.Map
@@ -77,6 +81,11 @@ type Manager struct {
 	// to the shared route config, so two concurrent builds of the same route must
 	// not overlap (see routeBuilder).
 	buildMu sync.Mutex
+
+	// globalKey identifies the global config and instanceKey this very manager;
+	// see RouteKey.
+	globalKey   string
+	instanceKey string
 
 	logArgsPool   sync.Pool
 	botChecker    *bot.Checker
@@ -118,7 +127,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		},
 		botChecker:    bc,
 		requestLogger: cfg.Resource.Logger.Namespace("request"),
+		globalKey:     "-" + cfg.Global.Fingerprint(),
 	}
+	m.instanceKey = m.globalKey + "-" + strconv.FormatUint(managerSeq.Add(1), 10)
 	if cfg.Global.Logging.Enabled.Active() {
 		m.skipLogPrefixes = append(m.skipLogPrefixes, cfg.Global.Logging.Skip...)
 		m.includeLogPrefixes = append(m.includeLogPrefixes, cfg.Global.Logging.Include...)
@@ -324,12 +335,13 @@ func (m *Manager) createHTTPListener(addr, port string, isTLS bool) Listener {
 	}
 
 	owner := m.cfg.HostManager.GetByPort(port)
+	tracker := NewConnTracker()
 	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracker.MarkRequest(r.Context())
 		lctx := woos.ListenerCtx{Port: port, Owner: owner}
 		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), woos.ListenerCtxKey, lctx)))
 	})
 
-	tracker := NewConnTracker()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           wrappedHandler,
@@ -340,13 +352,14 @@ func (m *Manager) createHTTPListener(addr, port string, isTLS bool) Listener {
 		MaxHeaderBytes:    m.cfg.Global.General.MaxHeaderBytes,
 		ErrorLog:          log.New(&llWriter{logger: m.cfg.Resource.Logger}, "", 0),
 		ConnState:         tracker.Track,
+		ConnContext:       tracker.ConnContext,
 	}
 
 	if isTLS {
 		srv.TLSConfig = m.listenerTLSConfig(port)
 	}
 
-	return &HTTPListener{Srv: srv, Tracker: tracker, IsTLS: isTLS}
+	return &HTTPListener{Srv: srv, Tracker: tracker, IsTLS: isTLS, Sockets: m.cfg.Resource.Sockets, accepting: make(chan struct{})}
 }
 
 // listenerTLSConfig builds the tls.Config handed to a TLS listener.
@@ -434,16 +447,19 @@ func (m *Manager) createH3Listener(addr, port string) Listener {
 	}
 	handler := m.chainBuild(m.baseHandler, false, "")
 	owner := m.cfg.HostManager.GetByPort(port)
+	tracker := NewConnTracker()
 	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracker.MarkRequest(r.Context())
 		lctx := woos.ListenerCtx{Port: port, Owner: owner}
 		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), woos.ListenerCtxKey, lctx)))
 	})
 	srv := &http3.Server{
-		Addr:      addr,
-		Handler:   wrappedHandler,
-		TLSConfig: serverTLSCfg,
+		Addr:        addr,
+		Handler:     wrappedHandler,
+		TLSConfig:   serverTLSCfg,
+		ConnContext: tracker.QUICConnContext,
 	}
-	return &H3Listener{Srv: srv}
+	return &H3Listener{Srv: srv, Tracker: tracker, Sockets: m.cfg.Resource.Sockets}
 }
 
 func (m *Manager) wasmManager(cfg *alaye.Wasm, key string) (*wasm.Manager, error) {

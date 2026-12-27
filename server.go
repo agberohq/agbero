@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +62,7 @@ type Server struct {
 	resource        *resource.Resource
 	orchManager     *orchestrator.Manager
 
+	reloadMu  sync.Mutex
 	mu        sync.RWMutex
 	listeners []handlers.Listener
 
@@ -69,9 +72,9 @@ type Server struct {
 	cookManager    *cook.Manager
 	trafficManager *handlers.Manager
 
-	relayServers    []*relayhub.Server
+	relayServers    map[string]*relayhub.Server // by config fingerprint
+	relayAgents     map[string]context.CancelFunc
 	relayDispatcher *relayhub.Dispatcher
-	relayCancel     context.CancelFunc
 
 	shutdown *jack.Shutdown
 
@@ -388,7 +391,7 @@ func (s *Server) Start(configPath string) error {
 
 	s.tlsManager.PreloadLocalCertificates(hosts)
 
-	s.startRelay(hosts, s.tlsManager)
+	s.syncRelay()
 
 	var trustedProxies []string
 	if s.global.Security.Enabled.Active() {
@@ -499,6 +502,11 @@ func (s *Server) Start(configPath string) error {
 }
 
 func (s *Server) Reload() {
+	// The config watcher, a signal and the admin API can all ask for a reload;
+	// overlapping runs would each swap the relay and listener state.
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.RLock()
 	configPath := s.configPath
 	s.mu.RUnlock()
@@ -568,12 +576,10 @@ func (s *Server) Reload() {
 		newTLSManager.SetCluster(s.clusterManager)
 	}
 
-	// Rebuild relays before the traffic manager so the new dispatcher is
-	// installed in the replacement manager. Existing relay listeners are
-	// stopped only after the new config has parsed successfully.
+	// Bring the relays in line before the traffic manager, so the dispatcher it
+	// is given covers them.
 	hosts, _ := s.hostManager.LoadAll()
-	s.stopRelay()
-	s.startRelay(hosts, newTLSManager)
+	s.syncRelay()
 
 	// Rebuild tunnel pools from the reloaded global config.
 	var reloadedTunnelPools map[string]*tunnel.Pool
@@ -626,6 +632,18 @@ func (s *Server) Reload() {
 
 	newListeners := newTM.BuildListeners()
 
+	// Take the sockets before the old listeners let go of them; otherwise every
+	// reload refuses connections until the ports are bound again. A listener that
+	// cannot bind yet (an address the old config holds in another form) is
+	// retried below once the old one has stopped.
+	for _, l := range newListeners {
+		if b, ok := l.(handlers.Binder); ok {
+			if err := b.Bind(); err != nil {
+				s.logger.Fields("err", err, "bind", l.Addr(), "proto", l.Kind()).Debug("reload: socket not free yet, will retry")
+			}
+		}
+	}
+
 	s.mu.Lock()
 	oldListeners := s.listeners
 	oldTrafficManager := s.trafficManager
@@ -661,7 +679,7 @@ func (s *Server) Reload() {
 
 	for domain, h := range hosts {
 		for _, r := range h.Routes {
-			validRouteKeys[r.Key()] = true
+			validRouteKeys[newTM.RouteKey(&r, h)] = true
 			if r.Backends.Enabled.Active() {
 				for _, srv := range r.Backends.Servers {
 					validKeys[r.KeyBackend(domain, srv.Address.String())] = true
@@ -769,14 +787,16 @@ func (s *Server) Reload() {
 	for _, l := range newListeners {
 		go func(listener handlers.Listener) {
 			s.logger.Fields("bind", listener.Addr(), "proto", listener.Kind()).Info("reloaded listener")
-			var err error
-			for i := 0; i < def.MaxPortRetries; i++ {
-				err = listener.Start()
+			// Sockets are shared across reloads; this only covers an address the
+			// old config held in another form, until its listener has drained.
+			deadline := time.Now().Add(2 * def.DefaultReloadDrainTimeout)
+			for {
+				err := listener.Start()
 				if err != nil {
 					errStr := err.Error()
 
 					if strings.Contains(errStr, "address already in use") || strings.Contains(errStr, "Only one usage") {
-						if i < def.MaxPortRetries-1 {
+						if time.Now().Before(deadline) {
 							time.Sleep(100 * time.Millisecond)
 							continue
 						}
@@ -935,13 +955,10 @@ func (s *Server) serverWatchConfig() {
 // stopRelay tears down the active relay listeners and agent loops.
 func (s *Server) stopRelay() {
 	s.mu.Lock()
-	cancel := s.relayCancel
-	servers := s.relayServers
-	s.relayCancel = nil
-	s.relayServers = nil
-	s.relayDispatcher = nil
+	agents, servers := s.relayAgents, s.relayServers
+	s.relayAgents, s.relayServers, s.relayDispatcher = nil, nil, nil
 	s.mu.Unlock()
-	if cancel != nil {
+	for _, cancel := range agents {
 		cancel()
 	}
 	for _, rs := range servers {
@@ -949,60 +966,120 @@ func (s *Server) stopRelay() {
 	}
 }
 
-// startRelay builds remote relay listeners and local agents from the loaded
-// hosts. Relay-only hosts are valid and have no normal routes.
-func (s *Server) startRelay(hosts map[string]*alaye.Host, tlsMgr *tlss.Manager) {
-	var servers []*relayhub.Server
-	ctx, cancel := context.WithCancel(context.Background())
+// relayCertificate serves relay TLS from whichever TLS manager is current, since
+// a relay listener outlives the manager it was started with.
+func (s *Server) relayCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	s.mu.RLock()
+	m := s.tlsManager
+	s.mu.RUnlock()
+	return m.GetCertificate(hello)
+}
 
-	for _, hcfg := range hosts {
-		for _, rcfg := range hcfg.Relays {
-			if len(hcfg.Domains) == 0 {
-				continue
-			}
-			listen := net.JoinHostPort(rcfg.Listen.Address, strconv.Itoa(rcfg.Listen.Port))
-			var relayDB *oshodi.DB
-			if s.revokeStore != nil {
-				relayDB = s.revokeStore.DB()
-			}
-			rs := relayhub.NewServer(relayhub.ServerConfig{
-				Name:            rcfg.Name,
-				BaseDomain:      hcfg.Domains[0],
-				Listen:          listen,
-				AuthMethod:      rcfg.Auth.Method,
-				EnrollTokenFunc: func() string { return rcfg.Auth.Token.String() },
-				Policy:          rcfg.Policy,
-				TLSConfig: &tls.Config{
-					GetCertificate: tlsMgr.GetCertificate,
-					MinVersion:     tls.VersionTLS12,
-				},
-				Logger: s.logger,
-				DB:     relayDB,
-				RegisterHost: func(domain string) {
-					h := &alaye.Host{
-						Domains: []string{domain},
-						Bind:    hcfg.Bind,
-						TLS:     hcfg.TLS,
-					}
-					s.hostManager.SetRuntime(domain, h)
-				},
-				UnregisterHost: func(domain string) {
-					s.hostManager.SetRuntime(domain, nil)
-				},
-			})
-			if err := rs.Start(); err != nil {
-				s.logger.Fields("relay", rcfg.Name, "listen", listen, "err", err).Error("relay listener failed")
-				continue
-			}
-			servers = append(servers, rs)
+// syncRelay makes the running relay listeners and agents match the loaded hosts.
+// Restarting one drops every tunnel through it, so those whose configuration has
+// not changed are left alone. Relay-only hosts are valid and have no normal
+// routes.
+func (s *Server) syncRelay() {
+	canonical, err := s.hostManager.LoadCanonical()
+	if err != nil {
+		s.logger.Fields("err", err).Error("relay: failed to load hosts, keeping current relays")
+		return
+	}
+	hosts := make([]*alaye.Host, 0, len(canonical))
+	for _, id := range slices.Sorted(maps.Keys(canonical)) {
+		if h := canonical[id]; h != nil && len(h.Domains) > 0 {
+			hosts = append(hosts, h)
 		}
 	}
-	s.mu.Lock()
-	s.relayServers = servers
-	s.relayDispatcher = relayhub.NewDispatcher(servers)
-	s.relayCancel = cancel
-	s.mu.Unlock()
+	s.syncRelayServers(hosts)
+	s.syncRelayAgents(hosts)
+}
 
+func (s *Server) syncRelayServers(hosts []*alaye.Host) {
+	type wanted struct {
+		host  *alaye.Host
+		relay alaye.Relay
+	}
+	want := make(map[string]wanted)
+	var order []string
+	for _, hcfg := range hosts {
+		for _, rcfg := range hcfg.Relays {
+			key := alaye.Fingerprint(hcfg.Domains[0], hcfg.Bind, hcfg.TLS, rcfg)
+			if _, dup := want[key]; !dup {
+				want[key] = wanted{host: hcfg, relay: rcfg}
+				order = append(order, key)
+			}
+		}
+	}
+
+	s.mu.RLock()
+	current := s.relayServers
+	s.mu.RUnlock()
+
+	next := make(map[string]*relayhub.Server, len(want))
+	for key, rs := range current {
+		if _, keep := want[key]; keep {
+			next[key] = rs
+			continue
+		}
+		_ = rs.Close()
+	}
+	servers := make([]*relayhub.Server, 0, len(order))
+	for _, key := range order {
+		rs := next[key]
+		if rs == nil {
+			if rs = s.startRelayServer(want[key].host, want[key].relay); rs == nil {
+				continue
+			}
+			next[key] = rs
+		}
+		servers = append(servers, rs)
+	}
+
+	s.mu.Lock()
+	s.relayServers = next
+	s.relayDispatcher = relayhub.NewDispatcher(servers)
+	s.mu.Unlock()
+}
+
+func (s *Server) startRelayServer(hcfg *alaye.Host, rcfg alaye.Relay) *relayhub.Server {
+	listen := net.JoinHostPort(rcfg.Listen.Address, strconv.Itoa(rcfg.Listen.Port))
+	var relayDB *oshodi.DB
+	if s.revokeStore != nil {
+		relayDB = s.revokeStore.DB()
+	}
+	rs := relayhub.NewServer(relayhub.ServerConfig{
+		Name:            rcfg.Name,
+		BaseDomain:      hcfg.Domains[0],
+		Listen:          listen,
+		AuthMethod:      rcfg.Auth.Method,
+		EnrollTokenFunc: func() string { return rcfg.Auth.Token.String() },
+		Policy:          rcfg.Policy,
+		TLSConfig: &tls.Config{
+			GetCertificate: s.relayCertificate,
+			MinVersion:     tls.VersionTLS12,
+		},
+		Logger: s.logger,
+		DB:     relayDB,
+		RegisterHost: func(domain string) {
+			s.hostManager.SetRuntime(domain, &alaye.Host{
+				Domains: []string{domain},
+				Bind:    hcfg.Bind,
+				TLS:     hcfg.TLS,
+			})
+		},
+		UnregisterHost: func(domain string) {
+			s.hostManager.SetRuntime(domain, nil)
+		},
+	})
+	if err := rs.Start(); err != nil {
+		s.logger.Fields("relay", rcfg.Name, "listen", listen, "err", err).Error("relay listener failed")
+		return nil
+	}
+	return rs
+}
+
+func (s *Server) syncRelayAgents(hosts []*alaye.Host) {
 	// Agents are relay-wide identities, not per-host ones. Merge every host
 	// that references an agent name into one client so two hosts using the
 	// same name do not take each other's session over. The definition may
@@ -1075,6 +1152,13 @@ func (s *Server) startRelay(hosts map[string]*alaye.Host, tlsMgr *tlss.Manager) 
 		}
 	}
 
+	s.mu.RLock()
+	current := s.relayAgents
+	s.mu.RUnlock()
+	next := make(map[string]context.CancelFunc, len(agentOrder))
+	var clients []*relayhub.Client
+	var contexts []context.Context
+
 	for _, name := range agentOrder {
 		g := groups[name]
 		if g == nil || len(g.exposes) == 0 {
@@ -1090,6 +1174,11 @@ func (s *Server) startRelay(hosts map[string]*alaye.Host, tlsMgr *tlss.Manager) 
 			}
 		}
 		a := g.cfg
+		key := alaye.Fingerprint(a, localURL, localSNI, localInsecure, g.exposes)
+		if cancel, running := current[key]; running {
+			next[key] = cancel
+			continue
+		}
 		credentialKey := "relay/agents/" + a.Name + "/credential"
 		loadCredential := func() string {
 			if s.keeperStore == nil {
@@ -1126,8 +1215,24 @@ func (s *Server) startRelay(hosts map[string]*alaye.Host, tlsMgr *tlss.Manager) 
 			SaveCredential:  saveCredential,
 			Logger:          s.logger,
 		})
-		go client.Run(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
+		next[key] = cancel
+		clients = append(clients, client)
+		contexts = append(contexts, ctx)
 	}
+
+	// Stop outgoing agents first: one name can hold only one session.
+	for key, cancel := range current {
+		if _, keep := next[key]; !keep {
+			cancel()
+		}
+	}
+	for i, client := range clients {
+		go client.Run(contexts[i])
+	}
+	s.mu.Lock()
+	s.relayAgents = next
+	s.mu.Unlock()
 }
 
 func (s *Server) registerGitConfig(cfg alaye.Git, seen map[string]alaye.Git) {

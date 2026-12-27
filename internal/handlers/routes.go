@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -83,6 +84,16 @@ func NewRoute(cfg resource.Proxy, route *alaye.Route) *Route {
 	return wrapHandler(cfg, route, primary)
 }
 
+// routeStreams reports whether any backend on the route opts into streaming.
+func routeStreams(route *alaye.Route) bool {
+	for _, s := range route.Backends.Servers {
+		if s.Streaming.Enabled.Active() {
+			return true
+		}
+	}
+	return false
+}
+
 func wrapHandler(cfg resource.Proxy, route *alaye.Route, primary http.Handler) *Route {
 	chain := primary
 	ipMgr := zulu.NewIPManager(cfg.Global.Security.Allow.Proxies)
@@ -152,6 +163,24 @@ func wrapHandler(cfg resource.Proxy, route *alaye.Route, primary http.Handler) *
 	chain = cors.New(&route.CORS)(chain)
 	chain = rewrite.New(cfg.Resource.Logger, route.StripPrefixes, route.Rewrites)(chain)
 
+	// A streaming route must outlive the listener's WriteTimeout (a deadline on
+	// the entire response write) and ReadTimeout (the entire request read).
+	// Clear both here, outermost in the chain: the Coraza WAF wrapper below this
+	// point does not implement Unwrap(), so http.ResponseController cannot reach
+	// the connection from the backend handler. The route's timeouts.request still
+	// bounds the handler context.
+	inner := chain
+	chain = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if routeStreams(route) {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Time{})
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+		// SSE is self-identifying: clear the deadlines when the Content-Type
+		// arrives, so a route that forgot the streaming flag still streams.
+		inner.ServeHTTP(newSSEDeadlineWriter(w), r)
+	})
+
 	return &Route{
 		handler:  chain,
 		ipMgr:    ipMgr,
@@ -175,7 +204,7 @@ func newProxyRoute(cfg resource.Proxy, route *alaye.Route) *Route {
 			Fallback:          nil,
 			Resource:          cfg.Resource,
 			TunnelPool:        pool,
-			BulkheadPartition: route.Path,
+			BulkheadPartition: strings.Join(cfg.Host.Domains, ",") + "|" + route.Path,
 			UseHedger:         route.Backends.Idempotent,
 			EnforceSSRF:       cfg.Global.Security.BlockPrivateBackends || route.EnforceBackendSSRF,
 		})

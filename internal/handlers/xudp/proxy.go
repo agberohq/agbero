@@ -62,6 +62,9 @@ type Proxy struct {
 	quit chan struct{}
 	life *lifecycle.Controller
 
+	conn    *net.UDPConn
+	release func()
+
 	// blocklist filters DNS queries before they reach the backend selector.
 	// nil means no filtering (default).
 	blocklist *dnsblock.Blocklist
@@ -145,24 +148,34 @@ func (p *Proxy) buildRoute(cfg alaye.Proxy) *udpRoute {
 	}
 }
 
-// Start begins listening on the UDP address. Non-blocking — runs the
-// receive loop in a goroutine.
-func (p *Proxy) Start() error {
-	addr, err := net.ResolveUDPAddr("udp", p.Listen)
-	if err != nil {
-		return fmt.Errorf("xudp: resolve %q: %w", p.Listen, err)
+// Bind takes the listening socket without reading from it yet.
+func (p *Proxy) Bind() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conn != nil {
+		return nil
 	}
-
-	conn, err := net.ListenUDP("udp", addr)
+	conn, release, err := p.res.Sockets.ListenUDP(p.Listen)
 	if err != nil {
 		return fmt.Errorf("xudp: listen %q: %w", p.Listen, err)
 	}
+	p.conn, p.release = conn, release
+	return nil
+}
+
+// Start begins listening on the UDP address. Non-blocking — runs the
+// receive loop in a goroutine.
+func (p *Proxy) Start() error {
+	if err := p.Bind(); err != nil {
+		return err
+	}
+	conn := p.conn
 
 	// Update Listen to the real bound address — important when port 0
 	// is used (OS assigns a free port) so callers can read p.Listen.
 	p.Listen = conn.LocalAddr().String()
 	if !p.life.Admit() {
-		_ = conn.Close()
+		p.release()
 		return fmt.Errorf("xudp: proxy is closed")
 	}
 
@@ -199,7 +212,7 @@ func (p *Proxy) Start() error {
 // receiveLoop reads datagrams from the listen socket and dispatches them.
 func (p *Proxy) receiveLoop(conn *net.UDPConn) {
 	defer p.life.Release()
-	defer conn.Close()
+	defer p.release()
 	defer func() {
 		if it, ok := p.res.TCPCache.Load(p.Listen); ok && it.Value == p {
 			p.res.TCPCache.Delete(p.Listen)
@@ -530,6 +543,14 @@ func (p *Proxy) StopCtx(ctx context.Context) error {
 	}
 	p.life.Close()
 	close(p.quit)
+	p.mu.RLock()
+	conn := p.conn
+	p.mu.RUnlock()
+	if conn != nil {
+		// Wake the receive loop now, so it does not take a datagram meant for
+		// the proxy that has replaced this one on the same socket.
+		_ = conn.SetReadDeadline(time.Now())
+	}
 
 	if p.sessions != nil {
 		p.sessions.closeAll()

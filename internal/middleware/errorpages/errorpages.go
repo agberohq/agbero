@@ -64,6 +64,9 @@ type errorWriter struct {
 	intercepted bool // true if we served a custom error page
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (w *errorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *errorWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return

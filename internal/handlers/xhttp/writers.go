@@ -34,6 +34,9 @@ type basicStatusWriter struct {
 
 var basicStatusWriterPool = sync.Pool{New: func() any { return &basicStatusWriter{} }}
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (b *basicStatusWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
 func (b *basicStatusWriter) WriteHeader(code int) {
 	b.code.Store(int32(code))
 	b.ResponseWriter.WriteHeader(code)
@@ -112,6 +115,9 @@ type hedgeWriter struct {
 	id     int32
 	header http.Header
 }
+
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (h *hedgeWriter) Unwrap() http.ResponseWriter { return h.ResponseWriter }
 
 // Header returns a private header map. Both hedge attempts run
 // httputil.ReverseProxy concurrently; returning the shared underlying

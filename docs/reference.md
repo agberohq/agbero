@@ -283,7 +283,7 @@ Configures reverse proxy backends.
 |-------|------|---------|-------------|
 | `address` | `Address` | *(attr)* | **Required.** Backend address. Schemes: `http://`, `https://`, `tcp://`. |
 | `weight` | `int` | `weight` | Relative weight (default: `1`) |
-| `max_connections` | `int64` | `max_connections` | Maximum concurrent connections to this server |
+| `max_connections` | `int64` | `max_connections` | Maximum concurrent connections to this server. Independently of it, each route of each host serves at most 1024 requests at once; WebSockets, event streams and `streaming` routes do not count. A request that gets no slot within 500 ms is answered with 503 |
 | `criteria` | `Criteria` | `criteria` block | Routing criteria for selective targeting |
 | `streaming` | `Streaming` | `streaming` block | HTTP streaming configuration |
 

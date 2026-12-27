@@ -578,8 +578,12 @@ const (
 // Admin server
 
 const (
-	DefaultReloadTimeout        = 30 * time.Second
-	DefaultReloadDrainTimeout   = 5 * time.Second
+	DefaultReloadTimeout      = 30 * time.Second
+	DefaultReloadDrainTimeout = 5 * time.Second
+
+	// ListenerFreshConnGrace bounds how long a stopping listener waits for
+	// accepted connections to send their first request.
+	ListenerFreshConnGrace      = 500 * time.Millisecond
 	DefaultShutdownTimeout      = 5 * time.Second
 	DefaultShutdownGraceTimeout = 10 * time.Second
 	// DefaultShutdownHardTimeout is the process-level backstop for a callback
@@ -634,9 +638,14 @@ const (
 	LifetimeShards     = 32
 	LifetimeHostShards = 4
 
-	// DefaultBulkheadCapacity is the default concurrent-request budget per
-	// route partition. Operators can override via WithBulkhead.
-	DefaultBulkheadCapacity = 50
+	// DefaultBulkheadCapacity is how many requests each route of each host may
+	// have in progress at once. It keeps one slow backend from using up the
+	// resources of all others; it is not meant to limit normal traffic.
+	DefaultBulkheadCapacity = 1024
+
+	// GateMaxWait is how long a request waits for a free slot, of its route or of
+	// a backend with max_connections, before it is answered with 503.
+	GateMaxWait = 500 * time.Millisecond
 )
 
 // Bot detection

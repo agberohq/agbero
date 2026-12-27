@@ -8,6 +8,7 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/pkg/gate"
 	"github.com/agberohq/agbero/internal/pkg/health"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
 	"github.com/olekukonko/errors"
@@ -64,7 +65,7 @@ type Base struct {
 	tripped *atomic.Bool
 
 	breaker *jack.Breaker
-	sem     *jack.Semaphore
+	sem     *gate.Gate
 
 	resource  *resource.Resource
 	PatientID string
@@ -101,9 +102,9 @@ func NewBase(c Config) (Base, error) {
 		jack.BreakerWithHalfOpenLimit(1),
 	)
 
-	var sem *jack.Semaphore
+	var sem *gate.Gate
 	if c.MaxConnections > 0 {
-		sem = jack.NewSemaphore(int(c.MaxConnections))
+		sem = gate.New(int(c.MaxConnections), def.GateMaxWait)
 	}
 
 	b := Base{
@@ -268,14 +269,14 @@ func (b *Base) WrapWithBreaker(ctx context.Context, fn func(context.Context) err
 }
 
 // AcquireSem acquires a concurrency slot when MaxConns is configured.
-func (b *Base) AcquireSem(ctx context.Context, p jack.Priority) (func(), error) {
+func (b *Base) AcquireSem(ctx context.Context) (func(), error) {
 	if b.sem == nil {
 		return func() {}, nil
 	}
-	if err := b.sem.Acquire(ctx, p); err != nil {
+	if err := b.sem.Enter(ctx); err != nil {
 		return nil, err
 	}
-	return func() { b.sem.Release() }, nil
+	return b.sem.Leave, nil
 }
 
 // IsUsable reports whether the LB should route to this backend.

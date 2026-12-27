@@ -12,8 +12,10 @@ import (
 
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
+	"github.com/agberohq/agbero/internal/pkg/gate"
 	"github.com/agberohq/agbero/internal/pkg/health"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
+	"github.com/agberohq/agbero/internal/pkg/sockets"
 	"github.com/agberohq/keeper"
 	"github.com/olekukonko/errors"
 	"github.com/olekukonko/jack"
@@ -78,10 +80,9 @@ func WithCustomHTTPClient(client *http.Client) Option {
 }
 
 // WithBulkhead attaches a shared bulkhead to the resource manager.
-// Routes reference it by partition name (typically the route path or name)
-// to isolate concurrency budgets between tenants and prevent one slow backend
-// from monopolising the entire connection pool.
-func WithBulkhead(bh *jack.Bulkhead) Option {
+// Every route of every host has a partition of its own, so that one slow backend
+// cannot take the capacity of the others.
+func WithBulkhead(bh *gate.Group) Option {
 	return func(m *Resource) {
 		m.Bulkhead = bh
 	}
@@ -270,6 +271,9 @@ type Resource struct {
 	Transport  *http.Transport
 	HTTPClient *http.Client
 
+	// Sockets keeps listening sockets open across config reloads.
+	Sockets *sockets.Pool
+
 	Logger     *ll.Logger
 	Doctor     *jack.Doctor
 	Reaper     *jack.Reaper
@@ -282,7 +286,7 @@ type Resource struct {
 	// Bulkhead provides per-route concurrency isolation. Each route acquires
 	// from its own named partition, preventing one slow backend from
 	// exhausting the shared connection budget for all other routes.
-	Bulkhead *jack.Bulkhead
+	Bulkhead *gate.Group
 
 	// Hedger fires speculative second requests to alternate backends when
 	// a primary response is slow. Shared across all HTTP backends so the
@@ -305,6 +309,7 @@ func New(opts ...Option) *Resource {
 		AuthCache:  mappo.NewCache(mappo.CacheOptions{MaximumSize: def.CacheMaxBig, OnDelete: mappo.CloserDelete}),
 		GzCache:    mappo.NewCache(mappo.CacheOptions{MaximumSize: def.CacheMax}),
 		TimeStore:  mappo.NewConcurrent[string, time.Time](),
+		Sockets:    sockets.NewPool(),
 		counter:    new(atomic.Uint64),
 		Env: &Env{
 			Global: mappo.NewConcurrent[string, expect.Value](),
@@ -386,12 +391,8 @@ func (m *Resource) setDefaults() {
 		m.Janitor = jack.NewPool(def.PoolWorkers, jack.PoolingWithQueueSize(def.PoolQueueSize))
 	}
 
-	// Bulkhead: default capacity of 50 concurrent requests per route partition.
-	// Operators can override via WithBulkhead with custom per-partition sizing.
 	if m.Bulkhead == nil {
-		m.Bulkhead = jack.NewBulkhead(
-			jack.BulkheadWithDefaultCapacity(def.DefaultBulkheadCapacity),
-		)
+		m.Bulkhead = gate.NewGroup(def.DefaultBulkheadCapacity, def.GateMaxWait)
 	}
 
 	// Hedger: fire a speculative second request at the P50 RTT. Shared so

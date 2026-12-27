@@ -56,6 +56,9 @@ type headerWriter struct {
 	ops alaye.Header
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (w *headerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *headerWriter) WriteHeader(statusCode int) {
 	applyHeaders(w.ResponseWriter.Header(), w.ops)
 	w.ResponseWriter.WriteHeader(statusCode)

@@ -144,6 +144,10 @@ type compressWriter struct {
 	bypass   bool
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController (streaming
+// route deadline clearing must reach the underlying connection).
+func (cw *compressWriter) Unwrap() http.ResponseWriter { return cw.ResponseWriter }
+
 func (cw *compressWriter) WriteHeader(code int) {
 	if cw.header {
 		return

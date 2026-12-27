@@ -62,6 +62,7 @@ type Proxy struct {
 	tunnelPools map[string]*tunnelpkg.Pool
 	quit        chan struct{}
 	life        *lifecycle.Controller
+	ln          net.Listener
 }
 
 // NewProxy initializes a new TCP proxy instance for the specified listen address.
@@ -156,19 +157,37 @@ func (p *Proxy) UpdateRoutes(newRoutes map[string]*tcpRoute, newDefault *tcpRout
 	p.res.Logger.Fields("listen", p.Listen).Info("tcp proxy routes updated")
 }
 
-// Opens the TCP listener and spawns a goroutine to accept connections
-// Enforces maximum connection limits and handles transient accept errors
-func (p *Proxy) Start() error {
-	l, err := net.Listen(def.TCP, p.Listen)
+// Bind takes the listening socket without accepting from it yet.
+func (p *Proxy) Bind() error {
+	if p.ln != nil {
+		return nil
+	}
+	ln, err := p.res.Sockets.ListenTCP(p.Listen)
 	if err != nil {
 		return err
 	}
+	p.ln = ln
+	return nil
+}
+
+// Opens the TCP listener and spawns a goroutine to accept connections
+// Enforces maximum connection limits and handles transient accept errors
+func (p *Proxy) Start() error {
+	if err := p.Bind(); err != nil {
+		return err
+	}
+	l := p.ln
 
 	if !p.life.Admit() {
 		_ = l.Close()
 		return errors.New("xtcp: proxy is closed")
 	}
 	p.res.TCPCache.Store(p.Listen, &mappo.Item{Value: p})
+	// Accept on a shared socket is unblocked by closing this proxy's handle.
+	go func() {
+		<-p.quit
+		_ = l.Close()
+	}()
 	go func() {
 		defer p.life.Release()
 		defer l.Close()
