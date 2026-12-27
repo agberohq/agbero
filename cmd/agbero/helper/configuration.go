@@ -2,10 +2,12 @@ package helper
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -39,6 +41,11 @@ func (c *Configuration) Validate(configFile string) error {
 		return err
 	}
 
+	invalid, err := hm.InvalidFiles()
+	if err != nil {
+		return err
+	}
+
 	u := ui.New()
 	u.Render(func() {
 		u.SectionHeader("Config validation")
@@ -47,8 +54,16 @@ func (c *Configuration) Validate(configFile string) error {
 			{Label: "Hosts dir", Value: global.Storage.HostsDir.Path()},
 			{Label: "Hosts found", Value: fmt.Sprintf("%d", len(hosts))},
 		})
-		u.SuccessLine("configuration is valid")
+		for _, name := range slices.Sorted(maps.Keys(invalid)) {
+			u.ErrorHint(name, invalid[name].Error())
+		}
+		if len(invalid) == 0 {
+			u.SuccessLine("configuration is valid")
+		}
 	})
+	if len(invalid) > 0 {
+		return fmt.Errorf("%d host file(s) are invalid", len(invalid))
+	}
 	return nil
 }
 
