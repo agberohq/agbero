@@ -137,6 +137,39 @@ func TestFixedMode_EnvResolution(t *testing.T) {
 	}
 }
 
+// References in headers were sent to the upstream as written, so the documented
+// "Bearer env.API_KEY" never authenticated.
+func TestFixedMode_HeaderReferences(t *testing.T) {
+	t.Setenv("REPLAY_PROCESS_KEY", "from-process")
+	var got http.Header
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.Header }))
+	defer ts.Close()
+
+	h := NewReplay(ReplayConfig{
+		Resource: resource.New(),
+		Replay: alaye.Replay{
+			URL: ts.URL,
+			Headers: map[string]string{
+				"Authorization": "Bearer env.API_KEY",
+				"X-Process":     "env.REPLAY_PROCESS_KEY",
+				"X-Plain":       "costs $5, see env docs",
+			},
+			Env: map[string]expect.Value{"API_KEY": "sk_live"},
+		},
+	})
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+
+	for name, want := range map[string]string{
+		"Authorization": "Bearer sk_live",
+		"X-Process":     "from-process",
+		"X-Plain":       "costs $5, see env docs",
+	} {
+		if got.Get(name) != want {
+			t.Errorf("%s = %q, want %q", name, got.Get(name), want)
+		}
+	}
+}
+
 // Replay Mode
 
 func TestReplayMode_HeaderURL(t *testing.T) {

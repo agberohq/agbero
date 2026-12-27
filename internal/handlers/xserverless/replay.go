@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -482,9 +483,29 @@ func (h *Replay) prepareURL(u *url.URL, incoming url.Values) {
 }
 
 func (h *Replay) prepareHeaders(hdt http.Header) {
+	resolver := h.getResolver()
 	for k, v := range h.cfg.Headers {
-		hdt.Set(k, v)
+		hdt.Set(k, h.resolveHeader(k, v, resolver))
 	}
+}
+
+// resolveHeader replaces each env. or secret store reference in a header value,
+// as in "Bearer env.API_KEY". Other text, including "$", stays as written.
+func (h *Replay) resolveHeader(name, value string, resolver func(string) string) string {
+	words := strings.Split(value, " ")
+	for i, word := range words {
+		ref := expect.Value(word)
+		isRef := strings.HasPrefix(word, "env.") || (ref.IsSecretStoreRef() && strings.Contains(word, "://"))
+		if !isRef {
+			continue
+		}
+		resolved, err := ref.ResolveErr(resolver)
+		if err != nil || resolved == "" {
+			h.res.Logger.Fields("replay", h.cfg.Name, "header", name, "err", err).Warn("serverless: header reference has no value")
+		}
+		words[i] = resolved
+	}
+	return strings.Join(words, " ")
 }
 
 func (h *Replay) getResolver() func(string) string {
@@ -501,7 +522,10 @@ func (h *Replay) getResolver() func(string) string {
 	}
 
 	return func(key string) string {
-		return merged[key]
+		if value, ok := merged[key]; ok {
+			return value
+		}
+		return os.Getenv(key)
 	}
 }
 
