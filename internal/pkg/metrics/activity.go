@@ -5,11 +5,11 @@ import (
 )
 
 const (
-	maxCASRetries = 3
-	ewmaWeight    = 9
-	ewmaDivisor   = 10
-	incrementUnit = 1
 	emptyValue    = 0
+	ewmaDivisor   = 10
+	ewmaWeight    = 9
+	incrementUnit = 1
+	maxCASRetries = 3
 )
 
 type Activity struct {
@@ -32,10 +32,27 @@ func NewActivity() *Activity {
 	}
 }
 
-// StartRequest increases the active connection count
-// Operates automatically and block-free for inbound traffic tracking
-func (at *Activity) StartRequest() {
-	at.InFlight.Add(incrementUnit)
+// AddBytes records tunnel/application bytes by direction.
+func (at *Activity) AddBytes(in, out uint64) {
+	if in > 0 {
+		at.BytesIn.Add(in)
+	}
+	if out > 0 {
+		at.BytesOut.Add(out)
+	}
+}
+
+// AddDatagram records one forwarded datagram.
+func (at *Activity) AddDatagram() { at.Datagrams.Add(1) }
+
+// AddWebSocket tracks currently open WebSocket tunnels.
+func (at *Activity) AddWebSocket(delta int64) { at.WebSockets.Add(delta) }
+
+// Close shuts down the latency tracker
+func (at *Activity) Close() {
+	if at.Latency != nil {
+		at.Latency.Close()
+	}
 }
 
 // EndRequest decreases active counts and archives the outcome performance
@@ -51,21 +68,10 @@ func (at *Activity) EndRequest(duration int64, isFailure bool) {
 	at.updateEWMA(duration)
 }
 
-// updateEWMA recalculates the exponential weighted moving average of response times
-// Uses a bounded compare-and-swap loop to heavily reduce silent drops under load
-func (at *Activity) updateEWMA(duration int64) {
-	for i := 0; i < maxCASRetries; i++ {
-		old := at.ewmaUs.Load()
-		var next int64
-		if old == emptyValue {
-			next = duration
-		} else {
-			next = (duration + ewmaWeight*old) / ewmaDivisor
-		}
-		if at.ewmaUs.CompareAndSwap(old, next) {
-			break
-		}
-	}
+// EWMA delivers the latest known exponential weight average output
+// Provides lock-free access to traffic speed approximations
+func (at *Activity) EWMA() int64 {
+	return at.ewmaUs.Load()
 }
 
 // Snapshot freezes ongoing values into a secure map extraction
@@ -85,31 +91,25 @@ func (at *Activity) Snapshot() map[string]any {
 	}
 }
 
-// AddBytes records tunnel/application bytes by direction.
-func (at *Activity) AddBytes(in, out uint64) {
-	if in > 0 {
-		at.BytesIn.Add(in)
-	}
-	if out > 0 {
-		at.BytesOut.Add(out)
-	}
+// StartRequest increases the active connection count
+// Operates automatically and block-free for inbound traffic tracking
+func (at *Activity) StartRequest() {
+	at.InFlight.Add(incrementUnit)
 }
 
-// AddDatagram records one forwarded datagram.
-func (at *Activity) AddDatagram() { at.Datagrams.Add(1) }
-
-// AddWebSocket tracks currently open WebSocket tunnels.
-func (at *Activity) AddWebSocket(delta int64) { at.WebSockets.Add(delta) }
-
-// EWMA delivers the latest known exponential weight average output
-// Provides lock-free access to traffic speed approximations
-func (at *Activity) EWMA() int64 {
-	return at.ewmaUs.Load()
-}
-
-// Close shuts down the latency tracker
-func (at *Activity) Close() {
-	if at.Latency != nil {
-		at.Latency.Close()
+// updateEWMA recalculates the exponential weighted moving average of response times
+// Uses a bounded compare-and-swap loop to heavily reduce silent drops under load
+func (at *Activity) updateEWMA(duration int64) {
+	for i := 0; i < maxCASRetries; i++ {
+		old := at.ewmaUs.Load()
+		var next int64
+		if old == emptyValue {
+			next = duration
+		} else {
+			next = (duration + ewmaWeight*old) / ewmaDivisor
+		}
+		if at.ewmaUs.CompareAndSwap(old, next) {
+			break
+		}
 	}
 }

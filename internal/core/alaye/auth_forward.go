@@ -3,9 +3,10 @@ package alaye
 import (
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type ForwardAuth struct {
@@ -31,6 +32,53 @@ func (f ForwardAuth) IsZero() bool {
 		f.TLS.IsZero() &&
 		f.Request.IsZero() &&
 		f.Response.IsZero()
+}
+
+// Validate checks that the forward_auth block is correctly configured.
+// When allow_private is false (the default), the target URL is checked against
+// RFC-1918, loopback, and link-local ranges to prevent SSRF attacks.
+func (f *ForwardAuth) Validate() error {
+	if f.Enabled.NotActive() {
+		return nil
+	}
+
+	if f.URL == "" {
+		return def.ErrForwardAuthURLRequired
+	}
+
+	if !strings.HasPrefix(f.URL, "http://") && !strings.HasPrefix(f.URL, "https://") {
+		return errors.New("forward_auth: url must start with http:// or https://")
+	}
+
+	if !f.AllowPrivate {
+		if err := rejectPrivateURL(f.URL); err != nil {
+			return errors.Newf("forward_auth: SSRF risk — %w. Set allow_private = true to allow internal targets", err)
+		}
+	}
+
+	if f.OnFailure != "allow" && f.OnFailure != "deny" {
+		return errors.New("forward_auth: on_failure must be 'allow' or 'deny'")
+	}
+
+	if f.Request.Enabled.Active() {
+		switch f.Request.BodyMode {
+		case "none", "metadata", "limited", "":
+		default:
+			return errors.New("forward_auth: body_mode must be 'none', 'metadata', or 'limited'")
+		}
+	}
+
+	if f.Timeout <= 0 {
+		return errors.New("forward_auth: timeout must be positive")
+	}
+
+	if f.TLS.Enabled.Active() {
+		if (f.TLS.ClientCert != "" && f.TLS.ClientKey == "") || (f.TLS.ClientCert == "" && f.TLS.ClientKey != "") {
+			return errors.New("forward_auth: both client_cert and client_key required for mTLS")
+		}
+	}
+
+	return nil
 }
 
 type ForwardTLS struct {
@@ -81,51 +129,4 @@ type ForwardAuthResponse struct {
 
 func (f ForwardAuthResponse) IsZero() bool {
 	return f.Enabled.IsZero() && len(f.CopyHeaders) == 0 && f.CacheTTL == 0
-}
-
-// Validate checks that the forward_auth block is correctly configured.
-// When allow_private is false (the default), the target URL is checked against
-// RFC-1918, loopback, and link-local ranges to prevent SSRF attacks.
-func (f *ForwardAuth) Validate() error {
-	if f.Enabled.NotActive() {
-		return nil
-	}
-
-	if f.URL == "" {
-		return def.ErrForwardAuthURLRequired
-	}
-
-	if !strings.HasPrefix(f.URL, "http://") && !strings.HasPrefix(f.URL, "https://") {
-		return errors.New("forward_auth: url must start with http:// or https://")
-	}
-
-	if !f.AllowPrivate {
-		if err := rejectPrivateURL(f.URL); err != nil {
-			return errors.Newf("forward_auth: SSRF risk — %w. Set allow_private = true to allow internal targets", err)
-		}
-	}
-
-	if f.OnFailure != "allow" && f.OnFailure != "deny" {
-		return errors.New("forward_auth: on_failure must be 'allow' or 'deny'")
-	}
-
-	if f.Request.Enabled.Active() {
-		switch f.Request.BodyMode {
-		case "none", "metadata", "limited", "":
-		default:
-			return errors.New("forward_auth: body_mode must be 'none', 'metadata', or 'limited'")
-		}
-	}
-
-	if f.Timeout <= 0 {
-		return errors.New("forward_auth: timeout must be positive")
-	}
-
-	if f.TLS.Enabled.Active() {
-		if (f.TLS.ClientCert != "" && f.TLS.ClientKey == "") || (f.TLS.ClientCert == "" && f.TLS.ClientKey != "") {
-			return errors.New("forward_auth: both client_cert and client_key required for mTLS")
-		}
-	}
-
-	return nil
 }

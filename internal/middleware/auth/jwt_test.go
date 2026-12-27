@@ -6,10 +6,80 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/golang-jwt/jwt/v5"
 )
+
+func TestGetClaims(t *testing.T) {
+	secret := expect.Value("test-secret-key-12345")
+
+	genToken := func() string {
+		claims := jwt.MapClaims{
+			"sub":  "user123",
+			"user": "admin",
+			"exp":  time.Now().Add(time.Hour).Unix(),
+		}
+		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+		s, _ := token.SignedString([]byte(secret.String()))
+		return s
+	}
+
+	cfg := &alaye.JWTAuth{Enabled: expect.Active, Secret: secret}
+	isRevoked := func(jti string) bool { return false }
+
+	t.Run("GetClaims returns claims from context", func(t *testing.T) {
+		var capturedClaims jwt.MapClaims
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Authorization", "Bearer "+genToken())
+		rec := httptest.NewRecorder()
+
+		JWTWithRevocation(cfg, isRevoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, ok := GetClaims(r)
+			if !ok {
+				t.Error("GetClaims returned false")
+			}
+			capturedClaims = claims
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("expected 200, got %d", rec.Code)
+		}
+
+		if capturedClaims == nil {
+			t.Fatal("capturedClaims is nil")
+		}
+
+		if user, _ := capturedClaims["user"].(string); user != "admin" {
+			t.Errorf("expected user=admin, got %v", user)
+		}
+	})
+
+	t.Run("GetClaims returns false when no claims in context", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		rec := httptest.NewRecorder()
+
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, ok := GetClaims(r)
+			if ok {
+				t.Error("GetClaims should return false when no claims")
+			}
+			if claims != nil {
+				t.Error("claims should be nil")
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("expected 200, got %d", rec.Code)
+		}
+	})
+}
 
 func TestJWT(t *testing.T) {
 	secret := expect.Value("test-secret-key-12345")
@@ -335,75 +405,6 @@ func TestJWTWithRevocationAndScope(t *testing.T) {
 		JWTWithRevocationAndScope(cfg, isRevoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})).ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Errorf("expected 200, got %d", rec.Code)
-		}
-	})
-}
-
-func TestGetClaims(t *testing.T) {
-	secret := expect.Value("test-secret-key-12345")
-
-	genToken := func() string {
-		claims := jwt.MapClaims{
-			"sub":  "user123",
-			"user": "admin",
-			"exp":  time.Now().Add(time.Hour).Unix(),
-		}
-		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-		s, _ := token.SignedString([]byte(secret.String()))
-		return s
-	}
-
-	cfg := &alaye.JWTAuth{Enabled: expect.Active, Secret: secret}
-	isRevoked := func(jti string) bool { return false }
-
-	t.Run("GetClaims returns claims from context", func(t *testing.T) {
-		var capturedClaims jwt.MapClaims
-
-		req := httptest.NewRequest("GET", "/", nil)
-		req.Header.Set("Authorization", "Bearer "+genToken())
-		rec := httptest.NewRecorder()
-
-		JWTWithRevocation(cfg, isRevoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			claims, ok := GetClaims(r)
-			if !ok {
-				t.Error("GetClaims returned false")
-			}
-			capturedClaims = claims
-			w.WriteHeader(http.StatusOK)
-		})).ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Errorf("expected 200, got %d", rec.Code)
-		}
-
-		if capturedClaims == nil {
-			t.Fatal("capturedClaims is nil")
-		}
-
-		if user, _ := capturedClaims["user"].(string); user != "admin" {
-			t.Errorf("expected user=admin, got %v", user)
-		}
-	})
-
-	t.Run("GetClaims returns false when no claims in context", func(t *testing.T) {
-		req := httptest.NewRequest("GET", "/", nil)
-		rec := httptest.NewRecorder()
-
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			claims, ok := GetClaims(r)
-			if ok {
-				t.Error("GetClaims should return false when no claims")
-			}
-			if claims != nil {
-				t.Error("claims should be nil")
-			}
-			w.WriteHeader(http.StatusOK)
-		})
-
-		handler.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Errorf("expected 200, got %d", rec.Code)

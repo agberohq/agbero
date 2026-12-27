@@ -7,9 +7,10 @@ import (
 	"sync"
 	"time"
 
+	"go.etcd.io/bbolt"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"go.etcd.io/bbolt"
 )
 
 const (
@@ -18,10 +19,17 @@ const (
 )
 
 var (
-	bucketMeta           = []byte("meta")
-	bucketSamples        = []byte("samples")         // sub-buckets keyed by host
 	bucketBackendSamples = []byte("backend_samples") // host/route/backend/timestamp
+	bucketMeta           = []byte("meta")
+	bucketSamples        = []byte("samples") // sub-buckets keyed by host
 )
+
+type writeOp struct {
+	host    string
+	route   string
+	backend string
+	sample  Sample
+}
 
 // Store is a bbolt-backed time-series store for telemetry samples.
 // All writes are async (non-blocking channel), reads are direct DB queries.
@@ -32,13 +40,6 @@ type Store struct {
 	quit      chan struct{}
 	done      chan struct{} // closed by writeLoop when it exits
 	closeOnce sync.Once
-}
-
-type writeOp struct {
-	host    string
-	route   string
-	backend string
-	sample  Sample
 }
 
 // NewStore opens (or creates) the telemetry database at dataDir/telemetry.db.
@@ -74,22 +75,33 @@ func NewStore(dataDir expect.Folder) (*Store, error) {
 	return s, nil
 }
 
-// Record enqueues a sample for async persistence.
-// Never blocks the collector goroutine.
-func (s *Store) Record(host string, sample Sample) {
-	select {
-	case s.writeCh <- writeOp{host: host, sample: sample}:
-	default:
-		// write buffer full — drop rather than block
-	}
+// Close flushes pending writes and closes the database.
+// Safe to call more than once — subsequent calls are no-ops.
+func (s *Store) Close() (err error) {
+	s.closeOnce.Do(func() {
+		close(s.quit)
+		<-s.done // wait for writeLoop to finish its final flush
+		err = s.db.Close()
+	})
+	return err
 }
 
-// RecordBackend enqueues a backend-level sample for async persistence.
-func (s *Store) RecordBackend(host, route, backend string, sample Sample) {
-	select {
-	case s.writeCh <- writeOp{host: host, route: route, backend: backend, sample: sample}:
-	default:
-	}
+// Hosts returns all host names that have recorded data.
+func (s *Store) Hosts() ([]string, error) {
+	var hosts []string
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketSamples)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			if v == nil { // sub-bucket
+				hosts = append(hosts, string(k))
+			}
+			return nil
+		})
+	})
+	return hosts, err
 }
 
 // Query returns samples for host within the given range, down-sampled to
@@ -176,33 +188,22 @@ func (s *Store) QueryBackend(host, route, backend string, qr QueryRange) ([]Samp
 	return out, err
 }
 
-// Hosts returns all host names that have recorded data.
-func (s *Store) Hosts() ([]string, error) {
-	var hosts []string
-	err := s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketSamples)
-		if b == nil {
-			return nil
-		}
-		return b.ForEach(func(k, v []byte) error {
-			if v == nil { // sub-bucket
-				hosts = append(hosts, string(k))
-			}
-			return nil
-		})
-	})
-	return hosts, err
+// Record enqueues a sample for async persistence.
+// Never blocks the collector goroutine.
+func (s *Store) Record(host string, sample Sample) {
+	select {
+	case s.writeCh <- writeOp{host: host, sample: sample}:
+	default:
+		// write buffer full — drop rather than block
+	}
 }
 
-// Close flushes pending writes and closes the database.
-// Safe to call more than once — subsequent calls are no-ops.
-func (s *Store) Close() (err error) {
-	s.closeOnce.Do(func() {
-		close(s.quit)
-		<-s.done // wait for writeLoop to finish its final flush
-		err = s.db.Close()
-	})
-	return err
+// RecordBackend enqueues a backend-level sample for async persistence.
+func (s *Store) RecordBackend(host, route, backend string, sample Sample) {
+	select {
+	case s.writeCh <- writeOp{host: host, route: route, backend: backend, sample: sample}:
+	default:
+	}
 }
 
 // writeLoop drains writeCh, batching writes every 5 seconds for efficiency.

@@ -41,21 +41,6 @@ func New(logger *ll.Logger) *Blocklist {
 	}
 }
 
-// Len returns the total number of exact-match entries. Suffix entries are
-// counted separately — this is informational only and not performance-critical.
-func (b *Blocklist) Len() int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return len(b.exact)
-}
-
-// SuffixLen returns the number of suffix-match patterns.
-func (b *Blocklist) SuffixLen() int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return len(b.suffixes)
-}
-
 // Add inserts a single domain entry. Thread-safe.
 func (b *Blocklist) Add(domain string) {
 	domain = normaliseDomain(domain)
@@ -79,17 +64,21 @@ func (b *Blocklist) AddSlice(domains []string) {
 	}
 }
 
-// addLocked inserts a domain without acquiring the lock. Caller must hold b.mu.
-func (b *Blocklist) addLocked(domain string) {
-	if strings.HasPrefix(domain, "*.") {
-		// Wildcard entry: strip the "*." prefix — suffix matching is implied.
-		suffix := domain[2:]
-		if suffix != "" && !containsSuffix(b.suffixes, suffix) {
-			b.suffixes = append(b.suffixes, suffix)
-		}
-		return
-	}
-	b.exact[domain] = struct{}{}
+// Clear removes all entries and URL sources. Useful for reload-in-place.
+func (b *Blocklist) Clear() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.exact = make(map[string]struct{})
+	b.suffixes = b.suffixes[:0]
+	b.urlSources = b.urlSources[:0]
+}
+
+// Len returns the total number of exact-match entries. Suffix entries are
+// counted separately — this is informational only and not performance-critical.
+func (b *Blocklist) Len() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.exact)
 }
 
 // Load reads domain entries from r and adds them to the blocklist.
@@ -147,28 +136,34 @@ func (b *Blocklist) LoadURL(ctx context.Context, rawURL string) error {
 	return nil
 }
 
-// fetchURL downloads and loads a single URL without storing it as a source.
-func (b *Blocklist) fetchURL(ctx context.Context, rawURL string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return fmt.Errorf("dnsblock: build request for %q: %w", rawURL, err)
-	}
-	req.Header.Set("User-Agent", "agbero-dnsblock/1.0")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("dnsblock: fetch %q: %w", rawURL, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dnsblock: fetch %q: HTTP %d", rawURL, resp.StatusCode)
+// Match returns true if domain is blocked — either by exact match or by a
+// suffix match walking the parent labels of domain.
+//
+// Example: if "ads.example.com" is a suffix entry, both
+// "sub.ads.example.com" and "deep.sub.ads.example.com" are blocked,
+// but "example.com" itself is not.
+func (b *Blocklist) Match(domain string) bool {
+	domain = normaliseDomain(domain)
+	if domain == "" {
+		return false
 	}
 
-	if err := b.Load(resp.Body); err != nil {
-		return fmt.Errorf("dnsblock: load %q: %w", rawURL, err)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	// Exact match
+	if _, ok := b.exact[domain]; ok {
+		return true
 	}
-	return nil
+
+	// Suffix match: walk parent labels
+	for _, suffix := range b.suffixes {
+		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Refresh reloads all URL sources in the background at the given interval.
@@ -206,43 +201,65 @@ func (b *Blocklist) Refresh(ctx context.Context, interval time.Duration) {
 	}()
 }
 
-// Match returns true if domain is blocked — either by exact match or by a
-// suffix match walking the parent labels of domain.
-//
-// Example: if "ads.example.com" is a suffix entry, both
-// "sub.ads.example.com" and "deep.sub.ads.example.com" are blocked,
-// but "example.com" itself is not.
-func (b *Blocklist) Match(domain string) bool {
-	domain = normaliseDomain(domain)
-	if domain == "" {
-		return false
-	}
-
+// SuffixLen returns the number of suffix-match patterns.
+func (b *Blocklist) SuffixLen() int {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return len(b.suffixes)
+}
 
-	// Exact match
-	if _, ok := b.exact[domain]; ok {
-		return true
+// addLocked inserts a domain without acquiring the lock. Caller must hold b.mu.
+func (b *Blocklist) addLocked(domain string) {
+	if strings.HasPrefix(domain, "*.") {
+		// Wildcard entry: strip the "*." prefix — suffix matching is implied.
+		suffix := domain[2:]
+		if suffix != "" && !containsSuffix(b.suffixes, suffix) {
+			b.suffixes = append(b.suffixes, suffix)
+		}
+		return
+	}
+	b.exact[domain] = struct{}{}
+}
+
+// fetchURL downloads and loads a single URL without storing it as a source.
+func (b *Blocklist) fetchURL(ctx context.Context, rawURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return fmt.Errorf("dnsblock: build request for %q: %w", rawURL, err)
+	}
+	req.Header.Set("User-Agent", "agbero-dnsblock/1.0")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("dnsblock: fetch %q: %w", rawURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("dnsblock: fetch %q: HTTP %d", rawURL, resp.StatusCode)
 	}
 
-	// Suffix match: walk parent labels
-	for _, suffix := range b.suffixes {
-		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+	if err := b.Load(resp.Body); err != nil {
+		return fmt.Errorf("dnsblock: load %q: %w", rawURL, err)
+	}
+	return nil
+}
+
+// containsSuffix checks whether s is already in the slice.
+func containsSuffix(slice []string, s string) bool {
+	for _, v := range slice {
+		if v == s {
 			return true
 		}
 	}
-
 	return false
 }
 
-// Clear removes all entries and URL sources. Useful for reload-in-place.
-func (b *Blocklist) Clear() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.exact = make(map[string]struct{})
-	b.suffixes = b.suffixes[:0]
-	b.urlSources = b.urlSources[:0]
+// normaliseDomain lowercases and strips leading/trailing dots and spaces.
+func normaliseDomain(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	d = strings.Trim(d, ".")
+	return d
 }
 
 // Parsing helpers
@@ -273,21 +290,4 @@ func parseLine(line string) string {
 
 	// Bare domain or wildcard
 	return normaliseDomain(fields[0])
-}
-
-// normaliseDomain lowercases and strips leading/trailing dots and spaces.
-func normaliseDomain(d string) string {
-	d = strings.ToLower(strings.TrimSpace(d))
-	d = strings.Trim(d, ".")
-	return d
-}
-
-// containsSuffix checks whether s is already in the slice.
-func containsSuffix(slice []string, s string) bool {
-	for _, v := range slice {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }

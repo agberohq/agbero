@@ -6,10 +6,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/pkg/lb"
-	"github.com/cespare/xxhash/v2"
 )
 
 type Proxy struct {
@@ -52,6 +53,22 @@ func NewProxy(cfg ConfigProxy, backends []*Backend, ipManager *zulu.IPManager) *
 	}
 }
 
+func (b *Proxy) Pick(r *http.Request) *Backend {
+	keyFunc := func() uint64 {
+		ip := b.ipManager.ClientIP(r)
+		return xxhash.Sum64String(ip)
+	}
+	pick := b.lb.Pick(r, keyFunc)
+	if pick == nil {
+		return nil
+	}
+	be, ok := pick.(*Backend)
+	if !ok {
+		return nil
+	}
+	return be
+}
+
 func (b *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	be := b.Pick(r)
 	if be == nil {
@@ -72,20 +89,14 @@ func (b *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	be.ServeHTTP(w, r.WithContext(ctx))
 }
 
-func (b *Proxy) Pick(r *http.Request) *Backend {
-	keyFunc := func() uint64 {
-		ip := b.ipManager.ClientIP(r)
-		return xxhash.Sum64String(ip)
+func (b *Proxy) Stop() {
+	if b.lb != nil {
+		b.lb.Stop()
 	}
-	pick := b.lb.Pick(r, keyFunc)
-	if pick == nil {
-		return nil
+	if b.adaptive != nil {
+		b.adaptive.Stop()
 	}
-	be, ok := pick.(*Backend)
-	if !ok {
-		return nil
-	}
-	return be
+
 }
 
 func (b *Proxy) Update(list []*Backend) {
@@ -96,14 +107,4 @@ func (b *Proxy) Update(list []*Backend) {
 		}
 	}
 	b.lb.Update(wrapped)
-}
-
-func (b *Proxy) Stop() {
-	if b.lb != nil {
-		b.lb.Stop()
-	}
-	if b.adaptive != nil {
-		b.adaptive.Stop()
-	}
-
 }

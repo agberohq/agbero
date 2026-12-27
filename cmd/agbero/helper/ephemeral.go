@@ -23,6 +23,74 @@ type Ephemeral struct {
 	p *Helper
 }
 
+func (e *Ephemeral) Proxy() {
+	cfg := e.p.Cfg
+	if cfg.ProxyTarget == "" {
+		e.p.UI().Abort("target required (e.g., :3000 or http://127.0.0.1:3000)")
+	}
+
+	target := cfg.ProxyTarget
+	if strings.HasPrefix(target, ":") {
+		target = "127.0.0.1" + target
+	}
+	if !strings.HasPrefix(target, "http") {
+		target = "http://" + target
+	}
+
+	domain := cfg.ProxyDomain
+	if domain == "" {
+		domain = "localhost"
+	}
+	port := cfg.ProxyPort
+
+	if strings.Contains(domain, ":") {
+		host, portStr, err := net.SplitHostPort(domain)
+		if err == nil {
+			domain = host
+			if p, err := strconv.Atoi(portStr); err == nil {
+				port = p
+			}
+		}
+	}
+
+	finalPort, err := zulu.PortScan(cfg.ProxyBind, port, def.MaxPortRetries)
+	if err != nil {
+		e.p.UI().Errorf("error: %v\n", err)
+		os.Exit(1)
+	}
+
+	ctx := setup.NewContext(e.p.Logger)
+	if cfg.ProxyHTTPS {
+		ca := setup.NewCA(ctx)
+		if err := ca.PromptAndInstall(); err != nil {
+			e.p.UI().Warn("CA installation prompt interrupted: ", err)
+		}
+	}
+
+	global := e.createGlobal(cfg.ProxyBind, finalPort, cfg.ProxyHTTPS, ctx)
+	hosts := map[string]*alaye.Host{
+		domain: woos.NewStaticHost(woos.Static{
+			Domain:   domain,
+			Target:   expect.Address(target),
+			IsProxy:  true,
+			Markdown: cfg.ServeMarkdown,
+			SPA:      cfg.ServeSPA,
+		}),
+	}
+
+	displayURL := buildURL(cfg.ProxyHTTPS, domain, finalPort)
+
+	u := ui.New()
+	u.SectionHeader("Proxy")
+	u.KeyValueBlock("", []ui.KV{
+		{Label: "Traffic", Value: domain + "  →  " + u.LinkInline(target, target)},
+		{Label: "URL", Value: u.LinkInline(displayURL, displayURL)},
+	})
+	u.InfoLine("press Ctrl+C to stop")
+	u.Flush()
+	e.run(global, hosts)
+}
+
 func (e *Ephemeral) Serve() {
 	cfg := e.p.Cfg
 	path := cfg.ServePath
@@ -90,74 +158,6 @@ func (e *Ephemeral) Serve() {
 		pairs = append(pairs, ui.KV{Label: "PHP", Value: "enabled"})
 	}
 	u.KeyValueBlock("", pairs)
-	u.InfoLine("press Ctrl+C to stop")
-	u.Flush()
-	e.run(global, hosts)
-}
-
-func (e *Ephemeral) Proxy() {
-	cfg := e.p.Cfg
-	if cfg.ProxyTarget == "" {
-		e.p.UI().Abort("target required (e.g., :3000 or http://127.0.0.1:3000)")
-	}
-
-	target := cfg.ProxyTarget
-	if strings.HasPrefix(target, ":") {
-		target = "127.0.0.1" + target
-	}
-	if !strings.HasPrefix(target, "http") {
-		target = "http://" + target
-	}
-
-	domain := cfg.ProxyDomain
-	if domain == "" {
-		domain = "localhost"
-	}
-	port := cfg.ProxyPort
-
-	if strings.Contains(domain, ":") {
-		host, portStr, err := net.SplitHostPort(domain)
-		if err == nil {
-			domain = host
-			if p, err := strconv.Atoi(portStr); err == nil {
-				port = p
-			}
-		}
-	}
-
-	finalPort, err := zulu.PortScan(cfg.ProxyBind, port, def.MaxPortRetries)
-	if err != nil {
-		e.p.UI().Errorf("error: %v\n", err)
-		os.Exit(1)
-	}
-
-	ctx := setup.NewContext(e.p.Logger)
-	if cfg.ProxyHTTPS {
-		ca := setup.NewCA(ctx)
-		if err := ca.PromptAndInstall(); err != nil {
-			e.p.UI().Warn("CA installation prompt interrupted: ", err)
-		}
-	}
-
-	global := e.createGlobal(cfg.ProxyBind, finalPort, cfg.ProxyHTTPS, ctx)
-	hosts := map[string]*alaye.Host{
-		domain: woos.NewStaticHost(woos.Static{
-			Domain:   domain,
-			Target:   expect.Address(target),
-			IsProxy:  true,
-			Markdown: cfg.ServeMarkdown,
-			SPA:      cfg.ServeSPA,
-		}),
-	}
-
-	displayURL := buildURL(cfg.ProxyHTTPS, domain, finalPort)
-
-	u := ui.New()
-	u.SectionHeader("Proxy")
-	u.KeyValueBlock("", []ui.KV{
-		{Label: "Traffic", Value: domain + "  →  " + u.LinkInline(target, target)},
-		{Label: "URL", Value: u.LinkInline(displayURL, displayURL)},
-	})
 	u.InfoLine("press Ctrl+C to stop")
 	u.Flush()
 	e.run(global, hosts)

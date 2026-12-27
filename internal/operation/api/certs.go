@@ -16,18 +16,6 @@ import (
 	"github.com/olekukonko/ll"
 )
 
-// CertsHandler registers all certificate management API endpoints under /certs.
-// Caller must apply authentication middleware before mounting.
-func CertsHandler(s *Shared, r chi.Router) {
-	c := NewCerts(s)
-
-	r.Route("/certs", func(r chi.Router) {
-		r.Get("/", c.list)
-		r.Post("/", c.upload)
-		r.With(ValidateDomainParam).Delete("/{domain}", c.delete)
-	})
-}
-
 // Certs provides HTTP handlers for listing, uploading, and deleting TLS certificates.
 type Certs struct {
 	shared *Shared
@@ -39,6 +27,37 @@ func NewCerts(cfg *Shared) *Certs {
 		shared: cfg,
 		logger: cfg.Logger.Namespace("api/certs"),
 	}
+}
+
+// delete handles DELETE /certs/{domain}.
+// Delegates entirely to the TLS manager which clears both the cache and the
+// backing store (keeper, disk, or memory).
+func (c *Certs) delete(w http.ResponseWriter, r *http.Request) {
+	ts := c.shared.State().TLSS
+	if ts == nil {
+		http.Error(w, "TLS manager not initialized", http.StatusInternalServerError)
+		return
+	}
+
+	domain := chi.URLParam(r, "domain")
+	if domain == "" || strings.ContainsAny(domain, "/\\") || strings.Contains(domain, "..") {
+		http.Error(w, "Invalid domain", http.StatusBadRequest)
+		return
+	}
+	if ts.LikelyInternal(domain) {
+		http.Error(w, "Cannot delete system certificate", http.StatusForbidden)
+		return
+	}
+
+	if err := ts.DeleteCertificate(domain); err != nil {
+		c.logger.Fields("domain", domain, "err", err).Error("failed to delete certificate")
+		http.Error(w, "Failed to delete certificate: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	c.logger.Fields("domain", domain).Info("certificate deleted via API")
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status":"ok","message":"Certificate deleted"}`))
 }
 
 // list handles GET /certs.
@@ -133,41 +152,6 @@ func (c *Certs) list(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"certificates": certs})
 }
 
-// certKeyInfo returns the key algorithm and bit size from a certificate's public key.
-func certKeyInfo(cert *x509.Certificate) (string, int) {
-	switch pub := cert.PublicKey.(type) {
-	case *rsa.PublicKey:
-		return "RSA", pub.Size() * 8
-	case *ecdsa.PublicKey:
-		return "ECDSA", pub.Curve.Params().BitSize
-	case ed25519.PublicKey:
-		return "Ed25519", 256
-	default:
-		return "unknown", 0
-	}
-}
-
-// certSource identifies how a cert was issued based on issuer fields.
-func certSource(cert *x509.Certificate) string {
-	issuerCN := strings.ToLower(cert.Issuer.CommonName)
-	issuerOrg := ""
-	if len(cert.Issuer.Organization) > 0 {
-		issuerOrg = strings.ToLower(cert.Issuer.Organization[0])
-	}
-	switch {
-	case strings.Contains(issuerCN, "let's encrypt") ||
-		strings.Contains(issuerOrg, "let's encrypt") ||
-		strings.Contains(issuerCN, "letsencrypt") ||
-		strings.Contains(issuerOrg, "letsencrypt"):
-		return "letsencrypt"
-	case strings.Contains(issuerCN, "development ca") ||
-		strings.Contains(issuerOrg, "agbero"):
-		return "local_auto"
-	default:
-		return "custom"
-	}
-}
-
 func (c *Certs) upload(w http.ResponseWriter, r *http.Request) {
 	ts := c.shared.State().TLSS
 	if ts == nil {
@@ -207,33 +191,49 @@ func (c *Certs) upload(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"ok","message":"Certificate saved and applied successfully"}`))
 }
 
-// delete handles DELETE /certs/{domain}.
-// Delegates entirely to the TLS manager which clears both the cache and the
-// backing store (keeper, disk, or memory).
-func (c *Certs) delete(w http.ResponseWriter, r *http.Request) {
-	ts := c.shared.State().TLSS
-	if ts == nil {
-		http.Error(w, "TLS manager not initialized", http.StatusInternalServerError)
-		return
-	}
+// CertsHandler registers all certificate management API endpoints under /certs.
+// Caller must apply authentication middleware before mounting.
+func CertsHandler(s *Shared, r chi.Router) {
+	c := NewCerts(s)
 
-	domain := chi.URLParam(r, "domain")
-	if domain == "" || strings.ContainsAny(domain, "/\\") || strings.Contains(domain, "..") {
-		http.Error(w, "Invalid domain", http.StatusBadRequest)
-		return
-	}
-	if ts.LikelyInternal(domain) {
-		http.Error(w, "Cannot delete system certificate", http.StatusForbidden)
-		return
-	}
+	r.Route("/certs", func(r chi.Router) {
+		r.Get("/", c.list)
+		r.Post("/", c.upload)
+		r.With(ValidateDomainParam).Delete("/{domain}", c.delete)
+	})
+}
 
-	if err := ts.DeleteCertificate(domain); err != nil {
-		c.logger.Fields("domain", domain, "err", err).Error("failed to delete certificate")
-		http.Error(w, "Failed to delete certificate: "+err.Error(), http.StatusInternalServerError)
-		return
+// certKeyInfo returns the key algorithm and bit size from a certificate's public key.
+func certKeyInfo(cert *x509.Certificate) (string, int) {
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return "RSA", pub.Size() * 8
+	case *ecdsa.PublicKey:
+		return "ECDSA", pub.Curve.Params().BitSize
+	case ed25519.PublicKey:
+		return "Ed25519", 256
+	default:
+		return "unknown", 0
 	}
+}
 
-	c.logger.Fields("domain", domain).Info("certificate deleted via API")
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"status":"ok","message":"Certificate deleted"}`))
+// certSource identifies how a cert was issued based on issuer fields.
+func certSource(cert *x509.Certificate) string {
+	issuerCN := strings.ToLower(cert.Issuer.CommonName)
+	issuerOrg := ""
+	if len(cert.Issuer.Organization) > 0 {
+		issuerOrg = strings.ToLower(cert.Issuer.Organization[0])
+	}
+	switch {
+	case strings.Contains(issuerCN, "let's encrypt") ||
+		strings.Contains(issuerOrg, "let's encrypt") ||
+		strings.Contains(issuerCN, "letsencrypt") ||
+		strings.Contains(issuerOrg, "letsencrypt"):
+		return "letsencrypt"
+	case strings.Contains(issuerCN, "development ca") ||
+		strings.Contains(issuerOrg, "agbero"):
+		return "local_auto"
+	default:
+		return "custom"
+	}
 }

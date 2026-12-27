@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/olekukonko/mappo"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/woos"
@@ -19,8 +21,27 @@ import (
 	"github.com/agberohq/agbero/internal/middleware/observability"
 	"github.com/agberohq/agbero/internal/middleware/recovery"
 	"github.com/agberohq/agbero/internal/pkg/wellknown"
-	"github.com/olekukonko/mappo"
 )
+
+// RouteKey returns the cache key of the handler this manager would build for
+// route. It covers the host, the route and the global settings, so a handler is
+// reused only while nothing it was built from has changed.
+func (m *Manager) RouteKey(route *alaye.Route, host *alaye.Host) string {
+	key := route.HandlerKey
+	if key == "" {
+		var domain string
+		if host != nil && len(host.Domains) > 0 {
+			domain = host.Domains[0]
+		}
+		key = alaye.HostRouteKey(domain, host, route)
+	}
+	// These handlers hold the shared-state client or the firewall engine, both
+	// of which are replaced (and the old ones closed) on every reload.
+	if m.cfg.SharedState != nil || (m.firewall != nil && route.Firewall.Status.Active()) {
+		return key + m.instanceKey
+	}
+	return key + m.globalKey
+}
 
 // chainBuild assembles the HTTP middleware stack with optional HTTP/3 advertisement support.
 // It composes memory, firewall, Prometheus metrics, and panic recovery middleware around the base handler.
@@ -172,7 +193,7 @@ func (m *Manager) handleRoute(w http.ResponseWriter, r *http.Request, route *ala
 	// contained the prefix more than once (e.g. /api/api/users → /users
 	// instead of /api/users). The rewrite middleware is the canonical location.
 
-	routeKey := route.Key()
+	routeKey := m.RouteKey(route, host)
 	var handler http.Handler = m.routeBuilder(route, host)
 
 	if route.Wasm.Enabled.Active() {
@@ -192,155 +213,6 @@ func (m *Manager) handleRoute(w http.ResponseWriter, r *http.Request, route *ala
 	}
 
 	handler.ServeHTTP(w, reqOut)
-}
-
-// routeBuilder - constructs and caches the handler chain for a given route
-// Injects orchestrator to support serverless operations safely
-func (m *Manager) routeBuilder(route *alaye.Route, host *alaye.Host) *Route {
-	key := route.Key()
-	if it, ok := m.cfg.Resource.RouteCache.Load(key); ok {
-		if h, ok := it.Value.(*Route); ok {
-			now := time.Now().Unix()
-			if now-h.lastTouch.Load() > 10 {
-				h.lastTouch.Store(now)
-				if m.cfg.Resource.Reaper != nil {
-					m.cfg.Resource.Reaper.Touch(key)
-				}
-			}
-			return h
-		}
-	}
-
-	// Only one goroutine may build a given route at a time: NewRoute applies
-	// defaults to the (published, shared) route config, and two concurrent cold
-	// builds of the same route would write that memory simultaneously.
-	m.buildMu.Lock()
-	h := NewRoute(resource.Proxy{
-		Global:      m.cfg.Global,
-		Host:        host,
-		IPMgr:       m.cfg.IPMgr,
-		CookMgr:     m.cfg.CookManager,
-		Resource:    m.cfg.Resource,
-		SharedState: m.cfg.SharedState,
-		Orch:        m.cfg.OrchManager,
-		TunnelPools: m.cfg.TunnelPools,
-		Firewall:    m.firewall,
-	}, route)
-	m.buildMu.Unlock()
-
-	// Another goroutine may have won the race while we were building; reuse its
-	// handler and discard ours.
-	if it, ok := m.cfg.Resource.RouteCache.Load(key); ok {
-		if existing, ok := it.Value.(*Route); ok {
-			_ = h.Close()
-			return existing
-		}
-	}
-
-	newItem := &mappo.Item{Value: h}
-
-	if it, loaded := m.cfg.Resource.RouteCache.LoadOrStore(key, newItem); loaded {
-		_ = h.Close()
-		if existing, ok := it.Value.(*Route); ok {
-			now := time.Now().Unix()
-			if now-existing.lastTouch.Load() > 10 {
-				existing.lastTouch.Store(now)
-				if m.cfg.Resource.Reaper != nil {
-					m.cfg.Resource.Reaper.Touch(key)
-				}
-			}
-			return existing
-		}
-	}
-
-	h.lastTouch.Store(time.Now().Unix())
-	if m.cfg.Resource.Reaper != nil {
-		m.cfg.Resource.Reaper.Touch(key)
-	}
-	return h
-}
-
-// redirectToHTTPS constructs and issues a permanent redirect to the HTTPS equivalent of the current request.
-// It respects host-specific bind ports and falls back to global HTTPS configuration for the target URL.
-//
-// The redirect target is built from a *configured* domain, never from the raw
-// Host header: echoing an arbitrary Host back inside a 301 turns this listener
-// into an open redirect, and 301 responses are cacheable, so it is also a
-// cache-poisoning primitive. Requests for unknown virtual hosts get 404.
-func (m *Manager) redirectToHTTPS(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
-	if m.wellKnownProcess(w, r) {
-		return
-	}
-
-	host, _, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		host = r.Host
-	}
-	host = zulu.NormalizeHost(host)
-
-	lctx, hasLctx := r.Context().Value(woos.ListenerCtxKey).(woos.ListenerCtx)
-	if hasLctx && lctx.Owner != nil && len(lctx.Owner.Domains) > 0 {
-		// A port-owned listener knows its own domain; it is authoritative and
-		// does not depend on what the client sent.
-		host = zulu.NormalizeHost(lctx.Owner.Domains[0])
-	} else if host == "" || m.cfg.HostManager == nil || m.cfg.HostManager.Get(host) == nil {
-		http.Error(w, "Hosting not found", http.StatusNotFound)
-		m.logRequest(host, r, start, http.StatusNotFound, 0)
-		return
-	}
-
-	if hasLctx && lctx.Owner != nil {
-		for _, bindPort := range lctx.Owner.Bind {
-			if bindPort != "" {
-				if _, err := strconv.Atoi(bindPort); err != nil {
-					continue
-				}
-				target := fmt.Sprintf("https://%s:%s%s", host, bindPort, r.URL.RequestURI())
-				http.Redirect(w, r, target, http.StatusMovedPermanently)
-				return
-			}
-		}
-	}
-
-	targetPort := def.DefaultHTTPSPortInt
-	if len(m.cfg.Global.Bind.HTTPS) > 0 {
-		_, port, err := net.SplitHostPort(m.cfg.Global.Bind.HTTPS[0])
-		if err == nil {
-			targetPort = port
-		}
-	}
-	var target string
-	if targetPort == def.DefaultHTTPSPortInt {
-		target = fmt.Sprintf("https://%s%s", host, r.URL.RequestURI())
-	} else {
-		target = fmt.Sprintf("https://%s:%s%s", host, targetPort, r.URL.RequestURI())
-	}
-	http.Redirect(w, r, target, http.StatusMovedPermanently)
-}
-
-// shouldLogPath applies logging.include and logging.skip as path prefixes.
-// An empty include list means every path is eligible.
-func (m *Manager) shouldLogPath(path string) bool {
-	if len(m.includeLogPrefixes) > 0 {
-		included := false
-		for _, prefix := range m.includeLogPrefixes {
-			if prefix != "" && strings.HasPrefix(path, prefix) {
-				included = true
-				break
-			}
-		}
-		if !included {
-			return false
-		}
-	}
-	for _, prefix := range m.skipLogPrefixes {
-		if prefix != "" && strings.HasPrefix(path, prefix) {
-			return false
-		}
-	}
-	return true
 }
 
 // logRequest records structured access log entries for HTTP requests with timing and metadata.
@@ -404,6 +276,155 @@ func (m *Manager) logRequest(host string, r *http.Request, start time.Time, stat
 	m.requestLogger.Fields(args...).Info(r.Method)
 	*argsPtr = args
 	m.logArgsPool.Put(argsPtr)
+}
+
+// redirectToHTTPS constructs and issues a permanent redirect to the HTTPS equivalent of the current request.
+// It respects host-specific bind ports and falls back to global HTTPS configuration for the target URL.
+//
+// The redirect target is built from a *configured* domain, never from the raw
+// Host header: echoing an arbitrary Host back inside a 301 turns this listener
+// into an open redirect, and 301 responses are cacheable, so it is also a
+// cache-poisoning primitive. Requests for unknown virtual hosts get 404.
+func (m *Manager) redirectToHTTPS(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	if m.wellKnownProcess(w, r) {
+		return
+	}
+
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	host = zulu.NormalizeHost(host)
+
+	lctx, hasLctx := r.Context().Value(woos.ListenerCtxKey).(woos.ListenerCtx)
+	if hasLctx && lctx.Owner != nil && len(lctx.Owner.Domains) > 0 {
+		// A port-owned listener knows its own domain; it is authoritative and
+		// does not depend on what the client sent.
+		host = zulu.NormalizeHost(lctx.Owner.Domains[0])
+	} else if host == "" || m.cfg.HostManager == nil || m.cfg.HostManager.Get(host) == nil {
+		http.Error(w, "Hosting not found", http.StatusNotFound)
+		m.logRequest(host, r, start, http.StatusNotFound, 0)
+		return
+	}
+
+	if hasLctx && lctx.Owner != nil {
+		for _, bindPort := range lctx.Owner.Bind {
+			if bindPort != "" {
+				if _, err := strconv.Atoi(bindPort); err != nil {
+					continue
+				}
+				target := fmt.Sprintf("https://%s:%s%s", host, bindPort, r.URL.RequestURI())
+				http.Redirect(w, r, target, http.StatusMovedPermanently)
+				return
+			}
+		}
+	}
+
+	targetPort := def.DefaultHTTPSPortInt
+	if len(m.cfg.Global.Bind.HTTPS) > 0 {
+		_, port, err := net.SplitHostPort(m.cfg.Global.Bind.HTTPS[0])
+		if err == nil {
+			targetPort = port
+		}
+	}
+	var target string
+	if targetPort == def.DefaultHTTPSPortInt {
+		target = fmt.Sprintf("https://%s%s", host, r.URL.RequestURI())
+	} else {
+		target = fmt.Sprintf("https://%s:%s%s", host, targetPort, r.URL.RequestURI())
+	}
+	http.Redirect(w, r, target, http.StatusMovedPermanently)
+}
+
+// routeBuilder - constructs and caches the handler chain for a given route
+// Injects orchestrator to support serverless operations safely
+func (m *Manager) routeBuilder(route *alaye.Route, host *alaye.Host) *Route {
+	key := m.RouteKey(route, host)
+	if it, ok := m.cfg.Resource.RouteCache.Load(key); ok {
+		if h, ok := it.Value.(*Route); ok {
+			now := time.Now().Unix()
+			if now-h.lastTouch.Load() > 10 {
+				h.lastTouch.Store(now)
+				if m.cfg.Resource.Reaper != nil {
+					m.cfg.Resource.Reaper.Touch(key)
+				}
+			}
+			return h
+		}
+	}
+
+	// Only one goroutine may build a given route at a time: NewRoute applies
+	// defaults to the (published, shared) route config, and two concurrent cold
+	// builds of the same route would write that memory simultaneously.
+	m.buildMu.Lock()
+	h := NewRoute(resource.Proxy{
+		Global:      m.cfg.Global,
+		Host:        host,
+		IPMgr:       m.cfg.IPMgr,
+		CookMgr:     m.cfg.CookManager,
+		Resource:    m.cfg.Resource,
+		SharedState: m.cfg.SharedState,
+		Orch:        m.cfg.OrchManager,
+		TunnelPools: m.cfg.TunnelPools,
+		Firewall:    m.firewall,
+	}, route)
+	m.buildMu.Unlock()
+
+	// Another goroutine may have won the race while we were building; reuse its
+	// handler and discard ours.
+	if it, ok := m.cfg.Resource.RouteCache.Load(key); ok {
+		if existing, ok := it.Value.(*Route); ok {
+			_ = h.Close()
+			return existing
+		}
+	}
+
+	newItem := &mappo.Item{Value: h}
+
+	if it, loaded := m.cfg.Resource.RouteCache.LoadOrStore(key, newItem); loaded {
+		_ = h.Close()
+		if existing, ok := it.Value.(*Route); ok {
+			now := time.Now().Unix()
+			if now-existing.lastTouch.Load() > 10 {
+				existing.lastTouch.Store(now)
+				if m.cfg.Resource.Reaper != nil {
+					m.cfg.Resource.Reaper.Touch(key)
+				}
+			}
+			return existing
+		}
+	}
+
+	h.lastTouch.Store(time.Now().Unix())
+	if m.cfg.Resource.Reaper != nil {
+		m.cfg.Resource.Reaper.Touch(key)
+	}
+	return h
+}
+
+// shouldLogPath applies logging.include and logging.skip as path prefixes.
+// An empty include list means every path is eligible.
+func (m *Manager) shouldLogPath(path string) bool {
+	if len(m.includeLogPrefixes) > 0 {
+		included := false
+		for _, prefix := range m.includeLogPrefixes {
+			if prefix != "" && strings.HasPrefix(path, prefix) {
+				included = true
+				break
+			}
+		}
+		if !included {
+			return false
+		}
+	}
+	for _, prefix := range m.skipLogPrefixes {
+		if prefix != "" && strings.HasPrefix(path, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) wellKnownProcess(w http.ResponseWriter, r *http.Request) bool {

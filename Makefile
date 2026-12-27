@@ -9,11 +9,19 @@ PLAY_PATH ?= /usr/local/bin
 PLAY_OS   ?= linux
 PLAY_ARCH ?= amd64
 
-## UO
-REPO_URL = https://github.com/agberohq/agbero-ui
-TARGET_DIR = internal/operation/admin
-TEMP_DIR = tmp
-MINIFY_BIN := $(shell go env GOPATH)/bin/minify
+# Binary that 'build' writes. GOOS and GOARCH are honoured, so every build, local,
+# release and deploy, goes through that one target.
+OUT ?= $(BUILD_DIR)/$(APP_NAME)
+
+# Admin UI
+UI_DIR = internal/operation/admin
+UI_MIN_DIR = tmp/ui
+UI_OVERLAY = tmp/ui-overlay.json
+# Run by Go from its own cache, like any pinned dependency; nothing is installed.
+# Older versions break the UI by moving a variable's use before its declaration, so
+# test the console in a browser after changing the version.
+MINIFY_VERSION = v2.25.0
+MINIFY = go run github.com/tdewolff/minify/v2/cmd/minify@$(MINIFY_VERSION)
 
 # Git remote for pushing tags
 REMOTE ?= origin
@@ -60,7 +68,7 @@ LDFLAGS := -s -w -X "github.com/agberohq/agbero/internal/core/woos.Version=$(VER
 
 .PHONY: all build clean run install build-all version help \
         deps test test-verbose fmt lint tidy changelog dev update-deps \
-        ensure-clean ensure-release-version tag release play
+        ensure-clean ensure-release-version tag release play minify-ui
 
 all: build
 
@@ -102,13 +110,25 @@ deps:
 	go mod tidy
 	@echo "Dependencies installed"
 
-# Build for current OS with version injection
-build:
+# Build with version injection and a minified admin UI
+build: minify-ui
 	@echo "Building $(APP_NAME) v$(VERSION) (commit: $(COMMIT))..."
-	@mkdir -p $(BUILD_DIR)
-	go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME) $(SRC_DIR)
-	@echo "Done! Binary is in $(BUILD_DIR)/$(APP_NAME)"
-	@$(BUILD_DIR)/$(APP_NAME) --version
+	@mkdir -p $(dir $(OUT))
+	go build -overlay=$(UI_OVERLAY) -ldflags="$(LDFLAGS)" -trimpath -o $(OUT) $(SRC_DIR)
+	@echo "Done! Binary is in $(OUT)"
+	@if [ "$$(go env GOOS)/$$(go env GOARCH)" = "$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)" ]; then $(OUT) --version; fi
+
+# Part of 'build'. The sources in $(UI_DIR) are not modified: minified copies go to
+# $(UI_MIN_DIR) and replace the originals through Go's build overlay. HTML is left
+# alone: minifying it drops attributes the scripts select by, and changes the
+# inline script that the Content-Security-Policy allows by hash.
+# GOOS and GOARCH are cleared because the tool runs on this machine.
+minify-ui:
+	@rm -rf $(UI_MIN_DIR)
+	GOOS= GOARCH= $(MINIFY) --recursive --match='*.js' --match='*.css' -o $(UI_MIN_DIR)/ $(UI_DIR)/
+	@(cd $(UI_MIN_DIR) && find . -type f) | sed 's|^\./||' | awk \
+		'BEGIN { printf "{\"Replace\":{" } { printf "%s\"$(CURDIR)/$(UI_DIR)/%s\":\"$(CURDIR)/$(UI_MIN_DIR)/%s\"", (NR > 1 ? "," : ""), $$0, $$0 } END { print "}}" }' \
+		> $(UI_OVERLAY)
 
 # Install to BINDIR (Autodetected GOPATH or Custom PREFIX)
 install: build
@@ -125,53 +145,30 @@ run:
 # Clean build artifacts
 clean:
 	@echo "Cleaning build artifacts..."
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(UI_MIN_DIR) $(UI_OVERLAY)
 	@echo "Clean complete"
-
-
-# Pull and filter specific assets
-ui:
-	@echo "Fetching raw assets from $(REPO_URL)..."
-	@mkdir -p $(TARGET_DIR) $(TEMP_DIR)
-	git clone --depth 1 $(REPO_URL) $(TEMP_DIR)
-	rsync -avm --delete --include='*/' --include='*.html' --include='*.css' --include='*.js' --exclude='*' $(TEMP_DIR)/ $(TARGET_DIR)/
-	@rm -rf $(TEMP_DIR)
-	@echo "Raw UI assets successfully updated in $(TARGET_DIR)"
-
-ui-build: $(MINIFY_BIN)
-	@echo "Fetching and minifying assets from $(REPO_URL)..."
-	@mkdir -p $(TARGET_DIR) $(TEMP_DIR)
-	git clone --depth 1 $(REPO_URL) $(TEMP_DIR)
-	@echo "Minifying CSS..."
-	@find $(TEMP_DIR) -type f -name "*.css" -exec $(MINIFY_BIN) --type=css -o {} {} \;
-	@echo "Minifying JavaScript..."
-	@find $(TEMP_DIR) -type f -name "*.js" -exec $(MINIFY_BIN) --type=js -o {} {} \;
-	rsync -avm --delete --include='*/' --include='*.html' --include='*.css' --include='*.js' --exclude='*' $(TEMP_DIR)/ $(TARGET_DIR)/
-	@rm -rf $(TEMP_DIR)
-	@echo "Minified UI assets successfully updated in $(TARGET_DIR)"
-
 
 # Cross-compile for release targets. Local sanity check only; CI publishes.
 build-all: clean
 	@echo "Cross-compiling $(APP_NAME) v$(VERSION) for all platforms..."
 
 	@echo "Building for Linux (amd64)..."
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-linux-amd64 $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-linux-amd64
 
 	@echo "Building for Linux (arm64)..."
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-linux-arm64 $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-linux-arm64
 
 	@echo "Building for Windows (amd64)..."
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-windows-amd64.exe $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-windows-amd64.exe
 
 	@echo "Building for Windows (arm64)..."
-	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-windows-arm64.exe $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-windows-arm64.exe
 
 	@echo "Building for macOS (Intel)..."
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-darwin-amd64 $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-darwin-amd64
 
 	@echo "Building for macOS (Apple Silicon)..."
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -trimpath -o $(BUILD_DIR)/$(APP_NAME)-darwin-arm64 $(SRC_DIR)
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(MAKE) --no-print-directory build OUT=$(BUILD_DIR)/$(APP_NAME)-darwin-arm64
 
 	@echo ""
 	@echo "Build complete! Binaries in $(BUILD_DIR)/:"

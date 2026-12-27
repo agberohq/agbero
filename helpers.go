@@ -9,16 +9,20 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
-// sanitizeGlobalConfig returns a redacted deep copy of the global configuration.
-// The implementation lives in the alaye package so the admin API
-// (internal/operation/api) and this package can never drift apart again.
-func sanitizeGlobalConfig(g *alaye.Global) *alaye.Global {
-	return alaye.RedactGlobal(g)
-}
-
-// sanitizeHostConfigs returns redacted deep copies of every host config.
-func sanitizeHostConfigs(hosts map[string]*alaye.Host) map[string]*alaye.Host {
-	return alaye.RedactHosts(hosts)
+// detectFormat reads ?format= or the Accept header to select hcl vs json.
+func detectFormat(r *http.Request) string {
+	if format := r.URL.Query().Get("format"); format != "" {
+		switch strings.ToLower(format) {
+		case "hcl":
+			return "hcl"
+		case "json":
+			return "json"
+		}
+	}
+	if strings.Contains(r.Header.Get("Accept"), "application/hcl") {
+		return "hcl"
+	}
+	return "json"
 }
 
 func readLastLogLines(filename string, n int) ([]string, error) {
@@ -78,18 +82,14 @@ func readLastLogLines(filename string, n int) ([]string, error) {
 	return lines, nil
 }
 
-// detectFormat reads ?format= or the Accept header to select hcl vs json.
-func detectFormat(r *http.Request) string {
-	if format := r.URL.Query().Get("format"); format != "" {
-		switch strings.ToLower(format) {
-		case "hcl":
-			return "hcl"
-		case "json":
-			return "json"
-		}
-	}
-	if strings.Contains(r.Header.Get("Accept"), "application/hcl") {
-		return "hcl"
-	}
-	return "json"
+// sanitizeGlobalConfig returns a redacted deep copy of the global configuration.
+// The implementation lives in the alaye package so the admin API
+// (internal/operation/api) and this package can never drift apart again.
+func sanitizeGlobalConfig(g *alaye.Global) *alaye.Global {
+	return alaye.RedactGlobal(g)
+}
+
+// sanitizeHostConfigs returns redacted deep copies of every host config.
+func sanitizeHostConfigs(hosts map[string]*alaye.Host) map[string]*alaye.Host {
+	return alaye.RedactHosts(hosts)
 }

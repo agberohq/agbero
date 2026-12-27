@@ -11,6 +11,16 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
+func reportAgent(t *testing.T, ctx context.Context, srv *Server, local string) {
+	t.Helper()
+	c := NewClient(ClientConfig{
+		Agent: "alice", Relay: "https://" + srv.Addr(), Enroll: "enroll-secret",
+		Local: local, Insecure: true,
+		Exposes: []alaye.Expose{{ID: "show", Path: true, LocalHost: "show.localhost"}},
+	})
+	go c.Run(ctx)
+}
+
 func startReportRelay(t *testing.T) *Server {
 	t.Helper()
 	srv := NewServer(ServerConfig{
@@ -23,52 +33,6 @@ func startReportRelay(t *testing.T) *Server {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 	return srv
-}
-
-func reportAgent(t *testing.T, ctx context.Context, srv *Server, local string) {
-	t.Helper()
-	c := NewClient(ClientConfig{
-		Agent: "alice", Relay: "https://" + srv.Addr(), Enroll: "enroll-secret",
-		Local: local, Insecure: true,
-		Exposes: []alaye.Expose{{ID: "show", Path: true, LocalHost: "show.localhost"}},
-	})
-	go c.Run(ctx)
-}
-
-// TestSessionReportStable: one agent gives a connected session, a live route
-// and no replacements.
-func TestSessionReportStable(t *testing.T) {
-	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}))
-	defer local.Close()
-	srv := startReportRelay(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	reportAgent(t, ctx, srv, local.URL)
-
-	var report *SessionReport
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r, err := ProbeSession(context.Background(), "https://"+srv.Addr(), "alice", "enroll-secret", "", true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r != nil && r.Connected && len(r.Routes) > 0 {
-			report = r
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no connected session reported: %+v", r)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !report.Routes[0].Live || report.Routes[0].Key != "/show" {
-		t.Fatalf("route not live: %+v", report.Routes)
-	}
-	if n := report.Count("replaced", time.Minute); n != 0 {
-		t.Fatalf("stable agent reported %d replacements", n)
-	}
 }
 
 // TestSessionReportDuplicateAgent: two agents with the same name replace each
@@ -139,5 +103,41 @@ func TestSessionReportProxyError(t *testing.T) {
 	}
 	if ev.Count != 3 {
 		t.Fatalf("expected 3 folded proxy errors, got %d (%+v)", ev.Count, r.History)
+	}
+}
+
+// TestSessionReportStable: one agent gives a connected session, a live route
+// and no replacements.
+func TestSessionReportStable(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer local.Close()
+	srv := startReportRelay(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reportAgent(t, ctx, srv, local.URL)
+
+	var report *SessionReport
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r, err := ProbeSession(context.Background(), "https://"+srv.Addr(), "alice", "enroll-secret", "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r != nil && r.Connected && len(r.Routes) > 0 {
+			report = r
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no connected session reported: %+v", r)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !report.Routes[0].Live || report.Routes[0].Key != "/show" {
+		t.Fatalf("route not live: %+v", report.Routes)
+	}
+	if n := report.Count("replaced", time.Minute); n != 0 {
+		t.Fatalf("stable agent reported %d replacements", n)
 	}
 }

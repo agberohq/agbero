@@ -3,22 +3,23 @@ package lb
 import (
 	"slices"
 
-	"github.com/agberohq/agbero/internal/pkg/raw/asearch"
 	"github.com/cespare/xxhash/v2"
+
+	"github.com/agberohq/agbero/internal/pkg/raw/asearch"
 )
 
 const (
 	emptyRingSize   = 0
+	hashByteShift16 = 16
+	hashByteShift24 = 24
+	hashByteShift8  = 8
 	hashKeyOffset0  = 0xde
 	hashKeyOffset1  = 0xad
 	hashKeyOffset2  = 0xbe
 	hashKeyOffset3  = 0xef
-	hashByteShift8  = 8
-	hashByteShift16 = 16
-	hashByteShift24 = 24
-	sortLess        = -1
-	sortGreater     = 1
 	sortEqual       = 0
+	sortGreater     = 1
+	sortLess        = -1
 )
 
 type Consistent struct {

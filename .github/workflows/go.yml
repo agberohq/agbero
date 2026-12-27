@@ -28,6 +28,9 @@ jobs:
       - name: Build Linux (native)
         run: go build -ldflags="$LDFLAGS" -v ./...
 
+      - name: Build the binary as released
+        run: make build
+
       - name: Build Windows amd64
         run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="$LDFLAGS" -v ./...
 

@@ -5,19 +5,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	coraza "github.com/corazawaf/coraza/v3"
 	txhttp "github.com/corazawaf/coraza/v3/http"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/olekukonko/ll"
-)
 
-// Engine wraps a Coraza WAF instance. A nil Engine is a safe no-op passthrough.
-type Engine struct {
-	waf    coraza.WAF
-	mode   string
-	logger *ll.Logger
-}
+	"github.com/agberohq/agbero/internal/core/alaye"
+)
 
 // Config is used to construct an Engine from global Security.WAF config.
 type Config struct {
@@ -30,6 +24,13 @@ type RouteConfig struct {
 	Global *alaye.WAF
 	Route  *alaye.WAFRoute
 	Logger *ll.Logger
+}
+
+// Engine wraps a Coraza WAF instance. A nil Engine is a safe no-op passthrough.
+type Engine struct {
+	waf    coraza.WAF
+	mode   string
+	logger *ll.Logger
 }
 
 // New builds a WAF Engine from global config.
@@ -97,7 +98,12 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		return next
 	}
 	// Let Coraza natively handle detection/blocking based on SecRuleEngine
-	return txhttp.WrapHandler(e.waf, next)
+	inspected := txhttp.WrapHandler(e.waf, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hw := newHeaderWriter(w)
+		inspected.ServeHTTP(hw, r)
+		hw.finish()
+	})
 }
 
 // buildWAF creates a Coraza WAF from directives and an optional rules directory.

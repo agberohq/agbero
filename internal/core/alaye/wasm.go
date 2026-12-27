@@ -3,9 +3,10 @@ package alaye
 import (
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type Wasm struct {
@@ -14,6 +15,24 @@ type Wasm struct {
 	Config      map[string]string `hcl:"config,attr" json:"config"`
 	MaxBodySize int64             `hcl:"max_body_size,attr" json:"max_body_size"`
 	Access      []string          `hcl:"access,attr" json:"access"`
+}
+
+// HasAccess reports whether the given capability is in the access list.
+func (w *Wasm) HasAccess(capability string) bool {
+	for _, a := range w.Access {
+		if strings.EqualFold(a, capability) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w Wasm) IsZero() bool {
+	return w.Enabled.IsZero() &&
+		w.Module == "" &&
+		len(w.Config) == 0 &&
+		w.MaxBodySize == 0 &&
+		len(w.Access) == 0
 }
 
 // Validate checks that module path is present and access capabilities are known.
@@ -35,22 +54,4 @@ func (w *Wasm) Validate() error {
 		return def.ErrNegativeBodySize
 	}
 	return nil
-}
-
-// HasAccess reports whether the given capability is in the access list.
-func (w *Wasm) HasAccess(capability string) bool {
-	for _, a := range w.Access {
-		if strings.EqualFold(a, capability) {
-			return true
-		}
-	}
-	return false
-}
-
-func (w Wasm) IsZero() bool {
-	return w.Enabled.IsZero() &&
-		w.Module == "" &&
-		len(w.Config) == 0 &&
-		w.MaxBodySize == 0 &&
-		len(w.Access) == 0
 }

@@ -47,12 +47,15 @@ export default async function({ find, on, onUnmount, ready, inject }) {
 
     // Render functions
 
+    // The binary's version; the config's own `version` is its schema version.
+    const _build = () => (store.get('sys.version') || 'v—').replace(/^v(?=\D)/, '');
+
     function renderConfigMetrics(config, uptime) {
         const g = config.global || {}, sys = uptime?.system || {}, hosts = config.hosts || {};
         set('configHttpPort',  g.bind?.http?.[0]?.replace(':', '')  || '80');
         set('configHttpsPort', g.bind?.https?.[0]?.replace(':', '') || '443');
         set('configVersion',   'v' + (g.version || '?'));
-        set('configBuild',     g.build || 'dev');
+        set('configBuild',     _build());
         set('configLogLevel',  (g.logging?.level || 'info').toUpperCase());
         set('configHostCount', fmtNum(Object.keys(hosts).length));
         set('configRouteCount',fmtNum(getRouteCount(hosts)));
@@ -62,13 +65,13 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         set('configPid',       sys.pid || '—');
         set('configStartTime', sys.start_time ? new Date(sys.start_time).toLocaleString() : '—');
         const titleEl = find('#configPageTitle');
-        if (titleEl) titleEl.innerHTML = `Configuration Overview <span style="font-size:14px;color:var(--text-mute);margin-left:10px;">v${g.version || '?'} (${g.build || 'dev'})</span>`;
+        if (titleEl) titleEl.innerHTML = `Configuration Overview <span style="font-size:14px;color:var(--text-mute);margin-left:10px;">v${g.version || '?'} (${_build()})</span>`;
     }
 
     function renderGlobalSettings(g) {
         const el = find('#configGlobalDetails');
         if (!el || !g) return;
-        const trusted = g.security?.trusted_proxies || [];
+        const trusted = g.security?.allow?.proxies || [];
         el.innerHTML = [
             ['Environment',    g.development ? badge('development', 'warning') : badge('production', 'success')],
             ['Admin Email',    g.lets_encrypt?.email || '—'],
@@ -108,8 +111,8 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         const items = [];
         if (sec) {
             items.push(['Security',        isOn(sec.enabled) ? badge('Enabled', 'success') : badge('Disabled', '')]);
-            if (sec.trusted_proxies?.length) {
-                items.push(['Trusted Proxies', sec.trusted_proxies.map(ip => `<code>${ip}</code>`).join(' ')]);
+            if (sec.allow?.proxies?.length) {
+                items.push(['Trusted Proxies', sec.allow.proxies.map(ip => `<code>${ip}</code>`).join(' ')]);
             }
         }
         if (fw) {
@@ -288,7 +291,7 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         if (g.development)                               features.push({ name: 'Dev Mode',          icon: '🔧' });
         if (isOn(g.lets_encrypt?.enabled))               features.push({ name: 'Auto TLS',           icon: '🔐' });
         if (isOn(g.gossip?.enabled))                     features.push({ name: 'Clustering',         icon: '🌐' });
-        if (g.security?.trusted_proxies?.length)         features.push({ name: 'Trusted Proxies',    icon: '🛡️' });
+        if (g.security?.allow?.proxies?.length)         features.push({ name: 'Trusted Proxies',    icon: '🛡️' });
         if (isOn(g.security?.firewall?.enabled))         features.push({ name: 'WAF',                icon: '🔥' });
         if (isOn(g.rateLimits?.enabled))                 features.push({ name: 'Rate Limiting',      icon: '🚦' });
         if (isOn(g.logging?.victoria?.enabled))          features.push({ name: 'Victoria Metrics',   icon: '📈' });

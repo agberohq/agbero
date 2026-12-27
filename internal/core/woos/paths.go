@@ -20,35 +20,6 @@ type RuntimePaths struct {
 	WebDir     expect.Folder `json:"web_dir"`
 }
 
-// GetUserDefaults returns defaults for the current user (~/.config/agbero)
-// It respects the AGBERO_HOME environment variable if set.
-func GetUserDefaults() (RuntimePaths, error) {
-	var baseDir string
-
-	if custom := os.Getenv("AGBERO_HOME"); custom != "" {
-		baseDir = custom
-	} else {
-		configDir, err := os.UserConfigDir()
-		if err != nil {
-			return RuntimePaths{}, err
-		}
-		baseDir = filepath.Join(configDir, def.Name)
-	}
-
-	base := expect.NewFolder(baseDir)
-
-	return RuntimePaths{
-		BaseDir:    base,
-		ConfigFile: base.FilePath(def.DefaultConfigName),
-		HostsDir:   base.Sub(def.HostDir),
-		CertsDir:   base.Sub(def.CertDir),
-		DataDir:    base.Sub(def.DataDir),
-		LogsDir:    base.Sub(def.LogDir),
-		WorkDir:    base.Sub(def.WorkDir),
-		WebDir:     base.Sub("www"),
-	}, nil
-}
-
 // DefaultPaths returns the OS-specific default paths for system-wide installation.
 // It respects the AGBERO_HOME environment variable if set.
 func DefaultPaths() RuntimePaths {
@@ -84,4 +55,33 @@ func DefaultPaths() RuntimePaths {
 		WorkDir:    base.Sub(def.WorkDir),
 		WebDir:     expect.NewFolder(webDir),
 	}
+}
+
+// GetUserDefaults returns defaults for the current user (~/.config/agbero)
+// It respects the AGBERO_HOME environment variable if set.
+func GetUserDefaults() (RuntimePaths, error) {
+	var baseDir string
+
+	if custom := os.Getenv("AGBERO_HOME"); custom != "" {
+		baseDir = custom
+	} else {
+		configDir, err := os.UserConfigDir()
+		if err != nil {
+			return RuntimePaths{}, err
+		}
+		baseDir = filepath.Join(configDir, def.Name)
+	}
+
+	base := expect.NewFolder(baseDir)
+
+	return RuntimePaths{
+		BaseDir:    base,
+		ConfigFile: base.FilePath(def.DefaultConfigName),
+		HostsDir:   base.Sub(def.HostDir),
+		CertsDir:   base.Sub(def.CertDir),
+		DataDir:    base.Sub(def.DataDir),
+		LogsDir:    base.Sub(def.LogDir),
+		WorkDir:    base.Sub(def.WorkDir),
+		WebDir:     base.Sub("www"),
+	}, nil
 }

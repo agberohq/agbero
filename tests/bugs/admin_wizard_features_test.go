@@ -240,6 +240,117 @@ route "/admin" {
 }
 `
 
+// wizardServerlessHCL covers the serverless additions: artifact root, git source
+// with auth, and the route-level env map (previously builder-only, no UI).
+const wizardServerlessRootHCL = `domains = ["sl.example"]
+
+route "/fn" {
+  serverless {
+    root = "/var/lib/agbero/apps/fn"
+    git {
+      enabled  = "on"
+      url      = "https://github.com/org/repo.git"
+      id       = "fn"
+      branch   = "main"
+      interval = "5m"
+
+      auth {
+        type = "basic"
+        username = "git"
+        password = "s3cret"
+      }
+    }
+
+    work "render" {
+      enabled  = "on"
+      command  = ["node", "index.js"]
+      landlock = "on"
+    }
+  }
+  env = { "NODE_ENV" = "production", "API_URL" = "https://api.internal,with,commas" }
+}
+`
+
+// errDirWithPages creates the error-page files the fixtures reference.
+// Route.Validate stats every configured page.
+func errDirWithPages(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"404.html", "503.html", "error.html"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("<html></html>"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+// TestADMIN_WizardFeatureHCLRoundTrips parses the renderer's output, so the HCL
+// preview/fallback path stays in sync with the JSON path.
+func TestADMIN_WizardFeatureHCLRoundTrips(t *testing.T) {
+	dir := errDirWithPages(t)
+	body := strings.ReplaceAll(wizardFeatureHCL, "@ERRDIR@", dir)
+
+	path := filepath.Join(t.TempDir(), "app.example.com.hcl")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write temp hcl: %v", err)
+	}
+	host, err := parser.ParseHostConfig(path)
+	if err != nil {
+		t.Fatalf("client-rendered HCL does not parse: %v", err)
+	}
+	if len(host.Routes) != 2 {
+		t.Fatalf("decoded %d routes, want 2", len(host.Routes))
+	}
+
+	api := host.Routes[0]
+	if api.Backends.Via != "tor" || !api.Backends.Idempotent {
+		t.Errorf("backend via/idempotent lost in HCL: %+v", api.Backends)
+	}
+	if len(api.Backends.Servers) != 2 || api.Backends.Servers[0].MaxConnections != 128 {
+		t.Errorf("server max_connections lost in HCL: %+v", api.Backends.Servers)
+	}
+	if api.JWTAuth.Audience != "app-api" || api.JWTAuth.ClaimMap["email"] != "X-User-Email" {
+		t.Errorf("jwt_auth audience/claims lost in HCL: %+v", api.JWTAuth)
+	}
+	if api.Cache.Redis == nil || api.Cache.Redis.Host != "redis.internal" {
+		t.Errorf("cache redis block lost in HCL: %+v", api.Cache)
+	}
+	if !api.Cache.TTLPolicy.Enabled.Active() || len(api.Cache.TTLPolicy.KeyScope) != 2 {
+		t.Errorf("cache policy block lost in HCL: %+v", api.Cache.TTLPolicy)
+	}
+	if api.CORS.MaxAge != 600 || len(api.CORS.ExposedHeaders) != 1 {
+		t.Errorf("cors max_age/exposed_headers lost in HCL: %+v", api.CORS)
+	}
+	if api.Compression.Type != "brotli" || api.Compression.Level != 5 {
+		t.Errorf("compression lost in HCL: %+v", api.Compression)
+	}
+	if api.RateLimit.UsePolicy != "api-default" {
+		t.Errorf("rate_limit.use_policy lost in HCL: %+v", api.RateLimit)
+	}
+
+	adm := host.Routes[1]
+	if adm.Backends.Tunnel == "" {
+		t.Errorf("backend tunnel lost in HCL: %+v", adm.Backends)
+	}
+	if len(adm.Firewall.ApplyRules) != 2 || !adm.Firewall.IgnoreGlobal {
+		t.Errorf("firewall apply_rules/ignore_global lost in HCL: %+v", adm.Firewall)
+	}
+	if adm.WAF.Mode != "active" || len(adm.WAF.Directives) != 1 {
+		t.Errorf("waf block lost in HCL: %+v", adm.WAF)
+	}
+	if len(adm.ErrorPages.Pages) != 2 || adm.ErrorPages.Pages["404"] == "" {
+		t.Errorf("error_pages lost in HCL: %+v", adm.ErrorPages)
+	}
+	if !adm.ForwardAuth.AllowPrivate || adm.ForwardAuth.Timeout.Seconds() != 5 {
+		t.Errorf("forward_auth options lost in HCL: %+v", adm.ForwardAuth)
+	}
+
+	woos.DefaultHost(host)
+	if err := host.Validate(); err != nil {
+		t.Fatalf("HCL-rendered host does not validate: %v", err)
+	}
+}
+
 // TestADMIN_WizardFeaturePayloadConformsToSchema holds the wizard's JSON output to
 // the alaye schema, including the features that had no UI before this pass.
 func TestADMIN_WizardFeaturePayloadConformsToSchema(t *testing.T) {
@@ -325,117 +436,6 @@ func TestADMIN_WizardFeaturePayloadConformsToSchema(t *testing.T) {
 		t.Fatalf("wizard feature payload does not validate: %v", err)
 	}
 }
-
-// errDirWithPages creates the error-page files the fixtures reference.
-// Route.Validate stats every configured page.
-func errDirWithPages(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	for _, name := range []string{"404.html", "503.html", "error.html"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("<html></html>"), 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	return dir
-}
-
-// TestADMIN_WizardFeatureHCLRoundTrips parses the renderer's output, so the HCL
-// preview/fallback path stays in sync with the JSON path.
-func TestADMIN_WizardFeatureHCLRoundTrips(t *testing.T) {
-	dir := errDirWithPages(t)
-	body := strings.ReplaceAll(wizardFeatureHCL, "@ERRDIR@", dir)
-
-	path := filepath.Join(t.TempDir(), "app.example.com.hcl")
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatalf("write temp hcl: %v", err)
-	}
-	host, err := parser.ParseHostConfig(path)
-	if err != nil {
-		t.Fatalf("client-rendered HCL does not parse: %v", err)
-	}
-	if len(host.Routes) != 2 {
-		t.Fatalf("decoded %d routes, want 2", len(host.Routes))
-	}
-
-	api := host.Routes[0]
-	if api.Backends.Via != "tor" || !api.Backends.Idempotent {
-		t.Errorf("backend via/idempotent lost in HCL: %+v", api.Backends)
-	}
-	if len(api.Backends.Servers) != 2 || api.Backends.Servers[0].MaxConnections != 128 {
-		t.Errorf("server max_connections lost in HCL: %+v", api.Backends.Servers)
-	}
-	if api.JWTAuth.Audience != "app-api" || api.JWTAuth.ClaimMap["email"] != "X-User-Email" {
-		t.Errorf("jwt_auth audience/claims lost in HCL: %+v", api.JWTAuth)
-	}
-	if api.Cache.Redis == nil || api.Cache.Redis.Host != "redis.internal" {
-		t.Errorf("cache redis block lost in HCL: %+v", api.Cache)
-	}
-	if !api.Cache.TTLPolicy.Enabled.Active() || len(api.Cache.TTLPolicy.KeyScope) != 2 {
-		t.Errorf("cache policy block lost in HCL: %+v", api.Cache.TTLPolicy)
-	}
-	if api.CORS.MaxAge != 600 || len(api.CORS.ExposedHeaders) != 1 {
-		t.Errorf("cors max_age/exposed_headers lost in HCL: %+v", api.CORS)
-	}
-	if api.Compression.Type != "brotli" || api.Compression.Level != 5 {
-		t.Errorf("compression lost in HCL: %+v", api.Compression)
-	}
-	if api.RateLimit.UsePolicy != "api-default" {
-		t.Errorf("rate_limit.use_policy lost in HCL: %+v", api.RateLimit)
-	}
-
-	adm := host.Routes[1]
-	if adm.Backends.Tunnel == "" {
-		t.Errorf("backend tunnel lost in HCL: %+v", adm.Backends)
-	}
-	if len(adm.Firewall.ApplyRules) != 2 || !adm.Firewall.IgnoreGlobal {
-		t.Errorf("firewall apply_rules/ignore_global lost in HCL: %+v", adm.Firewall)
-	}
-	if adm.WAF.Mode != "active" || len(adm.WAF.Directives) != 1 {
-		t.Errorf("waf block lost in HCL: %+v", adm.WAF)
-	}
-	if len(adm.ErrorPages.Pages) != 2 || adm.ErrorPages.Pages["404"] == "" {
-		t.Errorf("error_pages lost in HCL: %+v", adm.ErrorPages)
-	}
-	if !adm.ForwardAuth.AllowPrivate || adm.ForwardAuth.Timeout.Seconds() != 5 {
-		t.Errorf("forward_auth options lost in HCL: %+v", adm.ForwardAuth)
-	}
-
-	woos.DefaultHost(host)
-	if err := host.Validate(); err != nil {
-		t.Fatalf("HCL-rendered host does not validate: %v", err)
-	}
-}
-
-// wizardServerlessHCL covers the serverless additions: artifact root, git source
-// with auth, and the route-level env map (previously builder-only, no UI).
-const wizardServerlessRootHCL = `domains = ["sl.example"]
-
-route "/fn" {
-  serverless {
-    root = "/var/lib/agbero/apps/fn"
-    git {
-      enabled  = "on"
-      url      = "https://github.com/org/repo.git"
-      id       = "fn"
-      branch   = "main"
-      interval = "5m"
-
-      auth {
-        type = "basic"
-        username = "git"
-        password = "s3cret"
-      }
-    }
-
-    work "render" {
-      enabled  = "on"
-      command  = ["node", "index.js"]
-      landlock = "on"
-    }
-  }
-  env = { "NODE_ENV" = "production", "API_URL" = "https://api.internal,with,commas" }
-}
-`
 
 // TestADMIN_WizardHCLServerlessRootGitEnv guards the serverless root/git-auth and
 // route env additions, including that an attribute *after* a block still parses.

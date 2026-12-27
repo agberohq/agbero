@@ -12,6 +12,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+var _ = fmt.Sprintf
+
 type sample struct {
 	Timestamp int64   `json:"ts"`
 	Requests  float64 `json:"requests_sec"`
@@ -19,15 +21,15 @@ type sample struct {
 	Errors    float64 `json:"error_rate"`
 }
 
-func benchSample(i int) []byte {
-	b, _ := json.Marshal(sample{Timestamp: time.Now().Unix() + int64(i), Requests: float64(i), P99: 1.2, Errors: 0.1})
-	return b
-}
-
 func benchKey(i int) []byte {
 	k := make([]byte, 8)
 	binary.BigEndian.PutUint64(k, uint64(i))
 	return k
+}
+
+func benchSample(i int) []byte {
+	b, _ := json.Marshal(sample{Timestamp: time.Now().Unix() + int64(i), Requests: float64(i), P99: 1.2, Errors: 0.1})
+	return b
 }
 
 func BenchmarkBoltPut(b *testing.B) {
@@ -47,30 +49,6 @@ func BenchmarkBoltPut(b *testing.B) {
 		if err := db.Update(func(tx *bolt.Tx) error { return tx.Bucket([]byte("s")).Put(benchKey(i), val) }); err != nil {
 			b.Fatal(err)
 		}
-	}
-}
-
-func BenchmarkOshodiPut(b *testing.B) {
-	dir := b.TempDir()
-	db, err := oshodi.Open(filepath.Join(dir, "o.db"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
-	bucket, err := db.Bucket("s")
-	if err != nil {
-		b.Fatal(err)
-	}
-	val := benchSample(1)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := bucket.Set(benchKey(i), val); err != nil {
-			b.Fatal(err)
-		}
-	}
-	if err := db.Flush(); err != nil {
-		b.Fatal(err)
 	}
 }
 
@@ -102,6 +80,30 @@ func BenchmarkBoltScan(b *testing.B) {
 	}
 }
 
+func BenchmarkOshodiPut(b *testing.B) {
+	dir := b.TempDir()
+	db, err := oshodi.Open(filepath.Join(dir, "o.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	bucket, err := db.Bucket("s")
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := benchSample(1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := bucket.Set(benchKey(i), val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := db.Flush(); err != nil {
+		b.Fatal(err)
+	}
+}
+
 func BenchmarkOshodiScan(b *testing.B) {
 	dir := b.TempDir()
 	db, err := oshodi.Open(filepath.Join(dir, "o.db"))
@@ -123,5 +125,3 @@ func BenchmarkOshodiScan(b *testing.B) {
 		_ = bk.Scan(func(k, v []byte) bool { return true })
 	}
 }
-
-var _ = fmt.Sprintf

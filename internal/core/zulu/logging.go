@@ -9,13 +9,14 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/jack"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/ll/l3rd/victoria"
 	"github.com/olekukonko/ll/lh"
 	"github.com/olekukonko/ll/lx"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 func Logging(cfg *alaye.Logging, devMode bool, sm *jack.Shutdown) (*ll.Logger, error) {
@@ -117,21 +118,22 @@ func Logging(cfg *alaye.Logging, devMode bool, sm *jack.Shutdown) (*ll.Logger, e
 	}
 	_ = sm.Register(final)
 	l := ll.New(def.Name, ll.WithHandler(final), ll.WithFatalExits(true))
-
+	threshold := lx.LevelInfo
 	switch cfg.Level {
 	case def.LogLevelDebug:
-		l.Level(lx.LevelDebug)
+		threshold = lx.LevelDebug
 	case def.LogLevelWarn:
-		l.Level(lx.LevelWarn)
+		threshold = lx.LevelWarn
 	case def.LogLevelError:
-		l.Level(lx.LevelError)
-	default:
-		l.Level(lx.LevelInfo)
+		threshold = lx.LevelError
 	}
-
 	if devMode {
-		l.Level(lx.LevelDebug)
+		threshold = lx.LevelDebug
 	}
+	// Logger.Level compares level numbers, where Warn, Error and Fatal rank above
+	// Info, so a threshold of Info would drop them. A namespace level compares by
+	// severity and also covers every logger made with Namespace.
+	l.Level(lx.LevelDebug).NamespaceLevel("", threshold)
 
 	return l.Enable(), nil
 }

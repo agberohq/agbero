@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/zulu"
 )
 
 var ipMgr = zulu.NewIP()

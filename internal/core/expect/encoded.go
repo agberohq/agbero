@@ -8,6 +8,21 @@ import (
 	"strings"
 )
 
+const (
+	encodedPrefixB64    = "b64:"
+	encodedPrefixBase64 = "base64:"
+	encodedPrefixHex    = "hex:"
+)
+
+var (
+	_ encoding.TextMarshaler   = Encoded(nil)
+	_ encoding.TextUnmarshaler = (*Encoded)(nil)
+	_ json.Marshaler           = Encoded(nil)
+	_ json.Unmarshaler         = (*Encoded)(nil)
+	_ fmt.Stringer             = Encoded(nil)
+	_ fmt.GoStringer           = Encoded(nil)
+)
+
 // Encoded is a byte slice that can be expressed in HCL/JSON config using
 // human-friendly prefixed strings. It solves the problem that HCL does not
 // support \xNN hex byte escapes, which are commonly needed for binary protocol
@@ -24,20 +39,65 @@ import (
 // Both b64: and base64: are accepted on input for consistency with expect.Value.
 type Encoded []byte
 
-var (
-	_ encoding.TextMarshaler   = Encoded(nil)
-	_ encoding.TextUnmarshaler = (*Encoded)(nil)
-	_ json.Marshaler           = Encoded(nil)
-	_ json.Unmarshaler         = (*Encoded)(nil)
-	_ fmt.Stringer             = Encoded(nil)
-	_ fmt.GoStringer           = Encoded(nil)
-)
+// Bytes returns the raw byte slice.
+func (e Encoded) Bytes() []byte { return []byte(e) }
 
-const (
-	encodedPrefixHex    = "hex:"
-	encodedPrefixBase64 = "base64:"
-	encodedPrefixB64    = "b64:"
-)
+// Empty reports whether the encoded value holds no bytes.
+func (e Encoded) Empty() bool { return len(e) == 0 }
+
+func (e Encoded) Get() string {
+	return string(e)
+}
+
+// GoString returns the Go syntax representation.
+func (e Encoded) GoString() string {
+	return fmt.Sprintf("expect.Encoded(%#v)", []byte(e))
+}
+
+// Hex returns the bytes as a lowercase hex string (without prefix).
+func (e Encoded) Hex() string { return hex.EncodeToString(e) }
+
+// MarshalJSON emits a hex: prefixed JSON string, consistent with MarshalText.
+func (e Encoded) MarshalJSON() ([]byte, error) {
+	text, err := e.MarshalText()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(string(text))
+}
+
+// MarshalText encodes the bytes as a hex: prefixed string.
+// This keeps round-trips through the HCL encoder stable and human-readable.
+func (e Encoded) MarshalText() ([]byte, error) {
+	if len(e) == 0 {
+		return []byte{}, nil
+	}
+	return []byte(encodedPrefixHex + hex.EncodeToString(e)), nil
+}
+
+func (e Encoded) NotEmpty() bool { return !e.Empty() }
+
+// String returns a human-readable representation.
+// If the bytes are printable ASCII it returns the string as-is,
+// otherwise it returns the hex: prefixed form.
+func (e Encoded) String() string {
+	if len(e) == 0 {
+		return ""
+	}
+	if isPrintableASCII(e) {
+		return string(e)
+	}
+	return encodedPrefixHex + hex.EncodeToString(e)
+}
+
+// UnmarshalJSON accepts the same prefixed formats as UnmarshalText.
+func (e *Encoded) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("encoded: expected JSON string: %w", err)
+	}
+	return e.UnmarshalText([]byte(s))
+}
 
 // UnmarshalText decodes a config string into raw bytes.
 // Called automatically by the HCL and JSON decoders.
@@ -75,65 +135,18 @@ func (e *Encoded) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// MarshalText encodes the bytes as a hex: prefixed string.
-// This keeps round-trips through the HCL encoder stable and human-readable.
-func (e Encoded) MarshalText() ([]byte, error) {
-	if len(e) == 0 {
-		return []byte{}, nil
-	}
-	return []byte(encodedPrefixHex + hex.EncodeToString(e)), nil
-}
-
-// MarshalJSON emits a hex: prefixed JSON string, consistent with MarshalText.
-func (e Encoded) MarshalJSON() ([]byte, error) {
-	text, err := e.MarshalText()
+// EncodedBase64 constructs an Encoded value from a base64 string.
+// Panics on invalid input — intended for use in tests and compile-time literals.
+func EncodedBase64(s string) Encoded {
+	b, err := decodeBase64Bytes(s)
 	if err != nil {
-		return nil, err
+		panic(fmt.Sprintf("expect.EncodedBase64: invalid base64 %q: %v", s, err))
 	}
-	return json.Marshal(string(text))
+	return Encoded(b)
 }
 
-// UnmarshalJSON accepts the same prefixed formats as UnmarshalText.
-func (e *Encoded) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return fmt.Errorf("encoded: expected JSON string: %w", err)
-	}
-	return e.UnmarshalText([]byte(s))
-}
-
-// Bytes returns the raw byte slice.
-func (e Encoded) Bytes() []byte { return []byte(e) }
-
-// Empty reports whether the encoded value holds no bytes.
-func (e Encoded) Empty() bool { return len(e) == 0 }
-
-func (e Encoded) NotEmpty() bool { return !e.Empty() }
-
-// Hex returns the bytes as a lowercase hex string (without prefix).
-func (e Encoded) Hex() string { return hex.EncodeToString(e) }
-
-// String returns a human-readable representation.
-// If the bytes are printable ASCII it returns the string as-is,
-// otherwise it returns the hex: prefixed form.
-func (e Encoded) String() string {
-	if len(e) == 0 {
-		return ""
-	}
-	if isPrintableASCII(e) {
-		return string(e)
-	}
-	return encodedPrefixHex + hex.EncodeToString(e)
-}
-
-func (e Encoded) Get() string {
-	return string(e)
-}
-
-// GoString returns the Go syntax representation.
-func (e Encoded) GoString() string {
-	return fmt.Sprintf("expect.Encoded(%#v)", []byte(e))
-}
+// EncodedBytes constructs an Encoded value from a raw byte slice.
+func EncodedBytes(b []byte) Encoded { return Encoded(b) }
 
 // EncodedHex constructs an Encoded value from a hex string.
 // Panics on invalid input — intended for use in tests and compile-time literals.
@@ -145,18 +158,5 @@ func EncodedHex(s string) Encoded {
 	return Encoded(b)
 }
 
-// EncodedBase64 constructs an Encoded value from a base64 string.
-// Panics on invalid input — intended for use in tests and compile-time literals.
-func EncodedBase64(s string) Encoded {
-	b, err := decodeBase64Bytes(s)
-	if err != nil {
-		panic(fmt.Sprintf("expect.EncodedBase64: invalid base64 %q: %v", s, err))
-	}
-	return Encoded(b)
-}
-
 // EncodedString constructs an Encoded value from a plain string.
 func EncodedString(s string) Encoded { return Encoded(s) }
-
-// EncodedBytes constructs an Encoded value from a raw byte slice.
-func EncodedBytes(b []byte) Encoded { return Encoded(b) }

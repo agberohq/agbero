@@ -20,6 +20,12 @@ import (
 	"github.com/agberohq/agbero/internal/core/woos"
 )
 
+// sha256HexBytes returns the hex SHA-256 of b.
+func sha256HexBytes(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
 // writeTarGz creates a .tar.gz archive at dst containing the agbero binary
 // with the given content. Used to mock GitHub release assets in update tests.
 func writeTarGz(t *testing.T, dst string, content []byte) {
@@ -53,59 +59,6 @@ func writeTarGz(t *testing.T, dst string, content []byte) {
 	gw.Close()
 }
 
-// sha256HexBytes returns the hex SHA-256 of b.
-func sha256HexBytes(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
-}
-
-// rejectInsecureURL
-
-func TestRejectInsecureURL_https(t *testing.T) {
-	if err := rejectInsecureURL("https://github.com/agberohq/agbero/releases/download/v1.0.0/agbero.tar.gz"); err != nil {
-		t.Errorf("HTTPS URL must be accepted: %v", err)
-	}
-}
-
-func TestRejectInsecureURL_http(t *testing.T) {
-	if err := rejectInsecureURL("http://evil.example.com/agbero"); err == nil {
-		t.Error("HTTP URL must be rejected")
-	}
-}
-
-func TestRejectInsecureURL_noScheme(t *testing.T) {
-	if err := rejectInsecureURL("evil.example.com/agbero"); err == nil {
-		t.Error("URL without scheme must be rejected")
-	}
-}
-
-// parseChecksumFile
-
-func TestParseChecksumFile_found(t *testing.T) {
-	data := []byte("abc123  agbero_1.0.0_linux_amd64.tar.gz\ndef456  agbero_1.0.0_darwin_arm64.tar.gz\n")
-	hash, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz")
-	if err != nil {
-		t.Fatalf("expected match: %v", err)
-	}
-	if hash != "abc123" {
-		t.Errorf("wrong hash: %q", hash)
-	}
-}
-
-func TestParseChecksumFile_notFound(t *testing.T) {
-	data := []byte("abc123  other_binary.tar.gz\n")
-	if _, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz"); err == nil {
-		t.Error("missing asset must return error")
-	}
-}
-
-func TestParseChecksumFile_caseInsensitive(t *testing.T) {
-	data := []byte("abc123  AGBERO_1.0.0_LINUX_AMD64.TAR.GZ\n")
-	if _, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz"); err != nil {
-		t.Errorf("lookup must be case-insensitive: %v", err)
-	}
-}
-
 // Update — asset naming
 
 func TestBuildAssetName(t *testing.T) {
@@ -130,6 +83,36 @@ func TestBuildChecksumName(t *testing.T) {
 	}
 }
 
+// extractBinaryFromTarGz
+
+func TestExtractBinaryFromTarGz(t *testing.T) {
+	tmpDir := t.TempDir()
+	want := []byte("binary payload")
+	tarPath := filepath.Join(tmpDir, "test.tar.gz")
+	writeTarGz(t, tarPath, want)
+
+	src, err := os.Open(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	dst, err := os.CreateTemp(tmpDir, "extracted_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	if err := extractBinaryFromTarGz(src, dst); err != nil {
+		t.Fatalf("extract failed: %v", err)
+	}
+	_, _ = dst.Seek(0, 0)
+	got, _ := io.ReadAll(dst)
+	if string(got) != string(want) {
+		t.Errorf("extracted content: got %q want %q", got, want)
+	}
+}
+
 func TestFindAsset_caseInsensitive(t *testing.T) {
 	sys := newTestSystem(t)
 	assets := []githubAsset{
@@ -137,6 +120,53 @@ func TestFindAsset_caseInsensitive(t *testing.T) {
 	}
 	if got := sys.findAsset(assets, "agbero_1.0.0_linux_amd64.tar.gz"); got == nil {
 		t.Error("findAsset must be case-insensitive")
+	}
+}
+
+func TestParseChecksumFile_caseInsensitive(t *testing.T) {
+	data := []byte("abc123  AGBERO_1.0.0_LINUX_AMD64.TAR.GZ\n")
+	if _, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz"); err != nil {
+		t.Errorf("lookup must be case-insensitive: %v", err)
+	}
+}
+
+// parseChecksumFile
+
+func TestParseChecksumFile_found(t *testing.T) {
+	data := []byte("abc123  agbero_1.0.0_linux_amd64.tar.gz\ndef456  agbero_1.0.0_darwin_arm64.tar.gz\n")
+	hash, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz")
+	if err != nil {
+		t.Fatalf("expected match: %v", err)
+	}
+	if hash != "abc123" {
+		t.Errorf("wrong hash: %q", hash)
+	}
+}
+
+func TestParseChecksumFile_notFound(t *testing.T) {
+	data := []byte("abc123  other_binary.tar.gz\n")
+	if _, err := parseChecksumFile(data, "agbero_1.0.0_linux_amd64.tar.gz"); err == nil {
+		t.Error("missing asset must return error")
+	}
+}
+
+func TestRejectInsecureURL_http(t *testing.T) {
+	if err := rejectInsecureURL("http://evil.example.com/agbero"); err == nil {
+		t.Error("HTTP URL must be rejected")
+	}
+}
+
+// rejectInsecureURL
+
+func TestRejectInsecureURL_https(t *testing.T) {
+	if err := rejectInsecureURL("https://github.com/agberohq/agbero/releases/download/v1.0.0/agbero.tar.gz"); err != nil {
+		t.Errorf("HTTPS URL must be accepted: %v", err)
+	}
+}
+
+func TestRejectInsecureURL_noScheme(t *testing.T) {
+	if err := rejectInsecureURL("evil.example.com/agbero"); err == nil {
+		t.Error("URL without scheme must be rejected")
 	}
 }
 
@@ -274,35 +304,5 @@ func TestUpdate_ValidChecksum_Applies(t *testing.T) {
 	}
 	if !applied {
 		t.Error("selfupdate.Apply must be called when checksum matches")
-	}
-}
-
-// extractBinaryFromTarGz
-
-func TestExtractBinaryFromTarGz(t *testing.T) {
-	tmpDir := t.TempDir()
-	want := []byte("binary payload")
-	tarPath := filepath.Join(tmpDir, "test.tar.gz")
-	writeTarGz(t, tarPath, want)
-
-	src, err := os.Open(tarPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
-
-	dst, err := os.CreateTemp(tmpDir, "extracted_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dst.Close()
-
-	if err := extractBinaryFromTarGz(src, dst); err != nil {
-		t.Fatalf("extract failed: %v", err)
-	}
-	_, _ = dst.Seek(0, 0)
-	got, _ := io.ReadAll(dst)
-	if string(got) != string(want) {
-		t.Errorf("extracted content: got %q want %q", got, want)
 	}
 }

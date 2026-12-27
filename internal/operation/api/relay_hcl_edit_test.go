@@ -26,26 +26,6 @@ route "/" {
 }
 `
 
-func TestMutateRelayAgentKeepsCommentsAndSecret(t *testing.T) {
-	relay := "https://relay2.example.com:8443"
-	empty := ""
-	insecure := true
-	out, err := mutateRelayAgent([]byte(relayHostHCL), relayAgentBody{Name: "alice", Relay: &relay, Enroll: &empty, LocalInsecure: &insecure})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(out)
-	for _, want := range []string{"# the agent that publishes the docs", "# keep me", `relay2.example.com`, "local_insecure = true"} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("missing %q in:\n%s", want, s)
-		}
-	}
-	// hclwrite aligns attributes, so assert the key and value, not spacing.
-	if !regexp.MustCompile(`enroll\s*=\s*"ss://tunnel/relay"`).MatchString(s) {
-		t.Fatalf("enroll secret was not preserved in:\n%s", s)
-	}
-}
-
 func TestMutateRelayAgentCreateRenameDelete(t *testing.T) {
 	relay := "https://r.example.com"
 	out, err := mutateRelayAgent([]byte(relayHostHCL), relayAgentBody{Name: "bob", Relay: &relay})
@@ -64,6 +44,26 @@ func TestMutateRelayAgentCreateRenameDelete(t *testing.T) {
 	out, err = mutateRelayAgent(out, relayAgentBody{Name: "carol", Delete: true})
 	if err != nil || strings.Contains(string(out), `agent "carol"`) {
 		t.Fatalf("delete: %v\n%s", err, out)
+	}
+}
+
+func TestMutateRelayAgentKeepsCommentsAndSecret(t *testing.T) {
+	relay := "https://relay2.example.com:8443"
+	empty := ""
+	insecure := true
+	out, err := mutateRelayAgent([]byte(relayHostHCL), relayAgentBody{Name: "alice", Relay: &relay, Enroll: &empty, LocalInsecure: &insecure})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	for _, want := range []string{"# the agent that publishes the docs", "# keep me", `relay2.example.com`, "local_insecure = true"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q in:\n%s", want, s)
+		}
+	}
+	// hclwrite aligns attributes, so assert the key and value, not spacing.
+	if !regexp.MustCompile(`enroll\s*=\s*"ss://tunnel/relay"`).MatchString(s) {
+		t.Fatalf("enroll secret was not preserved in:\n%s", s)
 	}
 }
 

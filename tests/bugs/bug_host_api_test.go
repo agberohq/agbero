@@ -10,11 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/operation/api"
-	"github.com/go-chi/chi/v5"
 )
 
 // newHostAPI mounts the real admin host API (internal/operation/api) on an
@@ -67,58 +68,6 @@ func TestBUG_HostCreateHCLWritesOutsideHostsDir(t *testing.T) {
 			escaped, rr.Code)
 	}
 	t.Logf("request returned %d, body=%q", rr.Code, strings.TrimSpace(rr.Body.String()))
-}
-
-// Finding: sanitizeHostConfigs mutates live state —
-// it does a SHALLOW `clone := *v` and then writes `route.BasicAuth.Users = nil`
-// through the shared Routes backing array, while discovery.LoadAll() hands out
-// pointers to the live (post-rebuild) host configs used by routing.
-func TestBUG_HostListWipesLiveBasicAuthUsers(t *testing.T) {
-	router, hm, hostsDir := newHostAPI(t)
-
-	const bcryptHash = "$2y$10$abcdefghijklmnopqrstuv"
-	hm.Set("auth.example", &alaye.Host{
-		Domains: []string{"auth.example"},
-		Routes: []alaye.Route{{
-			Enabled: expect.Active,
-			Path:    "/",
-			Web:     alaye.Web{Enabled: expect.Active, Root: alaye.WebRoot("/tmp")},
-			BasicAuth: alaye.BasicAuth{
-				Enabled: expect.Active,
-				Users:   []string{"admin:" + bcryptHash},
-				Realm:   "Admin Area",
-			},
-		}},
-	})
-
-	rr := httptest.NewRecorder()
-	router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/discovery/", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("setup: list returned %d: %s", rr.Code, rr.Body.String())
-	}
-
-	live := hm.Get("auth.example")
-	if live == nil || len(live.Routes) == 0 {
-		t.Fatalf("setup: host not registered")
-	}
-	if len(live.Routes[0].BasicAuth.Users) == 0 {
-		t.Errorf("BUG CONFIRMED: a read-only GET /discovery/ erased basic_auth.users from the "+
-			"LIVE route config (users=%v). The sanitizer writes through the shared Routes "+
-			"slice handed out by discovery.LoadAll(). The next route build for this host will "+
-			"reject every request, and Host.Save() will persist the loss to disk.",
-			live.Routes[0].BasicAuth.Users)
-	}
-
-	// Demonstrate the persistence half of the same defect.
-	if err := hm.Save("auth.example"); err != nil {
-		t.Logf("note: Save returned %v", err)
-	} else if raw, err := os.ReadFile(filepath.Join(hostsDir, "auth.example.hcl")); err == nil {
-		if !strings.Contains(string(raw), bcryptHash) {
-			t.Errorf("BUG CONFIRMED: Host.Save() persisted the mutated in-memory config — the "+
-				"written host file no longer contains the basic-auth hash (%d bytes written).",
-				len(raw))
-		}
-	}
 }
 
 // Finding: incomplete redaction — internal/operation/api/host.go:553 only nils
@@ -181,6 +130,58 @@ func TestBUG_HostListLeaksRouteSecrets(t *testing.T) {
 			t.Errorf("BUG CONFIRMED: GET /discovery/ returned %q in its JSON response. "+
 				"sanitizeRouteConfig (operation/api/host.go:553) only clears "+
 				"BasicAuth.Users.", secret)
+		}
+	}
+}
+
+// Finding: sanitizeHostConfigs mutates live state —
+// it does a SHALLOW `clone := *v` and then writes `route.BasicAuth.Users = nil`
+// through the shared Routes backing array, while discovery.LoadAll() hands out
+// pointers to the live (post-rebuild) host configs used by routing.
+func TestBUG_HostListWipesLiveBasicAuthUsers(t *testing.T) {
+	router, hm, hostsDir := newHostAPI(t)
+
+	const bcryptHash = "$2y$10$abcdefghijklmnopqrstuv"
+	hm.Set("auth.example", &alaye.Host{
+		Domains: []string{"auth.example"},
+		Routes: []alaye.Route{{
+			Enabled: expect.Active,
+			Path:    "/",
+			Web:     alaye.Web{Enabled: expect.Active, Root: alaye.WebRoot("/tmp")},
+			BasicAuth: alaye.BasicAuth{
+				Enabled: expect.Active,
+				Users:   []string{"admin:" + bcryptHash},
+				Realm:   "Admin Area",
+			},
+		}},
+	})
+
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/discovery/", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("setup: list returned %d: %s", rr.Code, rr.Body.String())
+	}
+
+	live := hm.Get("auth.example")
+	if live == nil || len(live.Routes) == 0 {
+		t.Fatalf("setup: host not registered")
+	}
+	if len(live.Routes[0].BasicAuth.Users) == 0 {
+		t.Errorf("BUG CONFIRMED: a read-only GET /discovery/ erased basic_auth.users from the "+
+			"LIVE route config (users=%v). The sanitizer writes through the shared Routes "+
+			"slice handed out by discovery.LoadAll(). The next route build for this host will "+
+			"reject every request, and Host.Save() will persist the loss to disk.",
+			live.Routes[0].BasicAuth.Users)
+	}
+
+	// Demonstrate the persistence half of the same defect.
+	if err := hm.Save("auth.example"); err != nil {
+		t.Logf("note: Save returned %v", err)
+	} else if raw, err := os.ReadFile(filepath.Join(hostsDir, "auth.example.hcl")); err == nil {
+		if !strings.Contains(string(raw), bcryptHash) {
+			t.Errorf("BUG CONFIRMED: Host.Save() persisted the mutated in-memory config — the "+
+				"written host file no longer contains the basic-auth hash (%d bytes written).",
+				len(raw))
 		}
 	}
 }

@@ -22,6 +22,82 @@ import (
 	"github.com/agberohq/agbero/internal/hub/resource"
 )
 
+func freeTCPAddr(tb testing.TB) string {
+	tb.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+func startTCPBackend(tb testing.TB) (string, func()) {
+	tb.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("ok"))
+			}(c)
+		}
+	}()
+	return l.Addr().String(), func() {
+		_ = l.Close()
+		wg.Wait()
+	}
+}
+
+func startUDPBackend(tb testing.TB) (string, func()) {
+	tb.Helper()
+	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := c.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = c.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	return c.LocalAddr().String(), func() {
+		_ = c.Close()
+		<-done
+	}
+}
+
+func waitTCP(tb testing.TB, addr string) {
+	tb.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	tb.Fatalf("proxy %s did not become ready", addr)
+}
+
 func BenchmarkLifecycleAdmitRelease(b *testing.B) {
 	c := lifecycle.New()
 	b.ReportAllocs()
@@ -93,81 +169,5 @@ func BenchmarkUDPProxyPacket(b *testing.B) {
 		if _, err := io.ReadFull(c, buf); err != nil {
 			b.Fatal(err)
 		}
-	}
-}
-
-func freeTCPAddr(tb testing.TB) string {
-	tb.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
-}
-
-func waitTCP(tb testing.TB, addr string) {
-	tb.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	tb.Fatalf("proxy %s did not become ready", addr)
-}
-
-func startTCPBackend(tb testing.TB) (string, func()) {
-	tb.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				_, _ = conn.Write([]byte("ok"))
-			}(c)
-		}
-	}()
-	return l.Addr().String(), func() {
-		_ = l.Close()
-		wg.Wait()
-	}
-}
-
-func startUDPBackend(tb testing.TB) (string, func()) {
-	tb.Helper()
-	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, 2048)
-		for {
-			n, addr, err := c.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			_, _ = c.WriteToUDP(buf[:n], addr)
-		}
-	}()
-	return c.LocalAddr().String(), func() {
-		_ = c.Close()
-		<-done
 	}
 }

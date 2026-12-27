@@ -9,30 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/lifecycle"
-	resource "github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/lb"
-	"github.com/olekukonko/ll"
 )
-
-// helpers
-
-func testRes() *resource.Resource {
-	return resource.New(resource.WithLogger(ll.New("xudp-test").Disable()))
-}
-
-func testProxy(t *testing.T) *Proxy {
-	t.Helper()
-	p := NewProxy(testRes(), "127.0.0.1:0")
-	if err := p.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(p.Stop)
-	return p
-}
 
 func dialUDP(t *testing.T, addr string) net.Conn {
 	t.Helper()
@@ -80,6 +65,22 @@ func testBackend(t *testing.T, res *resource.Resource, addr string) *Backend {
 	return b
 }
 
+func testProxy(t *testing.T) *Proxy {
+	t.Helper()
+	p := NewProxy(testRes(), "127.0.0.1:0")
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(p.Stop)
+	return p
+}
+
+// helpers
+
+func testRes() *resource.Resource {
+	return resource.New(resource.WithLogger(ll.New("xudp-test").Disable()))
+}
+
 // testRoute builds a udpRoute from backends with the given strategy name.
 func testRoute(backends []*Backend, strategy string) *udpRoute {
 	lbBackends := make([]lb.Backend, len(backends))
@@ -91,14 +92,123 @@ func testRoute(backends []*Backend, strategy string) *udpRoute {
 	return &udpRoute{selector: sel, proxyName: "test"}
 }
 
-// Pool initialisation
+// TestPickBackend_UsesRoutingHashForConsistentHashing is the regression test
+// for pickBackend always generating a random key regardless of the matcher
+// output, making consistent hashing impossible.
 
-// TestProxy_Start_InitialisesPool verifies that Start() creates the bounded
-// worker pool so that subsequent receiveLoop calls can dispatch to it.
-func TestProxy_Start_InitialisesPool(t *testing.T) {
-	p := testProxy(t)
-	if p.pool == nil {
-		t.Fatal("pool is nil after Start — goroutine-per-packet DoS protection not in place")
+// The test uses a consistent-hash selector with three backends:
+//   - Fixed non-zero hash must always return the same backend.
+//   - hash=0 must distribute across multiple backends over enough iterations.
+func TestPickBackend_UsesRoutingHashForConsistentHashing(t *testing.T) {
+	res := testRes()
+
+	addrs := []string{"127.0.0.1:9901", "127.0.0.1:9902", "127.0.0.1:9903"}
+	backends := make([]*Backend, len(addrs))
+	for i, addr := range addrs {
+		backends[i] = testBackend(t, res, addr)
+	}
+
+	route := testRoute(backends, def.StrategyConsistentHash)
+
+	p := NewProxy(res, "127.0.0.1:0")
+	p.sessions = newSessionTable(30*time.Second, 1000)
+	defer p.sessions.closeAll()
+
+	const routingHash = uint64(0xdeadbeefcafebabe)
+	const iterations = 50
+
+	// Fixed non-zero hash: consistent hashing must always choose the same backend.
+	first := p.pickBackend(route, routingHash)
+	if first == nil {
+		t.Fatal("pickBackend returned nil with seeded backends")
+	}
+	for i := 0; i < iterations; i++ {
+		got := p.pickBackend(route, routingHash)
+		if got == nil {
+			t.Fatalf("iteration %d: pickBackend returned nil", i)
+		}
+		if got.Address != first.Address {
+			t.Errorf("iteration %d: consistent hash chose %q, want %q — routingHash not honoured",
+				i, got.Address, first.Address)
+		}
+	}
+
+	// hash=0: random fallback must be able to reach multiple backends.
+	// P(only 1 of 3 backends in 50 tries) < 10^-23.
+	seen := make(map[string]int)
+	for i := 0; i < iterations; i++ {
+		if got := p.pickBackend(route, 0); got != nil {
+			seen[got.Address]++
+		}
+	}
+	if len(seen) < 2 {
+		t.Errorf("routingHash=0: only %d backend(s) selected in %d calls — random fallback broken: %v",
+			len(seen), iterations, seen)
+	}
+}
+
+func TestProxy_CountsUDPDatagramsAndBytes(t *testing.T) {
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, addr, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	res := testRes()
+	p := NewProxy(res, "127.0.0.1:0")
+	p.AddRoute("*", alaye.Proxy{Backends: []alaye.Server{alaye.NewServer(echo.LocalAddr().String())}})
+	be := p.def.selector.Backends()[0].(*Backend)
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+
+	conn := dialUDP(t, p.Listen)
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("datagram")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for be.Activity.Datagrams.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if be.Activity.Datagrams.Load() < 2 {
+		t.Fatalf("datagrams = %d, want request + reply", be.Activity.Datagrams.Load())
+	}
+	if be.Activity.BytesIn.Load() == 0 || be.Activity.BytesOut.Load() == 0 {
+		t.Fatalf("bytes not counted: in=%d out=%d", be.Activity.BytesIn.Load(), be.Activity.BytesOut.Load())
+	}
+}
+
+// Datagram buffer recycling
+
+// TestProxy_DroppedPacket_BufferRecycled confirms getDatagram/putDatagram
+// cycle without exhaustion.
+func TestProxy_DroppedPacket_BufferRecycled(t *testing.T) {
+	var leaked atomic.Int64
+	for i := 0; i < 1000; i++ {
+		buf := getDatagram()
+		if buf == nil {
+			leaked.Add(1)
+		}
+		putDatagram(buf)
+	}
+	if n := leaked.Load(); n > 0 {
+		t.Errorf("getDatagram() returned nil %d times — buffer pool exhausted", n)
 	}
 }
 
@@ -149,18 +259,14 @@ func TestProxy_ReceiveLoop_DropsWhenFull(t *testing.T) {
 	}
 }
 
-// Worker count constant sanity
+// Pool initialisation
 
-func TestUDPWorkerPoolConstants(t *testing.T) {
-	if def.UDPWorkerPoolSize <= 0 {
-		t.Errorf("UDPWorkerPoolSize = %d, must be > 0", def.UDPWorkerPoolSize)
-	}
-	if def.UDPPacketQueueSize <= 0 {
-		t.Errorf("UDPPacketQueueSize = %d, must be > 0", def.UDPPacketQueueSize)
-	}
-	if def.UDPPacketQueueSize < def.UDPWorkerPoolSize*10 {
-		t.Errorf("UDPPacketQueueSize (%d) should be >= 10x UDPWorkerPoolSize (%d) for burst absorption",
-			def.UDPPacketQueueSize, def.UDPWorkerPoolSize)
+// TestProxy_Start_InitialisesPool verifies that Start() creates the bounded
+// worker pool so that subsequent receiveLoop calls can dispatch to it.
+func TestProxy_Start_InitialisesPool(t *testing.T) {
+	p := testProxy(t)
+	if p.pool == nil {
+		t.Fatal("pool is nil after Start — goroutine-per-packet DoS protection not in place")
 	}
 }
 
@@ -191,71 +297,6 @@ func TestProxy_Stop_DrainsPool(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Error("Stop() did not return within 5s — possible goroutine leak or pool deadlock")
-	}
-}
-
-// Datagram buffer recycling
-
-// TestProxy_DroppedPacket_BufferRecycled confirms getDatagram/putDatagram
-// cycle without exhaustion.
-func TestProxy_DroppedPacket_BufferRecycled(t *testing.T) {
-	var leaked atomic.Int64
-	for i := 0; i < 1000; i++ {
-		buf := getDatagram()
-		if buf == nil {
-			leaked.Add(1)
-		}
-		putDatagram(buf)
-	}
-	if n := leaked.Load(); n > 0 {
-		t.Errorf("getDatagram() returned nil %d times — buffer pool exhausted", n)
-	}
-}
-
-// Session key isolation (fix: cross-client data leak)
-
-// TestSessionTable_TwoClientsGetDistinctSessions is the regression test for
-// the session-key hijacking bug where the DNS matcher overwrote sessionKey
-// with the query domain. Two clients querying the same domain would share a
-// session: client B's datagram was forwarded over client A's backend socket,
-// and the reply was delivered to the wrong address.
-//
-// After the fix, sessionKey is always clientAddr.String(). This test creates
-// two sessions with distinct client-address keys, verifying they are stored as
-// separate entries regardless of what the matcher might have extracted.
-func TestSessionTable_TwoClientsGetDistinctSessions(t *testing.T) {
-	tbl := newSessionTable(60*time.Second, 1000)
-	defer tbl.closeAll()
-
-	connA := loopbackConn(t)
-	connB := loopbackConn(t)
-
-	sessA := newSession(nil, connA)
-	sessB := newSession(nil, connB)
-
-	keyA := "127.0.0.1:10001" // always client IP:Port
-	keyB := "127.0.0.1:10002" // always client IP:Port
-
-	if !tbl.create(keyA, sessA) {
-		t.Fatal("create sessA failed")
-	}
-	// both clients mapped to the same domain key ("google.com"),
-	// so this second create() would fail or silently reuse sessA.
-	if !tbl.create(keyB, sessB) {
-		t.Fatal("create sessB failed — suggests a key collision (domain used as session key)")
-	}
-
-	if tbl.len() != 2 {
-		t.Fatalf("session table len = %d, want 2", tbl.len())
-	}
-
-	gotA := tbl.get(keyA)
-	gotB := tbl.get(keyB)
-	if gotA == nil || gotB == nil {
-		t.Fatal("one or both sessions missing from table")
-	}
-	if gotA == gotB {
-		t.Error("both client keys resolved to the same session — cross-client data leak regression")
 	}
 }
 
@@ -333,58 +374,50 @@ func TestSessionTable_TrulyIdleSessionExpires(t *testing.T) {
 	}
 }
 
-// TestPickBackend_UsesRoutingHashForConsistentHashing is the regression test
-// for pickBackend always generating a random key regardless of the matcher
-// output, making consistent hashing impossible.
+// Session key isolation (fix: cross-client data leak)
 
-// The test uses a consistent-hash selector with three backends:
-//   - Fixed non-zero hash must always return the same backend.
-//   - hash=0 must distribute across multiple backends over enough iterations.
-func TestPickBackend_UsesRoutingHashForConsistentHashing(t *testing.T) {
-	res := testRes()
+// TestSessionTable_TwoClientsGetDistinctSessions is the regression test for
+// the session-key hijacking bug where the DNS matcher overwrote sessionKey
+// with the query domain. Two clients querying the same domain would share a
+// session: client B's datagram was forwarded over client A's backend socket,
+// and the reply was delivered to the wrong address.
+//
+// After the fix, sessionKey is always clientAddr.String(). This test creates
+// two sessions with distinct client-address keys, verifying they are stored as
+// separate entries regardless of what the matcher might have extracted.
+func TestSessionTable_TwoClientsGetDistinctSessions(t *testing.T) {
+	tbl := newSessionTable(60*time.Second, 1000)
+	defer tbl.closeAll()
 
-	addrs := []string{"127.0.0.1:9901", "127.0.0.1:9902", "127.0.0.1:9903"}
-	backends := make([]*Backend, len(addrs))
-	for i, addr := range addrs {
-		backends[i] = testBackend(t, res, addr)
+	connA := loopbackConn(t)
+	connB := loopbackConn(t)
+
+	sessA := newSession(nil, connA)
+	sessB := newSession(nil, connB)
+
+	keyA := "127.0.0.1:10001" // always client IP:Port
+	keyB := "127.0.0.1:10002" // always client IP:Port
+
+	if !tbl.create(keyA, sessA) {
+		t.Fatal("create sessA failed")
+	}
+	// both clients mapped to the same domain key ("google.com"),
+	// so this second create() would fail or silently reuse sessA.
+	if !tbl.create(keyB, sessB) {
+		t.Fatal("create sessB failed — suggests a key collision (domain used as session key)")
 	}
 
-	route := testRoute(backends, def.StrategyConsistentHash)
-
-	p := NewProxy(res, "127.0.0.1:0")
-	p.sessions = newSessionTable(30*time.Second, 1000)
-	defer p.sessions.closeAll()
-
-	const routingHash = uint64(0xdeadbeefcafebabe)
-	const iterations = 50
-
-	// Fixed non-zero hash: consistent hashing must always choose the same backend.
-	first := p.pickBackend(route, routingHash)
-	if first == nil {
-		t.Fatal("pickBackend returned nil with seeded backends")
-	}
-	for i := 0; i < iterations; i++ {
-		got := p.pickBackend(route, routingHash)
-		if got == nil {
-			t.Fatalf("iteration %d: pickBackend returned nil", i)
-		}
-		if got.Address != first.Address {
-			t.Errorf("iteration %d: consistent hash chose %q, want %q — routingHash not honoured",
-				i, got.Address, first.Address)
-		}
+	if tbl.len() != 2 {
+		t.Fatalf("session table len = %d, want 2", tbl.len())
 	}
 
-	// hash=0: random fallback must be able to reach multiple backends.
-	// P(only 1 of 3 backends in 50 tries) < 10^-23.
-	seen := make(map[string]int)
-	for i := 0; i < iterations; i++ {
-		if got := p.pickBackend(route, 0); got != nil {
-			seen[got.Address]++
-		}
+	gotA := tbl.get(keyA)
+	gotB := tbl.get(keyB)
+	if gotA == nil || gotB == nil {
+		t.Fatal("one or both sessions missing from table")
 	}
-	if len(seen) < 2 {
-		t.Errorf("routingHash=0: only %d backend(s) selected in %d calls — random fallback broken: %v",
-			len(seen), iterations, seen)
+	if gotA == gotB {
+		t.Error("both client keys resolved to the same session — cross-client data leak regression")
 	}
 }
 
@@ -407,49 +440,17 @@ func TestStopCtxBoundedWhenAdmittedWorkIsStuck(t *testing.T) {
 	}
 }
 
-func TestProxy_CountsUDPDatagramsAndBytes(t *testing.T) {
-	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		buf := make([]byte, 64)
-		for {
-			n, addr, err := echo.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			_, _ = echo.WriteToUDP(buf[:n], addr)
-		}
-	}()
+// Worker count constant sanity
 
-	res := testRes()
-	p := NewProxy(res, "127.0.0.1:0")
-	p.AddRoute("*", alaye.Proxy{Backends: []alaye.Server{alaye.NewServer(echo.LocalAddr().String())}})
-	be := p.def.selector.Backends()[0].(*Backend)
-	if err := p.Start(); err != nil {
-		t.Fatal(err)
+func TestUDPWorkerPoolConstants(t *testing.T) {
+	if def.UDPWorkerPoolSize <= 0 {
+		t.Errorf("UDPWorkerPoolSize = %d, must be > 0", def.UDPWorkerPoolSize)
 	}
-	defer p.Stop()
-
-	conn := dialUDP(t, p.Listen)
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write([]byte("datagram")); err != nil {
-		t.Fatal(err)
+	if def.UDPPacketQueueSize <= 0 {
+		t.Errorf("UDPPacketQueueSize = %d, must be > 0", def.UDPPacketQueueSize)
 	}
-	buf := make([]byte, 64)
-	if _, err := conn.Read(buf); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for be.Activity.Datagrams.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if be.Activity.Datagrams.Load() < 2 {
-		t.Fatalf("datagrams = %d, want request + reply", be.Activity.Datagrams.Load())
-	}
-	if be.Activity.BytesIn.Load() == 0 || be.Activity.BytesOut.Load() == 0 {
-		t.Fatalf("bytes not counted: in=%d out=%d", be.Activity.BytesIn.Load(), be.Activity.BytesOut.Load())
+	if def.UDPPacketQueueSize < def.UDPWorkerPoolSize*10 {
+		t.Errorf("UDPPacketQueueSize (%d) should be >= 10x UDPWorkerPoolSize (%d) for burst absorption",
+			def.UDPPacketQueueSize, def.UDPWorkerPoolSize)
 	}
 }

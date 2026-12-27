@@ -10,17 +10,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/jack"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/pkg/raw/afs"
-	"github.com/olekukonko/jack"
 )
 
 const (
 	idleTimeoutLimit = 5 * time.Minute
 	networkTypeIPv4  = "ip4"
 	sweepInterval    = 30 * time.Second
-	sweepRoutineName = "xtcp-conn-sweeper"
 	sweepPoolSize    = 1
+	sweepRoutineName = "xtcp-conn-sweeper"
 )
 
 var errPoolFull = fmt.Errorf("connection pool full")
@@ -53,92 +54,71 @@ type connPool struct {
 	once      sync.Once
 }
 
-// newConnPool creates a managed pool for reusing TCP connections.
-func newConnPool(addr string, maxSize int, timeout time.Duration) *connPool {
-	p := &connPool{
-		addr:    addr,
-		maxSize: maxSize,
-		timeout: timeout,
-		free:    make([]*pooledConn, 0, maxSize),
-		all:     make([]*pooledConn, 0, maxSize),
-		quit:    make(chan struct{}),
-	}
-
-	sched, _ := jack.NewScheduler(sweepRoutineName, jack.NewPool(sweepPoolSize), jack.Routine{
-		Interval: sweepInterval,
+// close terminates all sockets and background tasks.
+func (p *connPool) close() {
+	p.once.Do(func() {
+		close(p.quit)
+		if p.scheduler != nil {
+			_ = p.scheduler.Terminate(true) // with its worker pool
+		}
 	})
-	_ = sched.Do(jack.Do(p.sweep))
-	p.scheduler = sched
-
-	return p
-}
-
-// pushFree returns a connection to the idle stack.
-// Must be called only after inUse is cleared (put() handles this ordering).
-//func (p *connPool) pushFree(pc *pooledConn) {
-//	p.mu.Lock()
-//	p.free = append(p.free, pc)
-//	p.mu.Unlock()
-//}
-
-// popFree removes and returns the most recently idle connection, or nil.
-// The mutex eliminates the ABA problem that plagued the prior Treiber stack:
-// because *pooledConn structs are reused (push after pop), a lock-free CAS
-// on head could succeed with a stale "next" pointer after an A→B→A sequence,
-// handing the same live connection to two goroutines simultaneously.
-func (p *connPool) popFree() *pooledConn {
-	p.mu.Lock()
-	if len(p.free) == 0 {
-		p.mu.Unlock()
-		return nil
-	}
-	last := len(p.free) - 1
-	pc := p.free[last]
-	p.free[last] = nil // clear reference to avoid a GC-invisible retain
-	p.free = p.free[:last]
-	p.mu.Unlock()
-	return pc
-}
-
-// sweep reaps idle and failed connections under one exclusive lock.
-// The single-pass filter eliminates the prior RLock→Lock TOCTOU window.
-// It also rebuilds the free slice, discarding entries for connections that
-// have been closed so callers never pop a dead connection.
-func (p *connPool) sweep() {
-	select {
-	case <-p.quit:
-		return
-	default:
-	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	now := time.Now().UnixNano()
-	expireNano := int64(idleTimeoutLimit)
-
-	alive := p.all[:0]
 	for _, c := range p.all {
-		if c.inUse.Load() {
-			alive = append(alive, c)
-			continue
-		}
-		if c.failed.Load() || now-c.lastUsed.Load() > expireNano {
-			_ = c.Conn.Close()
-			continue
-		}
-		alive = append(alive, c)
+		_ = c.Conn.Close()
 	}
-	p.all = alive
-
-	// Rebuild free list from surviving, non-in-use connections so there are
-	// no dangling pointers to closed connections.
+	p.all = p.all[:0]
 	p.free = p.free[:0]
-	for _, c := range p.all {
-		if !c.inUse.Load() && !c.failed.Load() {
-			p.free = append(p.free, c)
+}
+
+// dial negotiates a new network connection, caching the resolved address
+// in an atomic pointer to avoid repeated DNS lookups on the hot path.
+func (p *connPool) dial(ctx context.Context) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: p.timeout}
+
+	if ptr := p.resolved.Load(); ptr != nil && ptr.IsValid() {
+		conn, err := dialer.DialContext(ctx, def.TCP, ptr.String())
+		if err == nil {
+			return conn, nil
 		}
+		p.resolved.Store(nil)
 	}
+
+	host, port, err := net.SplitHostPort(p.addr)
+	if err != nil {
+		return dialer.DialContext(ctx, def.TCP, p.addr)
+	}
+
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return dialer.DialContext(ctx, def.TCP, p.addr)
+	}
+
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(resCtx context.Context, network, address string) (net.Conn, error) {
+			return dialer.DialContext(resCtx, network, address)
+		},
+	}
+	addrs, err := resolver.LookupNetIP(ctx, networkTypeIPv4, host)
+	if err != nil || len(addrs) == 0 {
+		return dialer.DialContext(ctx, def.TCP, p.addr)
+	}
+
+	var lastErr error
+	for _, addr := range addrs {
+		ap := netip.AddrPortFrom(addr, uint16(portNum))
+		conn, err := dialer.DialContext(ctx, def.TCP, ap.String())
+		if err == nil {
+			copy := ap
+			p.resolved.Store(&copy)
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // get acquires a healthy connection from the idle stack or dials a new one.
@@ -196,52 +176,36 @@ func (p *connPool) get(ctx context.Context) (*pooledConn, error) {
 	return nil, errPoolFull
 }
 
-// dial negotiates a new network connection, caching the resolved address
-// in an atomic pointer to avoid repeated DNS lookups on the hot path.
-func (p *connPool) dial(ctx context.Context) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: p.timeout}
+// isAlive checks the platform-specific socket status.
+func (p *connPool) isAlive(conn net.Conn) bool {
+	return afs.ConnAlive(conn)
+}
 
-	if ptr := p.resolved.Load(); ptr != nil && ptr.IsValid() {
-		conn, err := dialer.DialContext(ctx, def.TCP, ptr.String())
-		if err == nil {
-			return conn, nil
-		}
-		p.resolved.Store(nil)
-	}
+// pushFree returns a connection to the idle stack.
+// Must be called only after inUse is cleared (put() handles this ordering).
+//func (p *connPool) pushFree(pc *pooledConn) {
+//	p.mu.Lock()
+//	p.free = append(p.free, pc)
+//	p.mu.Unlock()
+//}
 
-	host, port, err := net.SplitHostPort(p.addr)
-	if err != nil {
-		return dialer.DialContext(ctx, def.TCP, p.addr)
+// popFree removes and returns the most recently idle connection, or nil.
+// The mutex eliminates the ABA problem that plagued the prior Treiber stack:
+// because *pooledConn structs are reused (push after pop), a lock-free CAS
+// on head could succeed with a stale "next" pointer after an A→B→A sequence,
+// handing the same live connection to two goroutines simultaneously.
+func (p *connPool) popFree() *pooledConn {
+	p.mu.Lock()
+	if len(p.free) == 0 {
+		p.mu.Unlock()
+		return nil
 	}
-
-	portNum, err := strconv.ParseUint(port, 10, 16)
-	if err != nil {
-		return dialer.DialContext(ctx, def.TCP, p.addr)
-	}
-
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(resCtx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(resCtx, network, address)
-		},
-	}
-	addrs, err := resolver.LookupNetIP(ctx, networkTypeIPv4, host)
-	if err != nil || len(addrs) == 0 {
-		return dialer.DialContext(ctx, def.TCP, p.addr)
-	}
-
-	var lastErr error
-	for _, addr := range addrs {
-		ap := netip.AddrPortFrom(addr, uint16(portNum))
-		conn, err := dialer.DialContext(ctx, def.TCP, ap.String())
-		if err == nil {
-			copy := ap
-			p.resolved.Store(&copy)
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
+	last := len(p.free) - 1
+	pc := p.free[last]
+	p.free[last] = nil // clear reference to avoid a GC-invisible retain
+	p.free = p.free[:last]
+	p.mu.Unlock()
+	return pc
 }
 
 // put returns an active connection to the reusable pool.
@@ -264,26 +228,63 @@ func (p *connPool) put(pc *pooledConn) {
 	p.mu.Unlock()
 }
 
-// close terminates all sockets and background tasks.
-func (p *connPool) close() {
-	p.once.Do(func() {
-		close(p.quit)
-		if p.scheduler != nil {
-			_ = p.scheduler.Stop()
-		}
-	})
+// sweep reaps idle and failed connections under one exclusive lock.
+// The single-pass filter eliminates the prior RLock→Lock TOCTOU window.
+// It also rebuilds the free slice, discarding entries for connections that
+// have been closed so callers never pop a dead connection.
+func (p *connPool) sweep() {
+	select {
+	case <-p.quit:
+		return
+	default:
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	now := time.Now().UnixNano()
+	expireNano := int64(idleTimeoutLimit)
+
+	alive := p.all[:0]
 	for _, c := range p.all {
-		_ = c.Conn.Close()
+		if c.inUse.Load() {
+			alive = append(alive, c)
+			continue
+		}
+		if c.failed.Load() || now-c.lastUsed.Load() > expireNano {
+			_ = c.Conn.Close()
+			continue
+		}
+		alive = append(alive, c)
 	}
-	p.all = p.all[:0]
+	p.all = alive
+
+	// Rebuild free list from surviving, non-in-use connections so there are
+	// no dangling pointers to closed connections.
 	p.free = p.free[:0]
+	for _, c := range p.all {
+		if !c.inUse.Load() && !c.failed.Load() {
+			p.free = append(p.free, c)
+		}
+	}
 }
 
-// isAlive checks the platform-specific socket status.
-func (p *connPool) isAlive(conn net.Conn) bool {
-	return afs.ConnAlive(conn)
+// newConnPool creates a managed pool for reusing TCP connections.
+func newConnPool(addr string, maxSize int, timeout time.Duration) *connPool {
+	p := &connPool{
+		addr:    addr,
+		maxSize: maxSize,
+		timeout: timeout,
+		free:    make([]*pooledConn, 0, maxSize),
+		all:     make([]*pooledConn, 0, maxSize),
+		quit:    make(chan struct{}),
+	}
+
+	sched, _ := jack.NewScheduler(sweepRoutineName, jack.NewPool(sweepPoolSize), jack.Routine{
+		Interval: sweepInterval,
+	})
+	_ = sched.Do(jack.Do(p.sweep))
+	p.scheduler = sched
+
+	return p
 }

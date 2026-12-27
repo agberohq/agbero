@@ -9,6 +9,24 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
+// removePIDFile removes path only when it still belongs to this process.
+// That prevents a shutting-down process from deleting a replacement's pid
+// file after a restart race.
+func removePIDFile(path string) {
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid != os.Getpid() {
+		return
+	}
+	_ = os.Remove(path)
+}
+
 // writePIDFile atomically records the current process id in dataDir/agbero.pid.
 // It returns the path so the caller can remove it on shutdown.
 func writePIDFile(dataDir string) (string, error) {
@@ -30,22 +48,4 @@ func writePIDFile(dataDir string) (string, error) {
 		return "", err
 	}
 	return path, nil
-}
-
-// removePIDFile removes path only when it still belongs to this process.
-// That prevents a shutting-down process from deleting a replacement's pid
-// file after a restart race.
-func removePIDFile(path string) {
-	if path == "" {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid != os.Getpid() {
-		return
-	}
-	_ = os.Remove(path)
 }

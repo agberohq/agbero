@@ -10,6 +10,12 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func contains(s, substr string) bool {
+	return s != "" && (s == substr ||
+		strings.Contains(s, substr+", ") ||
+		strings.Contains(s, ", "+substr))
+}
+
 func TestCORS(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -383,10 +389,4 @@ func TestCORSVaryHeader(t *testing.T) {
 			}
 		})
 	}
-}
-
-func contains(s, substr string) bool {
-	return s != "" && (s == substr ||
-		strings.Contains(s, substr+", ") ||
-		strings.Contains(s, ", "+substr))
 }

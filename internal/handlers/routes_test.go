@@ -12,15 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cook"
 	"github.com/agberohq/agbero/internal/hub/orchestrator"
-	resource "github.com/agberohq/agbero/internal/hub/resource"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
+	"github.com/agberohq/agbero/internal/hub/resource"
 )
 
 func NewTestConfig(t *testing.T) resource.Proxy {
@@ -72,6 +73,272 @@ func NewTestConfig(t *testing.T) resource.Proxy {
 		IPMgr:    zulu.NewIPManager(global.Security.Allow.Proxies),
 		CookMgr:  cm,
 		Resource: res,
+	}
+}
+
+func TestBuildFallbackHandler_Proxy(t *testing.T) {
+	logger := ll.New("test").Disable()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("proxied"))
+	}))
+	defer backend.Close()
+
+	fallback := &alaye.Fallback{
+		Type:     "proxy",
+		ProxyURL: backend.URL,
+	}
+
+	handler := buildFallbackHandler(fallback, logger)
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200, got %d", w.Code)
+	}
+	if w.Body.String() != "proxied" {
+		t.Errorf("Expected 'proxied', got %q", w.Body.String())
+	}
+}
+
+func TestBuildFallbackHandler_Proxy_InvalidURL(t *testing.T) {
+	logger := ll.New("test").Disable()
+	fallback := &alaye.Fallback{
+		Type:     "proxy",
+		ProxyURL: "://invalid",
+	}
+
+	handler := buildFallbackHandler(fallback, logger)
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("Expected 500, got %d", w.Code)
+	}
+}
+
+func TestBuildFallbackHandler_Redirect(t *testing.T) {
+	logger := ll.New("test").Disable()
+	fallback := &alaye.Fallback{
+		Type:        "redirect",
+		RedirectURL: "https://example.com/fallback",
+		StatusCode:  http.StatusTemporaryRedirect,
+	}
+
+	handler := buildFallbackHandler(fallback, logger)
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTemporaryRedirect {
+		t.Errorf("Expected 307, got %d", w.Code)
+	}
+	if w.Header().Get("Location") != "https://example.com/fallback" {
+		t.Errorf("Expected Location header, got %q", w.Header().Get("Location"))
+	}
+}
+
+func TestBuildFallbackHandler_Static(t *testing.T) {
+	logger := ll.New("test").Disable()
+	fallback := &alaye.Fallback{
+		Type:        "static",
+		Body:        "test body",
+		ContentType: "text/plain",
+		StatusCode:  http.StatusServiceUnavailable,
+		CacheTTL:    300,
+	}
+
+	handler := buildFallbackHandler(fallback, logger)
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("Expected 503, got %d", w.Code)
+	}
+	if w.Body.String() != "test body" {
+		t.Errorf("Expected 'test body', got %q", w.Body.String())
+	}
+	if w.Header().Get("Content-Type") != "text/plain" {
+		t.Errorf("Expected Content-Type: text/plain, got %q", w.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(w.Header().Get("Cache-Control"), "max-age=300") {
+		t.Errorf("Expected Cache-Control with max-age=300, got %q", w.Header().Get("Cache-Control"))
+	}
+}
+
+func TestBuildFallbackHandler_UnknownType(t *testing.T) {
+	logger := ll.New("test").Disable()
+	fallback := &alaye.Fallback{
+		Type: "unknown",
+	}
+
+	handler := buildFallbackHandler(fallback, logger)
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("Expected 503, got %d", w.Code)
+	}
+}
+
+func TestBuildRouteLimiter_ACMEChallenge(t *testing.T) {
+	rlc := &alaye.RateRoute{
+		Enabled: expect.Active,
+		Rule: alaye.RateRule{
+			Enabled:  expect.Active,
+			Requests: 100,
+			Window:   expect.Duration(time.Minute),
+		},
+	}
+	global := &alaye.RateGlobal{
+		Enabled: expect.Active,
+		Rules: []alaye.RateRule{
+			{
+				Enabled:  expect.Active,
+				Prefixes: []string{"/.well-known/acme-challenge/"},
+				Requests: 1000,
+				Window:   expect.Duration(time.Minute),
+			},
+		},
+	}
+	ipMgr := zulu.NewIPManager(nil)
+	result := buildRouteLimiter(rlc, global, ipMgr, nil)
+	if result == nil {
+		t.Error("Expected non-nil limiter")
+	}
+	// Verify ACME exclusion through Handler behavior
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := result.Handler(handler)
+	req := httptest.NewRequest("GET", "/.well-known/acme-challenge/token", nil)
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, req)
+	// ACME should bypass rate limit and reach handler
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected ACME to bypass rate limit, got %d", w.Code)
+	}
+}
+
+func TestBuildRouteLimiter_Disabled(t *testing.T) {
+	rlc := &alaye.RateRoute{
+		Enabled: expect.Inactive,
+	}
+	result := buildRouteLimiter(rlc, nil, nil, nil)
+	if result != nil {
+		t.Error("Expected nil limiter for disabled config")
+	}
+}
+
+func TestBuildRouteLimiter_GlobalPolicy(t *testing.T) {
+	rlc := &alaye.RateRoute{
+		Enabled:   expect.Active,
+		UsePolicy: "api-policy",
+	}
+	global := &alaye.RateGlobal{
+		Enabled: expect.Active,
+		Policies: []alaye.RatePolicy{
+			{
+				Name:     "api-policy",
+				Requests: 50,
+				Window:   expect.Duration(time.Minute),
+				Burst:    10,
+				Key:      "header:X-API-Key",
+			},
+		},
+	}
+	ipMgr := zulu.NewIPManager(nil)
+	result := buildRouteLimiter(rlc, global, ipMgr, nil)
+	if result == nil {
+		t.Error("Expected non-nil limiter")
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := result.Handler(handler)
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-API-Key", "test-key")
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
+		t.Error("Expected policy to match")
+	}
+}
+
+func TestBuildRouteLimiter_MethodMatch(t *testing.T) {
+	rlc := &alaye.RateRoute{
+		Enabled: expect.Active,
+		Rule: alaye.RateRule{
+			Enabled:  expect.Active,
+			Methods:  []string{"POST"},
+			Requests: 10,
+			Window:   expect.Duration(time.Minute),
+		},
+	}
+	ipMgr := zulu.NewIPManager(nil)
+	result := buildRouteLimiter(rlc, nil, ipMgr, nil)
+	if result == nil {
+		t.Error("Expected non-nil limiter")
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := result.Handler(handler)
+	req := httptest.NewRequest("GET", "/", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code == http.StatusTooManyRequests {
+		t.Error("Expected GET request to not match POST-only rule")
+	}
+	req = httptest.NewRequest("POST", "/", nil)
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
+		t.Error("Expected POST request to match rule")
+	}
+}
+
+func TestBuildRouteLimiter_Nil(t *testing.T) {
+	result := buildRouteLimiter(nil, nil, nil, nil)
+	if result != nil {
+		t.Error("Expected nil limiter for nil config")
+	}
+}
+
+func TestBuildRouteLimiter_PrefixMatch(t *testing.T) {
+	rlc := &alaye.RateRoute{
+		Enabled: expect.Active,
+		Rule: alaye.RateRule{
+			Enabled:  expect.Active,
+			Prefixes: []string{"/api/"},
+			Requests: 100,
+			Window:   expect.Duration(time.Minute),
+		},
+	}
+	ipMgr := zulu.NewIPManager(nil)
+	result := buildRouteLimiter(rlc, nil, ipMgr, nil)
+	if result == nil {
+		t.Error("Expected non-nil limiter")
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := result.Handler(handler)
+	req := httptest.NewRequest("GET", "/other", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code == http.StatusTooManyRequests {
+		t.Error("Expected /other to not match /api/ prefix")
+	}
+	req = httptest.NewRequest("GET", "/api/users", nil)
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
+		t.Error("Expected /api/users to match /api/ prefix")
 	}
 }
 
@@ -135,11 +402,10 @@ func TestConfig_Validate(t *testing.T) {
 	}
 }
 
-func TestNewRoute_NilRoute(t *testing.T) {
-	cfg := NewTestConfig(t)
-	route := NewRoute(cfg, nil)
+func TestFallbackRoute(t *testing.T) {
+	route := FallbackRoute("test message")
 	if route == nil {
-		t.Fatal("NewRoute should return fallback route, not nil")
+		t.Fatal("FallbackRoute should not return nil")
 	}
 
 	req := httptest.NewRequest("GET", "/", nil)
@@ -147,7 +413,10 @@ func TestNewRoute_NilRoute(t *testing.T) {
 	route.ServeHTTP(w, req)
 
 	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 for nil route, got %d", w.Code)
+		t.Errorf("Expected 502, got %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "test message") {
+		t.Errorf("Expected 'test message' in body, got %q", w.Body.String())
 	}
 }
 
@@ -183,6 +452,63 @@ func TestNewRoute_InvalidRouteConfig(t *testing.T) {
 	}
 }
 
+func TestNewRoute_NilRoute(t *testing.T) {
+	cfg := NewTestConfig(t)
+	route := NewRoute(cfg, nil)
+	if route == nil {
+		t.Fatal("NewRoute should return fallback route, not nil")
+	}
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	route.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("Expected 502 for nil route, got %d", w.Code)
+	}
+}
+
+func TestNewRoute_NoHandlerConfig(t *testing.T) {
+	cfg := NewTestConfig(t)
+	route := NewRoute(cfg, &alaye.Route{Path: "/"})
+	if route == nil {
+		t.Fatal("NewRoute should return fallback route, not nil")
+	}
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	route.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("Expected 502 for no handler config, got %d", w.Code)
+	}
+}
+
+func TestNewRoute_ProtectWired(t *testing.T) {
+	cfg := NewTestConfig(t)
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/admin",
+		Backends: alaye.Backend{
+			Enabled: expect.Active,
+			Servers: []alaye.Server{{Address: "http://127.0.0.1:1"}},
+		},
+		Protect: alaye.Protect{
+			Enabled: expect.Active,
+			Users:   []string{"alice:$2y$10$abcdefghijklmnopqrstuv"},
+		},
+	}
+	h := NewRoute(cfg, route)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want auth redirect", rec.Code)
+	}
+	if !strings.Contains(rec.Header().Get("Location"), "/admin/_agbero/login") {
+		t.Fatalf("location = %q", rec.Header().Get("Location"))
+	}
+}
+
 func TestNewRoute_WebAndBackendConflict(t *testing.T) {
 	cfg := NewTestConfig(t)
 	root := t.TempDir()
@@ -210,30 +536,53 @@ func TestNewRoute_WebAndBackendConflict(t *testing.T) {
 	}
 }
 
-func TestNewRoute_NoHandlerConfig(t *testing.T) {
-	cfg := NewTestConfig(t)
-	route := NewRoute(cfg, &alaye.Route{Path: "/"})
-	if route == nil {
-		t.Fatal("NewRoute should return fallback route, not nil")
+func TestResolveFallback(t *testing.T) {
+	tests := []struct {
+		name           string
+		routeFallback  *alaye.Fallback
+		globalFallback *alaye.Fallback
+		wantActive     bool
+	}{
+		{
+			name: "route fallback active",
+			routeFallback: &alaye.Fallback{
+				Enabled: expect.Active,
+				Type:    "static",
+			},
+			globalFallback: nil,
+			wantActive:     true,
+		},
+		{
+			name: "route fallback unknown, global active",
+			routeFallback: &alaye.Fallback{
+				Enabled: expect.Unknown,
+			},
+			globalFallback: &alaye.Fallback{
+				Enabled: expect.Active,
+				Type:    "static",
+			},
+			wantActive: true,
+		},
+		{
+			name: "route fallback inactive",
+			routeFallback: &alaye.Fallback{
+				Enabled: expect.Inactive,
+			},
+			globalFallback: &alaye.Fallback{
+				Enabled: expect.Active,
+			},
+			wantActive: false,
+		},
 	}
 
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	route.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 for no handler config, got %d", w.Code)
-	}
-}
-
-func TestRoute_ServeHTTP_NilHandler(t *testing.T) {
-	route := &Route{}
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	route.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 for nil handler, got %d", w.Code)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := resolveFallback(tt.routeFallback, tt.globalFallback)
+			gotActive := result != nil && result.IsActive()
+			if gotActive != tt.wantActive {
+				t.Errorf("resolveFallback() active = %v, want %v", gotActive, tt.wantActive)
+			}
+		})
 	}
 }
 
@@ -284,13 +633,17 @@ func TestRoute_Close_WithProxy(t *testing.T) {
 	route.Close()
 }
 
-func TestRoute_RegisterPatients_NilDoctor(t *testing.T) {
+func TestRoute_GetBackendKeys(t *testing.T) {
 	cfg := NewTestConfig(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 	route := NewRoute(cfg, &alaye.Route{
 		Path: "/",
 		Backends: alaye.Backend{
 			Enabled: expect.Active,
-			Servers: alaye.NewServers("http://example.com"),
+			Servers: alaye.NewServers(srv.URL),
 		},
 	})
 	if route == nil {
@@ -309,6 +662,20 @@ func TestRoute_RegisterPatients_InvalidBackendURL(t *testing.T) {
 		HealthCheck: alaye.HealthCheck{
 			Enabled: expect.Active,
 			Path:    "/health",
+		},
+	})
+	if route == nil {
+		t.Fatal("NewRoute failed")
+	}
+}
+
+func TestRoute_RegisterPatients_NilDoctor(t *testing.T) {
+	cfg := NewTestConfig(t)
+	route := NewRoute(cfg, &alaye.Route{
+		Path: "/",
+		Backends: alaye.Backend{
+			Enabled: expect.Active,
+			Servers: alaye.NewServers("http://example.com"),
 		},
 	})
 	if route == nil {
@@ -341,44 +708,32 @@ func TestRoute_RegisterPatients_Success(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 }
 
-func TestRoute_GetBackendKeys(t *testing.T) {
+func TestRoute_ServeHTTP_NilHandler(t *testing.T) {
+	route := &Route{}
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	route.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("Expected 502 for nil handler, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_ConcurrentRequests(t *testing.T) {
 	cfg := NewTestConfig(t)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(10 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	route := NewRoute(cfg, &alaye.Route{
-		Path: "/",
-		Backends: alaye.Backend{
-			Enabled: expect.Active,
-			Servers: alaye.NewServers(srv.URL),
-		},
-	})
-	if route == nil {
-		t.Fatal("NewRoute failed")
-	}
-}
-
-func TestRouteHandler_Proxy_RoundRobin(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("backend1"))
-	}))
-	defer srv1.Close()
-
-	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("backend2"))
-	}))
-	defer srv2.Close()
 
 	route := &alaye.Route{
 		Enabled: expect.Active,
 		Path:    "/",
 		Backends: alaye.Backend{
-			Enabled:  expect.Active,
-			Strategy: def.StrategyRoundRobin,
-			Servers:  alaye.NewServers(srv1.URL, srv2.URL),
+			Enabled: expect.Active,
+			Servers: alaye.NewServers(srv.URL),
 		},
 	}
 
@@ -388,63 +743,25 @@ func TestRouteHandler_Proxy_RoundRobin(t *testing.T) {
 	}
 	defer h.Close()
 
-	hits := make(map[string]int)
+	var wg sync.WaitGroup
+	errors := make(chan error, 10)
+
 	for range 10 {
-		req := httptest.NewRequest("GET", "/", nil)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		body, _ := io.ReadAll(w.Result().Body)
-		hits[string(body)]++
+		wg.Go(func() {
+			req := httptest.NewRequest("GET", "/", nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errors <- fmt.Errorf("expected 200, got %d", w.Code)
+			}
+		})
 	}
 
-	if hits["backend1"] < 4 || hits["backend2"] < 4 {
-		t.Errorf("Round robin distribution uneven: %v", hits)
-	}
-}
+	wg.Wait()
+	close(errors)
 
-func TestRouteHandler_Proxy_RateLimit(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok"))
-	}))
-	defer srv.Close()
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Backends: alaye.Backend{
-			Enabled: expect.Active,
-			Servers: alaye.NewServers(srv.URL),
-		},
-		RateLimit: alaye.RateRoute{
-			Enabled: expect.Active,
-			Rule: alaye.RateRule{
-				Enabled:  expect.Active,
-				Requests: 1,
-				Window:   expect.Duration(time.Minute),
-				Key:      "ip",
-			},
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", w.Code)
-	}
-
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusTooManyRequests {
-		t.Errorf("Expected 429 Too Many Requests, got %d", w.Code)
+	for err := range errors {
+		t.Error(err)
 	}
 }
 
@@ -524,12 +841,11 @@ func TestRouteHandler_Proxy_NoHealthyBackends(t *testing.T) {
 	}
 }
 
-func TestRouteHandler_Proxy_Timeout(t *testing.T) {
+func TestRouteHandler_Proxy_RateLimit(t *testing.T) {
 	cfg := NewTestConfig(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(100 * time.Millisecond)
-		w.Write([]byte("slow"))
+		w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
 
@@ -540,9 +856,14 @@ func TestRouteHandler_Proxy_Timeout(t *testing.T) {
 			Enabled: expect.Active,
 			Servers: alaye.NewServers(srv.URL),
 		},
-		Timeouts: alaye.TimeoutRoute{
+		RateLimit: alaye.RateRoute{
 			Enabled: expect.Active,
-			Request: expect.Duration(10 * time.Millisecond),
+			Rule: alaye.RateRule{
+				Enabled:  expect.Active,
+				Requests: 1,
+				Window:   expect.Duration(time.Minute),
+				Key:      "ip",
+			},
 		},
 	}
 
@@ -555,9 +876,57 @@ func TestRouteHandler_Proxy_Timeout(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200 OK, got %d", w.Code)
+	}
 
-	if w.Code != http.StatusGatewayTimeout && w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 504 (Gateway Timeout) or 502 (Bad Gateway), got %d", w.Code)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 Too Many Requests, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_Proxy_RoundRobin(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("backend1"))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("backend2"))
+	}))
+	defer srv2.Close()
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Backends: alaye.Backend{
+			Enabled:  expect.Active,
+			Strategy: def.StrategyRoundRobin,
+			Servers:  alaye.NewServers(srv1.URL, srv2.URL),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	hits := make(map[string]int)
+	for range 10 {
+		req := httptest.NewRequest("GET", "/", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		body, _ := io.ReadAll(w.Result().Body)
+		hits[string(body)]++
+	}
+
+	if hits["backend1"] < 4 || hits["backend2"] < 4 {
+		t.Errorf("Round robin distribution uneven: %v", hits)
 	}
 }
 
@@ -594,6 +963,43 @@ func TestRouteHandler_Proxy_StripPrefix(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("Expected 200 OK, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_Proxy_Timeout(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Write([]byte("slow"))
+	}))
+	defer srv.Close()
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Backends: alaye.Backend{
+			Enabled: expect.Active,
+			Servers: alaye.NewServers(srv.URL),
+		},
+		Timeouts: alaye.TimeoutRoute{
+			Enabled: expect.Active,
+			Request: expect.Duration(10 * time.Millisecond),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusGatewayTimeout && w.Code != http.StatusBadGateway {
+		t.Errorf("Expected 504 (Gateway Timeout) or 502 (Bad Gateway), got %d", w.Code)
 	}
 }
 
@@ -637,25 +1043,24 @@ func TestRouteHandler_Proxy_WithFallback(t *testing.T) {
 	}
 }
 
-func TestRouteHandler_Web_BasicFileServing(t *testing.T) {
+func TestRouteHandler_RequestContextPropagation(t *testing.T) {
 	cfg := NewTestConfig(t)
 
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("INDEX"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "hello.html"), []byte("HELLO"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
+	var capturedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 
 	route := &alaye.Route{
 		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
+		Path:    "/api",
+		Backends: alaye.Backend{
 			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-			Index:   []string{"index.html"},
+			Servers: alaye.NewServers(srv.URL),
 		},
+		StripPrefixes: []string{"/api"},
 	}
 
 	h := NewRoute(cfg, route)
@@ -664,56 +1069,22 @@ func TestRouteHandler_Web_BasicFileServing(t *testing.T) {
 	}
 	defer h.Close()
 
-	req := httptest.NewRequest("GET", "/", nil)
+	req := httptest.NewRequest("GET", "/api/users", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	if w.Body.String() != "INDEX" {
-		t.Fatalf("expected INDEX, got %q", w.Body.String())
-	}
-	if w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
-		t.Fatalf("expected text/html content type, got %q", w.Header().Get("Content-Type"))
-	}
-
-	req = httptest.NewRequest("GET", "/hello.html", nil)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	if w.Body.String() != "HELLO" {
-		t.Fatalf("expected HELLO, got %q", w.Body.String())
+	if capturedPath != "/users" {
+		t.Errorf("Expected stripped path /users, got %q", capturedPath)
 	}
 }
 
-func TestRouteHandler_Web_GzipPreCompressed(t *testing.T) {
+// TestRouteHandler_Serverless_NotFound validates that invalid serverless endpoints return 404.
+// It ensures that the dispatcher correctly identifies and rejects unconfigured serverless tasks.
+func TestRouteHandler_Serverless_NotFound(t *testing.T) {
 	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-
-	if err := os.WriteFile(filepath.Join(root, "style.css"), []byte("/* regular */"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "style.css.gz"), []byte("/* gzipped */"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
 	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-		},
-		Compression: alaye.Compression{
-			Enabled: expect.Active,
-			Type:    "gzip",
-			Level:   5,
-		},
+		Path:       "/api",
+		Serverless: alaye.Serverless{Enabled: expect.Active},
 	}
 
 	h := NewRoute(cfg, route)
@@ -722,187 +1093,47 @@ func TestRouteHandler_Web_GzipPreCompressed(t *testing.T) {
 	}
 	defer h.Close()
 
-	req := httptest.NewRequest("GET", "/style.css", nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	req := httptest.NewRequest(http.MethodGet, "/unknown", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
 
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-
-	if w.Body.String() != "/* gzipped */" {
-		t.Fatalf("expected gzipped content, got %q", w.Body.String())
-	}
-	if w.Header().Get("Content-Encoding") != "gzip" {
-		t.Fatalf("expected Content-Encoding: gzip, got %q", w.Header().Get("Content-Encoding"))
-	}
-	if w.Header().Get("Content-Type") != "text/css; charset=utf-8" {
-		t.Fatalf("expected text/css content type, got %q", w.Header().Get("Content-Type"))
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("Expected status 404, got %d", rr.Code)
 	}
 }
 
-func TestRouteHandler_Web_CustomIndex(t *testing.T) {
+func TestRouteHandler_Serverless_Selection(t *testing.T) {
 	cfg := NewTestConfig(t)
+	cfg.Orch = orchestrator.New(orchestrator.Config{
+		Logger:          cfg.Resource.Logger,
+		WorkDir:         expect.NewFolder(t.TempDir()),
+		AllowedCommands: []string{"sh"},
+	})
 
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "home.htm"), []byte("HOME"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "rest-response")
+	}))
+	defer ts.Close()
+
+	uniqueWorkerOutput := "worker-response-" + fmt.Sprintf("%d", os.Getpid())
 
 	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
+		Path: "/api",
+		Serverless: alaye.Serverless{
 			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-			Index:   []string{"home.htm"},
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	if w.Body.String() != "HOME" {
-		t.Fatalf("expected HOME, got %q", w.Body.String())
-	}
-	if w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
-		t.Fatalf("expected text/html content type, got %q", w.Header().Get("Content-Type"))
-	}
-}
-
-func TestRouteHandler_Web_MethodNotAllowed(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("POST", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405, got %d", w.Code)
-	}
-}
-
-func TestRouteHandler_Web_DirectoryWithoutIndex(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "subdir"), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-			Listing: expect.Inactive,
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest(http.MethodGet, "/subdir/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for directory without index, got %d", w.Code)
-	}
-}
-
-func TestRouteHandler_Web_PathTraversalPrevented(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-
-	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("SECRET"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/files",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/files/../../../"+filepath.Base(outsideFile), nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
-		t.Fatalf("expected 404 or 403 for path traversal, got %d", w.Code)
-	}
-}
-
-func TestRouteHandler_Web_WithMiddleware(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "test.txt"), []byte("test"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-		},
-		Compression: alaye.Compression{
-			Enabled: expect.Active,
-			Type:    "gzip",
-			Level:   5,
-		},
-		Headers: alaye.Headers{
-			Enabled: expect.Active,
-			Response: alaye.Header{
-				Enabled: expect.Active,
-				Set: map[string]string{
-					"X-Custom-Header": "TestValue",
-					"Cache-Control":   "public, max-age=3600",
+			Root:    t.TempDir(),
+			Replay: []alaye.Replay{
+				{Name: "sms", URL: ts.URL, Enabled: expect.Active},
+			},
+			Workers: []alaye.Work{
+				{
+					Name:     "echo",
+					Command:  []string{"sh", "-c", `printf '%s' "$TEST_WORKER_OUTPUT"`},
+					Landlock: expect.Inactive, // sandbox not available in test environment
+					Env: map[string]expect.Value{
+						"TEST_WORKER_OUTPUT": expect.Value(uniqueWorkerOutput),
+					},
 				},
 			},
 		},
@@ -914,22 +1145,28 @@ func TestRouteHandler_Web_WithMiddleware(t *testing.T) {
 	}
 	defer h.Close()
 
-	req := httptest.NewRequest("GET", "/test.txt", nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	tests := []struct {
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{"/sms", http.StatusOK, "rest-response"},
+		{"/echo", http.StatusOK, uniqueWorkerOutput},
+	}
 
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	if w.Header().Get("X-Custom-Header") != "TestValue" {
-		t.Errorf("expected custom header, got %q", w.Header().Get("X-Custom-Header"))
-	}
-	if w.Header().Get("Cache-Control") != "public, max-age=3600" {
-		t.Errorf("expected cache control header, got %q", w.Header().Get("Cache-Control"))
-	}
-	if w.Header().Get("Vary") != "Accept-Encoding" {
-		t.Errorf("expected Vary header for compression, got %q", w.Header().Get("Vary"))
+	for _, tt := range tests {
+		req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+
+		if rr.Code != tt.wantStatus {
+			t.Errorf("Path %s: expected status %d, got %d", tt.path, tt.wantStatus, rr.Code)
+		}
+
+		gotBody := strings.TrimSpace(rr.Body.String())
+		if gotBody != tt.wantBody {
+			t.Errorf("Path %s: expected body %q, got %q", tt.path, tt.wantBody, gotBody)
+		}
 	}
 }
 
@@ -1039,19 +1276,24 @@ func TestRouteHandler_Validation(t *testing.T) {
 	}
 }
 
-func TestRouteHandler_WithJWTAuth(t *testing.T) {
+func TestRouteHandler_Web_BasicFileServing(t *testing.T) {
 	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("INDEX"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "hello.html"), []byte("HELLO"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
 
 	route := &alaye.Route{
 		Enabled: expect.Active,
 		Path:    "/",
-		JWTAuth: alaye.JWTAuth{
-			Enabled: expect.Active,
-			Secret:  "test-secret",
-		},
 		Web: alaye.Web{
 			Enabled: expect.Active,
-			Root:    alaye.WebRoot(t.TempDir()),
+			Root:    alaye.WebRoot(root),
+			Index:   []string{"index.html"},
 		},
 	}
 
@@ -1065,8 +1307,268 @@ func TestRouteHandler_WithJWTAuth(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("Expected 401 Unauthorized, got %d", w.Code)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if w.Body.String() != "INDEX" {
+		t.Fatalf("expected INDEX, got %q", w.Body.String())
+	}
+	if w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("expected text/html content type, got %q", w.Header().Get("Content-Type"))
+	}
+
+	req = httptest.NewRequest("GET", "/hello.html", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if w.Body.String() != "HELLO" {
+		t.Fatalf("expected HELLO, got %q", w.Body.String())
+	}
+}
+
+func TestRouteHandler_Web_CustomIndex(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "home.htm"), []byte("HOME"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+			Index:   []string{"home.htm"},
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if w.Body.String() != "HOME" {
+		t.Fatalf("expected HOME, got %q", w.Body.String())
+	}
+	if w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("expected text/html content type, got %q", w.Header().Get("Content-Type"))
+	}
+}
+
+func TestRouteHandler_Web_DirectoryWithoutIndex(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "subdir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+			Listing: expect.Inactive,
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/subdir/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for directory without index, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_Web_GzipPreCompressed(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(root, "style.css"), []byte("/* regular */"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "style.css.gz"), []byte("/* gzipped */"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+		},
+		Compression: alaye.Compression{
+			Enabled: expect.Active,
+			Type:    "gzip",
+			Level:   5,
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/style.css", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	if w.Body.String() != "/* gzipped */" {
+		t.Fatalf("expected gzipped content, got %q", w.Body.String())
+	}
+	if w.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", w.Header().Get("Content-Encoding"))
+	}
+	if w.Header().Get("Content-Type") != "text/css; charset=utf-8" {
+		t.Fatalf("expected text/css content type, got %q", w.Header().Get("Content-Type"))
+	}
+}
+
+func TestRouteHandler_Web_MethodNotAllowed(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("POST", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_Web_PathTraversalPrevented(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("SECRET"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/files",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/files/../../../"+filepath.Base(outsideFile), nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+		t.Fatalf("expected 404 or 403 for path traversal, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_Web_WithMiddleware(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "test.txt"), []byte("test"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+		},
+		Compression: alaye.Compression{
+			Enabled: expect.Active,
+			Type:    "gzip",
+			Level:   5,
+		},
+		Headers: alaye.Headers{
+			Enabled: expect.Active,
+			Response: alaye.Header{
+				Enabled: expect.Active,
+				Set: map[string]string{
+					"X-Custom-Header": "TestValue",
+					"Cache-Control":   "public, max-age=3600",
+				},
+			},
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/test.txt", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if w.Header().Get("X-Custom-Header") != "TestValue" {
+		t.Errorf("expected custom header, got %q", w.Header().Get("X-Custom-Header"))
+	}
+	if w.Header().Get("Cache-Control") != "public, max-age=3600" {
+		t.Errorf("expected cache control header, got %q", w.Header().Get("Cache-Control"))
+	}
+	if w.Header().Get("Vary") != "Accept-Encoding" {
+		t.Errorf("expected Vary header for compression, got %q", w.Header().Get("Vary"))
 	}
 }
 
@@ -1129,16 +1631,21 @@ func TestRouteHandler_WithCache(t *testing.T) {
 	}
 	defer h.Close()
 
-	req := httptest.NewRequest("GET", "/test.txt", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-
-	if w.Header().Get("X-Cache") != "MISS" {
-		t.Errorf("Expected X-Cache: MISS, got %q", w.Header().Get("X-Cache"))
+	// A real connection: a recorder also shows headers set after the response was sent.
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	for _, want := range []string{"MISS", "HIT"} {
+		resp, err := http.Get(srv.URL + "/test.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Cache"); got != want {
+			t.Errorf("X-Cache = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -1177,126 +1684,6 @@ func TestRouteHandler_WithCORS(t *testing.T) {
 	}
 	if w.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Errorf("Expected CORS headers, got %q", w.Header().Get("Access-Control-Allow-Origin"))
-	}
-}
-
-func TestRouteHandler_WithOAuth(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		OAuth: alaye.OAuth{
-			Enabled:      expect.Active,
-			Provider:     "google",
-			ClientID:     "test-client-id",
-			ClientSecret: "test-client-secret",
-			RedirectURL:  "https://example.com/callback",
-			CookieSecret: "16-char-secret!!!",
-		},
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(t.TempDir()),
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusTemporaryRedirect && w.Code != http.StatusFound {
-		t.Errorf("Expected redirect (302/307), got %d", w.Code)
-	}
-}
-
-func TestRouteHandler_WithForwardAuth(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	root := t.TempDir()
-	os.WriteFile(filepath.Join(root, "index.html"), []byte("ok"), def.ConfigFilePerm)
-
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer authServer.Close()
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		ForwardAuth: alaye.ForwardAuth{
-			Enabled:      expect.Active,
-			AllowPrivate: true,
-			URL:          authServer.URL,
-			Request: alaye.ForwardAuthRequest{
-				Enabled: expect.Active,
-			},
-		},
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-			Index:   []string{"index.html"},
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", w.Code)
-	}
-}
-
-func TestRouteHandler_WithWASM(t *testing.T) {
-	// Note: WASM loading occurs in Resource.handleRoute(), not in NewRoute().
-	// This test validates that NewRoute() doesn't crash on invalid WASM config.
-	// Actual WASM error handling is tested at the manager level.
-
-	cfg := NewTestConfig(t)
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("INDEX"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/",
-		Web: alaye.Web{
-			Enabled: expect.Active,
-			Root:    alaye.WebRoot(root),
-			Index:   []string{"index.html"},
-		},
-		Wasm: alaye.Wasm{
-			Enabled: expect.Active,
-			Module:  "/nonexistent/module.wasm",
-		},
-	}
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	// Since WASM isn't loaded in NewRoute(), the web handler serves the file successfully.
-	// WASM errors would only occur if the request went through Resource.handleRoute().
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	// Expect 200: web handler works; WASM validation happens at dispatch layer
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200 (WASM not loaded at route level), got %d", w.Code)
 	}
 }
 
@@ -1344,355 +1731,32 @@ func TestRouteHandler_WithFirewall(t *testing.T) {
 	}
 }
 
-func TestResolveFallback(t *testing.T) {
-	tests := []struct {
-		name           string
-		routeFallback  *alaye.Fallback
-		globalFallback *alaye.Fallback
-		wantActive     bool
-	}{
-		{
-			name: "route fallback active",
-			routeFallback: &alaye.Fallback{
-				Enabled: expect.Active,
-				Type:    "static",
-			},
-			globalFallback: nil,
-			wantActive:     true,
-		},
-		{
-			name: "route fallback unknown, global active",
-			routeFallback: &alaye.Fallback{
-				Enabled: expect.Unknown,
-			},
-			globalFallback: &alaye.Fallback{
-				Enabled: expect.Active,
-				Type:    "static",
-			},
-			wantActive: true,
-		},
-		{
-			name: "route fallback inactive",
-			routeFallback: &alaye.Fallback{
-				Enabled: expect.Inactive,
-			},
-			globalFallback: &alaye.Fallback{
-				Enabled: expect.Active,
-			},
-			wantActive: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := resolveFallback(tt.routeFallback, tt.globalFallback)
-			gotActive := result != nil && result.IsActive()
-			if gotActive != tt.wantActive {
-				t.Errorf("resolveFallback() active = %v, want %v", gotActive, tt.wantActive)
-			}
-		})
-	}
-}
-
-func TestBuildFallbackHandler_Static(t *testing.T) {
-	logger := ll.New("test").Disable()
-	fallback := &alaye.Fallback{
-		Type:        "static",
-		Body:        "test body",
-		ContentType: "text/plain",
-		StatusCode:  http.StatusServiceUnavailable,
-		CacheTTL:    300,
-	}
-
-	handler := buildFallbackHandler(fallback, logger)
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("Expected 503, got %d", w.Code)
-	}
-	if w.Body.String() != "test body" {
-		t.Errorf("Expected 'test body', got %q", w.Body.String())
-	}
-	if w.Header().Get("Content-Type") != "text/plain" {
-		t.Errorf("Expected Content-Type: text/plain, got %q", w.Header().Get("Content-Type"))
-	}
-	if !strings.Contains(w.Header().Get("Cache-Control"), "max-age=300") {
-		t.Errorf("Expected Cache-Control with max-age=300, got %q", w.Header().Get("Cache-Control"))
-	}
-}
-
-func TestBuildFallbackHandler_Redirect(t *testing.T) {
-	logger := ll.New("test").Disable()
-	fallback := &alaye.Fallback{
-		Type:        "redirect",
-		RedirectURL: "https://example.com/fallback",
-		StatusCode:  http.StatusTemporaryRedirect,
-	}
-
-	handler := buildFallbackHandler(fallback, logger)
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusTemporaryRedirect {
-		t.Errorf("Expected 307, got %d", w.Code)
-	}
-	if w.Header().Get("Location") != "https://example.com/fallback" {
-		t.Errorf("Expected Location header, got %q", w.Header().Get("Location"))
-	}
-}
-
-func TestBuildFallbackHandler_Proxy(t *testing.T) {
-	logger := ll.New("test").Disable()
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("proxied"))
-	}))
-	defer backend.Close()
-
-	fallback := &alaye.Fallback{
-		Type:     "proxy",
-		ProxyURL: backend.URL,
-	}
-
-	handler := buildFallbackHandler(fallback, logger)
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200, got %d", w.Code)
-	}
-	if w.Body.String() != "proxied" {
-		t.Errorf("Expected 'proxied', got %q", w.Body.String())
-	}
-}
-
-func TestBuildFallbackHandler_Proxy_InvalidURL(t *testing.T) {
-	logger := ll.New("test").Disable()
-	fallback := &alaye.Fallback{
-		Type:     "proxy",
-		ProxyURL: "://invalid",
-	}
-
-	handler := buildFallbackHandler(fallback, logger)
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Errorf("Expected 500, got %d", w.Code)
-	}
-}
-
-func TestBuildFallbackHandler_UnknownType(t *testing.T) {
-	logger := ll.New("test").Disable()
-	fallback := &alaye.Fallback{
-		Type: "unknown",
-	}
-
-	handler := buildFallbackHandler(fallback, logger)
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("Expected 503, got %d", w.Code)
-	}
-}
-
-func TestBuildRouteLimiter_Nil(t *testing.T) {
-	result := buildRouteLimiter(nil, nil, nil, nil)
-	if result != nil {
-		t.Error("Expected nil limiter for nil config")
-	}
-}
-
-func TestBuildRouteLimiter_Disabled(t *testing.T) {
-	rlc := &alaye.RateRoute{
-		Enabled: expect.Inactive,
-	}
-	result := buildRouteLimiter(rlc, nil, nil, nil)
-	if result != nil {
-		t.Error("Expected nil limiter for disabled config")
-	}
-}
-
-func TestBuildRouteLimiter_ACMEChallenge(t *testing.T) {
-	rlc := &alaye.RateRoute{
-		Enabled: expect.Active,
-		Rule: alaye.RateRule{
-			Enabled:  expect.Active,
-			Requests: 100,
-			Window:   expect.Duration(time.Minute),
-		},
-	}
-	global := &alaye.RateGlobal{
-		Enabled: expect.Active,
-		Rules: []alaye.RateRule{
-			{
-				Enabled:  expect.Active,
-				Prefixes: []string{"/.well-known/acme-challenge/"},
-				Requests: 1000,
-				Window:   expect.Duration(time.Minute),
-			},
-		},
-	}
-	ipMgr := zulu.NewIPManager(nil)
-	result := buildRouteLimiter(rlc, global, ipMgr, nil)
-	if result == nil {
-		t.Error("Expected non-nil limiter")
-	}
-	// Verify ACME exclusion through Handler behavior
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	wrapped := result.Handler(handler)
-	req := httptest.NewRequest("GET", "/.well-known/acme-challenge/token", nil)
-	w := httptest.NewRecorder()
-	wrapped.ServeHTTP(w, req)
-	// ACME should bypass rate limit and reach handler
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected ACME to bypass rate limit, got %d", w.Code)
-	}
-}
-
-func TestBuildRouteLimiter_MethodMatch(t *testing.T) {
-	rlc := &alaye.RateRoute{
-		Enabled: expect.Active,
-		Rule: alaye.RateRule{
-			Enabled:  expect.Active,
-			Methods:  []string{"POST"},
-			Requests: 10,
-			Window:   expect.Duration(time.Minute),
-		},
-	}
-	ipMgr := zulu.NewIPManager(nil)
-	result := buildRouteLimiter(rlc, nil, ipMgr, nil)
-	if result == nil {
-		t.Error("Expected non-nil limiter")
-	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	wrapped := result.Handler(handler)
-	req := httptest.NewRequest("GET", "/", nil)
-	rec := httptest.NewRecorder()
-	wrapped.ServeHTTP(rec, req)
-	if rec.Code == http.StatusTooManyRequests {
-		t.Error("Expected GET request to not match POST-only rule")
-	}
-	req = httptest.NewRequest("POST", "/", nil)
-	rec = httptest.NewRecorder()
-	wrapped.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
-		t.Error("Expected POST request to match rule")
-	}
-}
-
-func TestBuildRouteLimiter_PrefixMatch(t *testing.T) {
-	rlc := &alaye.RateRoute{
-		Enabled: expect.Active,
-		Rule: alaye.RateRule{
-			Enabled:  expect.Active,
-			Prefixes: []string{"/api/"},
-			Requests: 100,
-			Window:   expect.Duration(time.Minute),
-		},
-	}
-	ipMgr := zulu.NewIPManager(nil)
-	result := buildRouteLimiter(rlc, nil, ipMgr, nil)
-	if result == nil {
-		t.Error("Expected non-nil limiter")
-	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	wrapped := result.Handler(handler)
-	req := httptest.NewRequest("GET", "/other", nil)
-	rec := httptest.NewRecorder()
-	wrapped.ServeHTTP(rec, req)
-	if rec.Code == http.StatusTooManyRequests {
-		t.Error("Expected /other to not match /api/ prefix")
-	}
-	req = httptest.NewRequest("GET", "/api/users", nil)
-	rec = httptest.NewRecorder()
-	wrapped.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
-		t.Error("Expected /api/users to match /api/ prefix")
-	}
-}
-
-func TestBuildRouteLimiter_GlobalPolicy(t *testing.T) {
-	rlc := &alaye.RateRoute{
-		Enabled:   expect.Active,
-		UsePolicy: "api-policy",
-	}
-	global := &alaye.RateGlobal{
-		Enabled: expect.Active,
-		Policies: []alaye.RatePolicy{
-			{
-				Name:     "api-policy",
-				Requests: 50,
-				Window:   expect.Duration(time.Minute),
-				Burst:    10,
-				Key:      "header:X-API-Key",
-			},
-		},
-	}
-	ipMgr := zulu.NewIPManager(nil)
-	result := buildRouteLimiter(rlc, global, ipMgr, nil)
-	if result == nil {
-		t.Error("Expected non-nil limiter")
-	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	wrapped := result.Handler(handler)
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-API-Key", "test-key")
-	rec := httptest.NewRecorder()
-	wrapped.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusOK {
-		t.Error("Expected policy to match")
-	}
-}
-
-func TestFallbackRoute(t *testing.T) {
-	route := FallbackRoute("test message")
-	if route == nil {
-		t.Fatal("FallbackRoute should not return nil")
-	}
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-	route.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502, got %d", w.Code)
-	}
-	if !strings.Contains(w.Body.String(), "test message") {
-		t.Errorf("Expected 'test message' in body, got %q", w.Body.String())
-	}
-}
-
-func TestRouteHandler_ConcurrentRequests(t *testing.T) {
+func TestRouteHandler_WithForwardAuth(t *testing.T) {
 	cfg := NewTestConfig(t)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(10 * time.Millisecond)
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "index.html"), []byte("ok"), def.ConfigFilePerm)
+
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer srv.Close()
+	defer authServer.Close()
 
 	route := &alaye.Route{
 		Enabled: expect.Active,
 		Path:    "/",
-		Backends: alaye.Backend{
+		ForwardAuth: alaye.ForwardAuth{
+			Enabled:      expect.Active,
+			AllowPrivate: true,
+			URL:          authServer.URL,
+			Request: alaye.ForwardAuthRequest{
+				Enabled: expect.Active,
+			},
+		},
+		Web: alaye.Web{
 			Enabled: expect.Active,
-			Servers: alaye.NewServers(srv.URL),
+			Root:    alaye.WebRoot(root),
+			Index:   []string{"index.html"},
 		},
 	}
 
@@ -1702,176 +1766,118 @@ func TestRouteHandler_ConcurrentRequests(t *testing.T) {
 	}
 	defer h.Close()
 
-	var wg sync.WaitGroup
-	errors := make(chan error, 10)
-
-	for range 10 {
-		wg.Go(func() {
-			req := httptest.NewRequest("GET", "/", nil)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, req)
-			if w.Code != http.StatusOK {
-				errors <- fmt.Errorf("expected 200, got %d", w.Code)
-			}
-		})
-	}
-
-	wg.Wait()
-	close(errors)
-
-	for err := range errors {
-		t.Error(err)
-	}
-}
-
-func TestRouteHandler_RequestContextPropagation(t *testing.T) {
-	cfg := NewTestConfig(t)
-
-	var capturedPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedPath = r.URL.Path
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	route := &alaye.Route{
-		Enabled: expect.Active,
-		Path:    "/api",
-		Backends: alaye.Backend{
-			Enabled: expect.Active,
-			Servers: alaye.NewServers(srv.URL),
-		},
-		StripPrefixes: []string{"/api"},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest("GET", "/api/users", nil)
+	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 
-	if capturedPath != "/users" {
-		t.Errorf("Expected stripped path /users, got %q", capturedPath)
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200 OK, got %d", w.Code)
 	}
 }
 
-func TestRouteHandler_Serverless_Selection(t *testing.T) {
+func TestRouteHandler_WithJWTAuth(t *testing.T) {
 	cfg := NewTestConfig(t)
-	cfg.Orch = orchestrator.New(orchestrator.Config{
-		Logger:          cfg.Resource.Logger,
-		WorkDir:         expect.NewFolder(t.TempDir()),
-		AllowedCommands: []string{"sh"},
-	})
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "rest-response")
-	}))
-	defer ts.Close()
-
-	uniqueWorkerOutput := "worker-response-" + fmt.Sprintf("%d", os.Getpid())
-
-	route := &alaye.Route{
-		Path: "/api",
-		Serverless: alaye.Serverless{
-			Enabled: expect.Active,
-			Root:    t.TempDir(),
-			Replay: []alaye.Replay{
-				{Name: "sms", URL: ts.URL, Enabled: expect.Active},
-			},
-			Workers: []alaye.Work{
-				{
-					Name:     "echo",
-					Command:  []string{"sh", "-c", `printf '%s' "$TEST_WORKER_OUTPUT"`},
-					Landlock: expect.Inactive, // sandbox not available in test environment
-					Env: map[string]expect.Value{
-						"TEST_WORKER_OUTPUT": expect.Value(uniqueWorkerOutput),
-					},
-				},
-			},
-		},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	tests := []struct {
-		path       string
-		wantStatus int
-		wantBody   string
-	}{
-		{"/sms", http.StatusOK, "rest-response"},
-		{"/echo", http.StatusOK, uniqueWorkerOutput},
-	}
-
-	for _, tt := range tests {
-		req := httptest.NewRequest(http.MethodGet, tt.path, nil)
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-
-		if rr.Code != tt.wantStatus {
-			t.Errorf("Path %s: expected status %d, got %d", tt.path, tt.wantStatus, rr.Code)
-		}
-
-		gotBody := strings.TrimSpace(rr.Body.String())
-		if gotBody != tt.wantBody {
-			t.Errorf("Path %s: expected body %q, got %q", tt.path, tt.wantBody, gotBody)
-		}
-	}
-}
-
-// TestRouteHandler_Serverless_NotFound validates that invalid serverless endpoints return 404.
-// It ensures that the dispatcher correctly identifies and rejects unconfigured serverless tasks.
-func TestRouteHandler_Serverless_NotFound(t *testing.T) {
-	cfg := NewTestConfig(t)
-	route := &alaye.Route{
-		Path:       "/api",
-		Serverless: alaye.Serverless{Enabled: expect.Active},
-	}
-
-	h := NewRoute(cfg, route)
-	if h == nil {
-		t.Fatal("route handler should not be nil")
-	}
-	defer h.Close()
-
-	req := httptest.NewRequest(http.MethodGet, "/unknown", nil)
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("Expected status 404, got %d", rr.Code)
-	}
-}
-
-func TestNewRoute_ProtectWired(t *testing.T) {
-	cfg := NewTestConfig(t)
 	route := &alaye.Route{
 		Enabled: expect.Active,
-		Path:    "/admin",
-		Backends: alaye.Backend{
+		Path:    "/",
+		JWTAuth: alaye.JWTAuth{
 			Enabled: expect.Active,
-			Servers: []alaye.Server{{Address: "http://127.0.0.1:1"}},
+			Secret:  "test-secret",
 		},
-		Protect: alaye.Protect{
+		Web: alaye.Web{
 			Enabled: expect.Active,
-			Users:   []string{"alice:$2y$10$abcdefghijklmnopqrstuv"},
+			Root:    alaye.WebRoot(t.TempDir()),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 Unauthorized, got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_WithOAuth(t *testing.T) {
+	cfg := NewTestConfig(t)
+
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		OAuth: alaye.OAuth{
+			Enabled:      expect.Active,
+			Provider:     "google",
+			ClientID:     "test-client-id",
+			ClientSecret: "test-client-secret",
+			RedirectURL:  "https://example.com/callback",
+			CookieSecret: "16-char-secret!!!",
+		},
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(t.TempDir()),
+		},
+	}
+
+	h := NewRoute(cfg, route)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
+	}
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTemporaryRedirect && w.Code != http.StatusFound {
+		t.Errorf("Expected redirect (302/307), got %d", w.Code)
+	}
+}
+
+func TestRouteHandler_WithWASM(t *testing.T) {
+	// Note: WASM loading occurs in Resource.handleRoute(), not in NewRoute().
+	// This test validates that NewRoute() doesn't crash on invalid WASM config.
+	// Actual WASM error handling is tested at the manager level.
+
+	cfg := NewTestConfig(t)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("INDEX"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	route := &alaye.Route{
+		Enabled: expect.Active,
+		Path:    "/",
+		Web: alaye.Web{
+			Enabled: expect.Active,
+			Root:    alaye.WebRoot(root),
+			Index:   []string{"index.html"},
+		},
+		Wasm: alaye.Wasm{
+			Enabled: expect.Active,
+			Module:  "/nonexistent/module.wasm",
 		},
 	}
 	h := NewRoute(cfg, route)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("status = %d, want auth redirect", rec.Code)
+	if h == nil {
+		t.Fatal("route handler should not be nil")
 	}
-	if !strings.Contains(rec.Header().Get("Location"), "/admin/_agbero/login") {
-		t.Fatalf("location = %q", rec.Header().Get("Location"))
+	defer h.Close()
+
+	// Since WASM isn't loaded in NewRoute(), the web handler serves the file successfully.
+	// WASM errors would only occur if the request went through Resource.handleRoute().
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	// Expect 200: web handler works; WASM validation happens at dispatch layer
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200 (WASM not loaded at route level), got %d", w.Code)
 	}
 }

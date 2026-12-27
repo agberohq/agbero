@@ -76,88 +76,6 @@ func (v *Viewer) Show(dir string, horizontal bool) {
 	}
 }
 
-// showHorizontal renders entries as a multi-column grid.
-// No emoji — colour and "/" suffix distinguish dirs from files.
-func (v *Viewer) showHorizontal(entries []os.DirEntry, th Theme) {
-	if len(entries) == 0 {
-		return
-	}
-
-	dirStyle := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
-	fileStyle := lipgloss.NewStyle().Foreground(th.Primary)
-	keyStyle := lipgloss.NewStyle().Foreground(th.Warn)
-	cfgStyle := lipgloss.NewStyle().Foreground(th.Success)
-
-	var items []string
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		name := entry.Name()
-		var rendered string
-		if entry.IsDir() {
-			rendered = dirStyle.Render(name + "/")
-		} else {
-			style := v.fileStyle(info, fileStyle, keyStyle, cfgStyle)
-			rendered = style.Render(name)
-		}
-		items = append(items, rendered)
-	}
-
-	maxW := 0
-	for _, item := range items {
-		if w := lipgloss.Width(item); w > maxW {
-			maxW = w
-		}
-	}
-
-	colW := maxW + 4
-	termW := v.terminalWidth()
-	numCols := termW / colW
-	if numCols < 1 {
-		numCols = 1
-	}
-
-	for i := 0; i < len(items); i += numCols {
-		for j := 0; j < numCols && i+j < len(items); j++ {
-			fmt.Print(lipgloss.NewStyle().Width(colW).Render(items[i+j]))
-		}
-		fmt.Println()
-	}
-	fmt.Println()
-}
-
-// showVertical renders entries as a lipgloss/tree.
-// Directories expand one level; files show with size annotations.
-func (v *Viewer) showVertical(entries []os.DirEntry, th Theme) {
-	rootStyle := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
-	enumStyle := lipgloss.NewStyle().Foreground(th.Border).MarginRight(1)
-
-	t := tree.New().
-		Root(filepath.Base(v.currentDir)).
-		RootStyle(rootStyle).
-		Enumerator(tree.RoundedEnumerator).
-		EnumeratorStyle(enumStyle)
-
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-
-		if entry.IsDir() {
-			sub := v.buildSubTree(entry, th)
-			t.Child(sub)
-		} else {
-			t.Child(v.fileLabel(info, th))
-		}
-	}
-
-	fmt.Println(t.String())
-	fmt.Println()
-}
-
 // buildSubTree builds a one-level sub-tree for a directory entry.
 func (v *Viewer) buildSubTree(entry os.DirEntry, th Theme) *tree.Tree {
 	dirStyle := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
@@ -239,6 +157,88 @@ func (v *Viewer) formatSize(size int64) string {
 	default:
 		return fmt.Sprintf("%.1f MB", float64(size)/MB)
 	}
+}
+
+// showHorizontal renders entries as a multi-column grid.
+// No emoji — colour and "/" suffix distinguish dirs from files.
+func (v *Viewer) showHorizontal(entries []os.DirEntry, th Theme) {
+	if len(entries) == 0 {
+		return
+	}
+
+	dirStyle := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
+	fileStyle := lipgloss.NewStyle().Foreground(th.Primary)
+	keyStyle := lipgloss.NewStyle().Foreground(th.Warn)
+	cfgStyle := lipgloss.NewStyle().Foreground(th.Success)
+
+	var items []string
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		name := entry.Name()
+		var rendered string
+		if entry.IsDir() {
+			rendered = dirStyle.Render(name + "/")
+		} else {
+			style := v.fileStyle(info, fileStyle, keyStyle, cfgStyle)
+			rendered = style.Render(name)
+		}
+		items = append(items, rendered)
+	}
+
+	maxW := 0
+	for _, item := range items {
+		if w := lipgloss.Width(item); w > maxW {
+			maxW = w
+		}
+	}
+
+	colW := maxW + 4
+	termW := v.terminalWidth()
+	numCols := termW / colW
+	if numCols < 1 {
+		numCols = 1
+	}
+
+	for i := 0; i < len(items); i += numCols {
+		for j := 0; j < numCols && i+j < len(items); j++ {
+			fmt.Print(lipgloss.NewStyle().Width(colW).Render(items[i+j]))
+		}
+		fmt.Println()
+	}
+	fmt.Println()
+}
+
+// showVertical renders entries as a lipgloss/tree.
+// Directories expand one level; files show with size annotations.
+func (v *Viewer) showVertical(entries []os.DirEntry, th Theme) {
+	rootStyle := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
+	enumStyle := lipgloss.NewStyle().Foreground(th.Border).MarginRight(1)
+
+	t := tree.New().
+		Root(filepath.Base(v.currentDir)).
+		RootStyle(rootStyle).
+		Enumerator(tree.RoundedEnumerator).
+		EnumeratorStyle(enumStyle)
+
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+
+		if entry.IsDir() {
+			sub := v.buildSubTree(entry, th)
+			t.Child(sub)
+		} else {
+			t.Child(v.fileLabel(info, th))
+		}
+	}
+
+	fmt.Println(t.String())
+	fmt.Println()
 }
 
 func (v *Viewer) terminalWidth() int {

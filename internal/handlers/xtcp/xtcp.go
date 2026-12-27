@@ -17,20 +17,6 @@ var checkBufPool = sync.Pool{
 	},
 }
 
-func getCheckBuf() []byte {
-	return *(checkBufPool.Get().(*[]byte))
-}
-
-func putCheckBuf(b []byte) {
-	checkBufPool.Put(&b)
-}
-
-func parsePort(s string) uint16 {
-	var p uint16
-	fmt.Sscanf(s, "%d", &p)
-	return p
-}
-
 type Snapshot struct {
 	Address     string
 	Alive       bool
@@ -42,4 +28,18 @@ type Snapshot struct {
 	BytesOut    uint64
 	Datagrams   uint64
 	Latency     metrics.LatencySnapshot
+}
+
+func getCheckBuf() []byte {
+	return *(checkBufPool.Get().(*[]byte))
+}
+
+func parsePort(s string) uint16 {
+	var p uint16
+	fmt.Sscanf(s, "%d", &p)
+	return p
+}
+
+func putCheckBuf(b []byte) {
+	checkBufPool.Put(&b)
 }

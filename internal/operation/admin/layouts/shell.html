@@ -20,11 +20,11 @@
 
     <!-- Right cluster -->
     <div class="nav-right">
-        <button id="targetHostBtn" class="target-btn" title="Change target node" data-host="local">⬡</button>
+        <button id="bookmarksBtn" class="target-btn" title="Other agbero consoles" data-host="Other consoles">⬡</button>
 
         <!-- Theme picker -->
         <div class="nav-overflow" id="themeOverflow">
-            <button class="theme-toggle" id="themeToggle" title="Switch theme">◑</button>
+            <button class="theme-toggle" id="themeToggle" title="Switch theme" aria-expanded="false">◑</button>
             <div class="nav-overflow-menu" id="themeMenu" style="right:0;left:auto;min-width:160px;">
                 <div style="padding:6px 12px 4px;font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-mute);">Light</div>
                 <button class="nav-overflow-item" data-theme-pick="light">☀️  Light</button>
@@ -112,38 +112,24 @@
 </div>
 
 <!-- MODALS -->
-<div class="modal-overlay" id="targetHostModal">
+<div class="modal-overlay" id="bookmarksModal">
     <div class="modal" style="max-width:480px;">
-        <h3 style="margin:0 0 6px;">Node Manager</h3>
+        <h3 style="margin:0 0 6px;">Other consoles</h3>
         <p style="font-size:11px;color:var(--text-mute);margin:0 0 16px;">
-            Switch between Agbero nodes. The selected node is used for all API calls.
+            Bookmarks for your other agbero servers. Each opens its own console in a new tab, with its own login.
         </p>
-
-        <!-- Saved nodes list -->
         <div id="nodeList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:18px;min-height:32px;"></div>
-
-        <!-- Local shortcut -->
-        <button id="switchLocalBtn" class="btn small" style="width:100%;margin-bottom:16px;justify-content:center;">
-            ⬡ Use local node (same host)
-        </button>
-
-        <!-- Add node form -->
-        <div style="border-top:1px solid var(--border);padding-top:14px;">
-            <div style="font-size:12px;font-weight:500;margin-bottom:8px;color:var(--text-main);">Add node</div>
-            <form id="addNodeForm" style="display:flex;flex-direction:column;gap:8px;">
-                <input type="url" id="addNodeUrl" placeholder="http://10.0.0.5:9090" autocomplete="off"
-                       style="width:100%;box-sizing:border-box;">
-                <input type="text" id="addNodeLabel" placeholder="Label (optional, e.g. prod-eu)" autocomplete="off"
-                       style="width:100%;box-sizing:border-box;">
-                <div style="display:flex;gap:8px;">
-                    <button type="submit" class="btn primary" style="flex:1;">Add & Switch</button>
-                    <button type="button" class="btn close-modal" style="flex:0 0 auto;">Cancel</button>
-                </div>
-            </form>
-        </div>
+        <form id="addNodeForm" style="display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--border);padding-top:14px;">
+            <input type="url" id="addNodeUrl" placeholder="https://10.0.0.5:9090" autocomplete="off" required
+                   style="width:100%;box-sizing:border-box;">
+            <input type="text" id="addNodeLabel" placeholder="Label (optional, e.g. prod-eu)" autocomplete="off"
+                   style="width:100%;box-sizing:border-box;">
+            <div style="display:flex;gap:8px;">
+                <button type="submit" class="btn primary" style="flex:1;">Add</button>
+                <button type="button" class="btn close-modal" style="flex:0 0 auto;">Close</button>
+            </div>
+        </form>
     </div>
-</div>
-
 </div>
 
 <div class="modal-overlay" id="loginModal">
@@ -152,45 +138,17 @@
         <div class="login-brand">AGBERO <span>ADMIN</span></div>
         <div class="login-sub">Admin Console</div>
 
-        <!-- Node row — always visible -->
-        <div class="login-node" id="loginNodeRow">
-            <span class="login-node-label">NODE</span>
-            <span class="login-node-value" id="loginNodeDisplay">local</span>
-            <button type="button" id="loginEditNodeBtn" class="btn-link">change</button>
-            <span id="loginServerDot" style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;font-size:10px;color:var(--text-mute);">
-                <span id="loginServerDotCircle" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--text-mute);transition:background .3s;"></span>
-                <span id="loginServerDotLabel"></span>
-            </span>
-        </div>
-
-        <!-- Node panel — hidden until "change" clicked -->
-        <div id="loginNodeEdit" class="login-node-panel">
-            <div id="loginNodeList" class="login-node-list"></div>
-            <div class="login-node-add">
-                <input type="text" id="loginNodeLabel"
-                       placeholder="Label (e.g. Production)"
-                       autocomplete="off" class="login-node-add-label">
-                <input type="url" id="loginTargetHost"
-                       placeholder="https://10.0.0.5:9090"
-                       autocomplete="off" class="login-node-add-url">
-                <div class="login-node-add-actions">
-                    <button type="button" id="loginSaveHostBtn" class="btn small">Add</button>
-                    <button type="button" id="loginResetHostBtn" class="btn small">Use local</button>
-                </div>
-            </div>
-        </div>
-
         <!-- View: probing — shown while GET /status is in flight -->
         <div id="loginViewProbing" style="display:none;text-align:center;padding:24px 0;">
             <div class="login-spinner"></div>
-            <div style="font-size:12px;color:var(--text-mute);margin-top:12px;" id="loginProbingLabel">Checking node…</div>
+            <div style="font-size:12px;color:var(--text-mute);margin-top:12px;">Connecting…</div>
         </div>
 
         <!-- View: locked — keeper is locked, admin unavailable -->
         <div id="loginViewLocked" style="display:none;text-align:center;padding:16px 0;">
             <div style="font-size:28px;margin-bottom:10px;">🔒</div>
-            <div style="font-size:13px;font-weight:600;color:var(--text-main);margin-bottom:6px;">Secret store is locked</div>
-            <div style="font-size:11px;color:var(--text-mute);margin-bottom:20px;line-height:1.5;">
+            <div style="font-size:13px;font-weight:600;color:var(--text-main);margin-bottom:6px;" id="loginLockedTitle">Secret store is locked</div>
+            <div style="font-size:11px;color:var(--text-mute);margin-bottom:20px;line-height:1.5;" id="loginLockedMsg">
                 An administrator must unlock the secret store before login is available.
             </div>
             <div style="font-size:11px;color:var(--text-mute);margin-bottom:16px;" id="loginRetryLabel"></div>

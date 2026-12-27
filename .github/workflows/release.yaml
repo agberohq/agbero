@@ -156,14 +156,7 @@ jobs:
             out="${out}.exe"
           fi
 
-          go build \
-            -trimpath \
-            -buildvcs=true \
-            -ldflags="-s -w \
-              -X github.com/agberohq/agbero/internal/core/woos.Version=${VERSION} \
-              -X github.com/agberohq/agbero/internal/core/woos.Commit=${commit} \
-              -X github.com/agberohq/agbero/internal/core/woos.Date=${build_date}" \
-            -o "$out" ./cmd/agbero
+          make build OUT="$out" VERSION="$VERSION" COMMIT="$commit" DATE="$build_date"
 
           file "$out" || true
 

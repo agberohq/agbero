@@ -5,14 +5,10 @@ import (
 	"testing"
 )
 
-func TestKeeperPassphrasePathsExcludesDefault(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "agbero.hcl")
-
-	paths := keeperPassphrasePaths(configPath, "")
-	want := filepath.Join(dir, "keeper.passphrase")
-	if !paths[want] {
-		t.Fatalf("default passphrase path %q not excluded: %#v", want, paths)
+func TestKeeperPassphrasePathsEmptyConfig(t *testing.T) {
+	paths := keeperPassphrasePaths("", "")
+	if len(paths) != 1 {
+		t.Fatalf("expected exactly the default path, got %#v", paths)
 	}
 }
 
@@ -30,9 +26,13 @@ func TestKeeperPassphrasePathsExcludesConfiguredFile(t *testing.T) {
 	}
 }
 
-func TestKeeperPassphrasePathsEmptyConfig(t *testing.T) {
-	paths := keeperPassphrasePaths("", "")
-	if len(paths) != 1 {
-		t.Fatalf("expected exactly the default path, got %#v", paths)
+func TestKeeperPassphrasePathsExcludesDefault(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "agbero.hcl")
+
+	paths := keeperPassphrasePaths(configPath, "")
+	want := filepath.Join(dir, "keeper.passphrase")
+	if !paths[want] {
+		t.Fatalf("default passphrase path %q not excluded: %#v", want, paths)
 	}
 }

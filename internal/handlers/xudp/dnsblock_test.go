@@ -6,12 +6,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/middleware/dnsblock"
-	"github.com/olekukonko/ll"
 )
+
+// buildDNSQueryWithTXID wraps the existing buildDNSQuery (dns_test.go) and
+// overwrites the transaction ID bytes, so tests can verify txid mirroring.
+func buildDNSQueryWithTXID(txid uint16, domain string) []byte {
+	q := buildDNSQuery(domain) // reuses dns_test.go helper (always txid=0x1234)
+	q[0] = byte(txid >> 8)
+	q[1] = byte(txid)
+	return q
+}
+
+// isNXDOMAIN checks if a DNS response has RCODE=3.
+func isNXDOMAIN(resp []byte) bool {
+	return len(resp) >= 12 && resp[3]&0x0F == 3
+}
+
+// isResponse checks if the QR bit is set.
+func isResponse(resp []byte) bool {
+	return len(resp) >= 12 && resp[2]&0x80 != 0
+}
 
 // newTestProxy builds a started xudp.Proxy on a random UDP port.
 func newTestProxy(t *testing.T) *Proxy {
@@ -92,38 +112,68 @@ func sendDNSQuery(t *testing.T, proxyAddr string, query []byte) []byte {
 	return buf[:n]
 }
 
-// buildDNSQueryWithTXID wraps the existing buildDNSQuery (dns_test.go) and
-// overwrites the transaction ID bytes, so tests can verify txid mirroring.
-func buildDNSQueryWithTXID(txid uint16, domain string) []byte {
-	q := buildDNSQuery(domain) // reuses dns_test.go helper (always txid=0x1234)
-	q[0] = byte(txid >> 8)
-	q[1] = byte(txid)
-	return q
+func TestDNSBlock_IsZero(t *testing.T) {
+	zero := alaye.DNSBlock{}
+	if !zero.IsZero() {
+		t.Error("empty DNSBlock.IsZero() should return true")
+	}
+	nonZero := alaye.DNSBlock{Mode: "nxdomain"}
+	if nonZero.IsZero() {
+		t.Error("DNSBlock with Mode set IsZero() should return false")
+	}
 }
 
-// isNXDOMAIN checks if a DNS response has RCODE=3.
-func isNXDOMAIN(resp []byte) bool {
-	return len(resp) >= 12 && resp[3]&0x0F == 3
+func TestDNSBlock_Validate_Disabled_SkipsAll(t *testing.T) {
+	d := alaye.DNSBlock{Enabled: expect.Inactive, Mode: "refuse", Refresh: -1}
+	if err := d.Validate(); err != nil {
+		t.Errorf("disabled DNSBlock should skip validation, got: %v", err)
+	}
 }
 
-// isResponse checks if the QR bit is set.
-func isResponse(resp []byte) bool {
-	return len(resp) >= 12 && resp[2]&0x80 != 0
+func TestDNSBlock_Validate_InvalidMode(t *testing.T) {
+	d := alaye.DNSBlock{Enabled: expect.Active, Mode: "refuse"}
+	if err := d.Validate(); err == nil {
+		t.Error("expected error for unsupported mode, got nil")
+	}
 }
 
-// WithBlocklist — install/nil
-
-func TestProxy_WithBlocklist_NilSafe(t *testing.T) {
-	p := newTestProxy(t)
-	p.WithBlocklist(nil) // must not panic
+func TestDNSBlock_Validate_NegativeRefresh(t *testing.T) {
+	d := alaye.DNSBlock{Enabled: expect.Active, Refresh: -1}
+	if err := d.Validate(); err == nil {
+		t.Error("expected error for negative refresh, got nil")
+	}
 }
 
-func TestProxy_WithBlocklist_Set(t *testing.T) {
+func TestDNSBlock_Validate_Valid(t *testing.T) {
+	cases := []alaye.DNSBlock{
+		{Enabled: expect.Inactive},
+		{Enabled: expect.Active, Mode: "nxdomain"},
+		{Enabled: expect.Active, Mode: "drop"},
+		{Enabled: expect.Active, Mode: "", Domains: []string{"ads.com"}},
+	}
+	for i, c := range cases {
+		if err := c.Validate(); err != nil {
+			t.Errorf("case[%d]: Validate() unexpected error: %v", i, err)
+		}
+	}
+}
+
+// Allowed domain — forwarded to backend (echoed back)
+
+func TestProxy_AllowedDomain_Forwarded(t *testing.T) {
 	bl := dnsblock.New(ll.New("test").Disable())
-	p := newTestProxy(t)
-	p.WithBlocklist(bl)
-	if p.blocklist == nil {
-		t.Error("WithBlocklist should set p.blocklist")
+	bl.Add("blocked.com")
+
+	proxy, _ := newTestProxyWithBackend(t, bl)
+
+	query := buildDNSQuery("allowed.com")
+	resp := sendDNSQuery(t, proxy.Listen, query)
+
+	if isNXDOMAIN(resp) {
+		t.Error("allowed domain should not receive NXDOMAIN")
+	}
+	if !bytes.Equal(resp, query) {
+		t.Error("echo backend should return query verbatim")
 	}
 }
 
@@ -151,67 +201,6 @@ func TestProxy_BlockedDomain_NXDOMAIN(t *testing.T) {
 	}
 }
 
-// Allowed domain — forwarded to backend (echoed back)
-
-func TestProxy_AllowedDomain_Forwarded(t *testing.T) {
-	bl := dnsblock.New(ll.New("test").Disable())
-	bl.Add("blocked.com")
-
-	proxy, _ := newTestProxyWithBackend(t, bl)
-
-	query := buildDNSQuery("allowed.com")
-	resp := sendDNSQuery(t, proxy.Listen, query)
-
-	if isNXDOMAIN(resp) {
-		t.Error("allowed domain should not receive NXDOMAIN")
-	}
-	if !bytes.Equal(resp, query) {
-		t.Error("echo backend should return query verbatim")
-	}
-}
-
-// No blocklist — traffic passes through normally
-
-func TestProxy_NoBlocklist_PassThrough(t *testing.T) {
-	proxy, _ := newTestProxyWithBackend(t, nil)
-
-	query := buildDNSQuery("example.com")
-	resp := sendDNSQuery(t, proxy.Listen, query)
-
-	if isNXDOMAIN(resp) {
-		t.Error("without blocklist, all domains should pass through")
-	}
-	if !bytes.Equal(resp, query) {
-		t.Error("echo backend should return query verbatim")
-	}
-}
-
-// Wildcard blocking
-
-func TestProxy_WildcardDomain_Blocked(t *testing.T) {
-	bl := dnsblock.New(ll.New("test").Disable())
-	bl.Add("*.ads.example.com")
-
-	proxy, _ := newTestProxyWithBackend(t, bl)
-
-	resp := sendDNSQuery(t, proxy.Listen, buildDNSQuery("sub.ads.example.com"))
-	if !isNXDOMAIN(resp) {
-		t.Error("wildcard-blocked subdomain should receive NXDOMAIN")
-	}
-}
-
-func TestProxy_WildcardDomain_ParentNotBlocked(t *testing.T) {
-	bl := dnsblock.New(ll.New("test").Disable())
-	bl.Add("*.ads.example.com")
-
-	proxy, _ := newTestProxyWithBackend(t, bl)
-
-	resp := sendDNSQuery(t, proxy.Listen, buildDNSQuery("example.com"))
-	if isNXDOMAIN(resp) {
-		t.Error("parent domain should not be blocked by wildcard entry")
-	}
-}
-
 // Multiple domains — independent block decisions
 
 func TestProxy_MixedDomains(t *testing.T) {
@@ -234,49 +223,19 @@ func TestProxy_MixedDomains(t *testing.T) {
 	}
 }
 
-func TestDNSBlock_Validate_Valid(t *testing.T) {
-	cases := []alaye.DNSBlock{
-		{Enabled: expect.Inactive},
-		{Enabled: expect.Active, Mode: "nxdomain"},
-		{Enabled: expect.Active, Mode: "drop"},
-		{Enabled: expect.Active, Mode: "", Domains: []string{"ads.com"}},
-	}
-	for i, c := range cases {
-		if err := c.Validate(); err != nil {
-			t.Errorf("case[%d]: Validate() unexpected error: %v", i, err)
-		}
-	}
-}
+// No blocklist — traffic passes through normally
 
-func TestDNSBlock_Validate_InvalidMode(t *testing.T) {
-	d := alaye.DNSBlock{Enabled: expect.Active, Mode: "refuse"}
-	if err := d.Validate(); err == nil {
-		t.Error("expected error for unsupported mode, got nil")
-	}
-}
+func TestProxy_NoBlocklist_PassThrough(t *testing.T) {
+	proxy, _ := newTestProxyWithBackend(t, nil)
 
-func TestDNSBlock_Validate_NegativeRefresh(t *testing.T) {
-	d := alaye.DNSBlock{Enabled: expect.Active, Refresh: -1}
-	if err := d.Validate(); err == nil {
-		t.Error("expected error for negative refresh, got nil")
-	}
-}
+	query := buildDNSQuery("example.com")
+	resp := sendDNSQuery(t, proxy.Listen, query)
 
-func TestDNSBlock_Validate_Disabled_SkipsAll(t *testing.T) {
-	d := alaye.DNSBlock{Enabled: expect.Inactive, Mode: "refuse", Refresh: -1}
-	if err := d.Validate(); err != nil {
-		t.Errorf("disabled DNSBlock should skip validation, got: %v", err)
+	if isNXDOMAIN(resp) {
+		t.Error("without blocklist, all domains should pass through")
 	}
-}
-
-func TestDNSBlock_IsZero(t *testing.T) {
-	zero := alaye.DNSBlock{}
-	if !zero.IsZero() {
-		t.Error("empty DNSBlock.IsZero() should return true")
-	}
-	nonZero := alaye.DNSBlock{Mode: "nxdomain"}
-	if nonZero.IsZero() {
-		t.Error("DNSBlock with Mode set IsZero() should return false")
+	if !bytes.Equal(resp, query) {
+		t.Error("echo backend should return query verbatim")
 	}
 }
 
@@ -309,5 +268,47 @@ func TestProxy_Validate_DNSBlock_Valid(t *testing.T) {
 	}
 	if err := p.Validate(); err != nil {
 		t.Errorf("Proxy.Validate() unexpected error: %v", err)
+	}
+}
+
+// Wildcard blocking
+
+func TestProxy_WildcardDomain_Blocked(t *testing.T) {
+	bl := dnsblock.New(ll.New("test").Disable())
+	bl.Add("*.ads.example.com")
+
+	proxy, _ := newTestProxyWithBackend(t, bl)
+
+	resp := sendDNSQuery(t, proxy.Listen, buildDNSQuery("sub.ads.example.com"))
+	if !isNXDOMAIN(resp) {
+		t.Error("wildcard-blocked subdomain should receive NXDOMAIN")
+	}
+}
+
+func TestProxy_WildcardDomain_ParentNotBlocked(t *testing.T) {
+	bl := dnsblock.New(ll.New("test").Disable())
+	bl.Add("*.ads.example.com")
+
+	proxy, _ := newTestProxyWithBackend(t, bl)
+
+	resp := sendDNSQuery(t, proxy.Listen, buildDNSQuery("example.com"))
+	if isNXDOMAIN(resp) {
+		t.Error("parent domain should not be blocked by wildcard entry")
+	}
+}
+
+// WithBlocklist — install/nil
+
+func TestProxy_WithBlocklist_NilSafe(t *testing.T) {
+	p := newTestProxy(t)
+	p.WithBlocklist(nil) // must not panic
+}
+
+func TestProxy_WithBlocklist_Set(t *testing.T) {
+	bl := dnsblock.New(ll.New("test").Disable())
+	p := newTestProxy(t)
+	p.WithBlocklist(bl)
+	if p.blocklist == nil {
+		t.Error("WithBlocklist should set p.blocklist")
 	}
 }

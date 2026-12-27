@@ -12,10 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/ll/lx"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // Process encapsulates a single worker invocation.  AllowedCommands is

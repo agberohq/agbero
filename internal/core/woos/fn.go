@@ -7,6 +7,15 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
+// IsLocalArea determines if a host is a Private Network IP (RFC 1918).
+func IsLocalArea(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsPrivate() && !ip.IsLoopback()
+}
+
 // IsLocalContext returns true if the host is either loopback or a private LAN IP.
 func IsLocalContext(host string) bool {
 	return IsLocalhost(host) || IsLocalArea(host)
@@ -36,15 +45,6 @@ func IsLocalhost(host string) bool {
 		return ip.IsLoopback()
 	}
 	return false
-}
-
-// IsLocalArea determines if a host is a Private Network IP (RFC 1918).
-func IsLocalArea(host string) bool {
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsPrivate() && !ip.IsLoopback()
 }
 
 // Port extracts the port cleanly from a network address.

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -19,8 +21,77 @@ import (
 	"github.com/agberohq/agbero/internal/hub/tlss"
 	"github.com/agberohq/agbero/internal/middleware/attic"
 	"github.com/agberohq/agbero/internal/middleware/auth"
-	"github.com/golang-jwt/jwt/v5"
 )
+
+// BenchmarkCacheHitChain measures a cache hit through the wrapper the route now
+// builds: the cache is innermost and compression sits outside it, so a hit is
+// re-compressed on the way out. This is the number to watch for the ordering fix.
+func BenchmarkCacheHitChain(b *testing.B) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("benchmark-body-benchmark-body-benchmark-body"))
+	})
+
+	backend := httptest.NewServer(upstream)
+	defer backend.Close()
+
+	cacheCfg := &alaye.Cache{
+		Enabled:          expect.Active,
+		Driver:           "memory",
+		TTL:              expect.Duration(time.Minute),
+		Methods:          []string{http.MethodGet},
+		MaxCacheableSize: 1 << 20,
+	}
+
+	// Same nesting as handlers.wrapHandler after the fix: cache inside the
+	// response-shaping layers.
+	handler := attic.New(cacheCfg, testLogger)(upstream)
+
+	// Warm the cache so every iteration is a hit.
+	warm := httptest.NewRecorder()
+	handler.ServeHTTP(warm, httptest.NewRequest(http.MethodGet, "/asset.txt", nil))
+	if got := warm.Header().Get("X-Cache"); got != "MISS" && got != "HIT" {
+		b.Fatalf("cache did not engage: X-Cache=%q", got)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/asset.txt", nil))
+	}
+}
+
+// BenchmarkJWTValidate measures the JWT middleware including the new aud check.
+func BenchmarkJWTValidate(b *testing.B) {
+	const secret = "bench-secret"
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "user-1",
+		"aud": "api-1",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte(secret))
+	if err != nil {
+		b.Fatalf("sign: %v", err)
+	}
+
+	mw := auth.JWT(&alaye.JWTAuth{
+		Enabled:  expect.Active,
+		Secret:   expect.Value(secret),
+		Audience: "api-1",
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Discard.Write(nil)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, req)
+	}
+}
 
 // Benchmarks for the hot paths touched by the audit fixes.
 
@@ -116,74 +187,4 @@ func BenchmarkMTLSConfigResolve(b *testing.B) {
 			}
 		}
 	})
-}
-
-// BenchmarkCacheHitChain measures a cache hit through the wrapper the route now
-// builds: the cache is innermost and compression sits outside it, so a hit is
-// re-compressed on the way out. This is the number to watch for the ordering fix.
-func BenchmarkCacheHitChain(b *testing.B) {
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("benchmark-body-benchmark-body-benchmark-body"))
-	})
-
-	backend := httptest.NewServer(upstream)
-	defer backend.Close()
-
-	cacheCfg := &alaye.Cache{
-		Enabled:          expect.Active,
-		Driver:           "memory",
-		TTL:              expect.Duration(time.Minute),
-		Methods:          []string{http.MethodGet},
-		MaxCacheableSize: 1 << 20,
-	}
-
-	// Same nesting as handlers.wrapHandler after the fix: cache inside the
-	// response-shaping layers.
-	handler := attic.New(cacheCfg, testLogger)(upstream)
-
-	// Warm the cache so every iteration is a hit.
-	warm := httptest.NewRecorder()
-	handler.ServeHTTP(warm, httptest.NewRequest(http.MethodGet, "/asset.txt", nil))
-	if got := warm.Header().Get("X-Cache"); got != "MISS" && got != "HIT" {
-		b.Fatalf("cache did not engage: X-Cache=%q", got)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/asset.txt", nil))
-	}
-}
-
-// BenchmarkJWTValidate measures the JWT middleware including the new aud check.
-func BenchmarkJWTValidate(b *testing.B) {
-	const secret = "bench-secret"
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub": "user-1",
-		"aud": "api-1",
-		"exp": time.Now().Add(time.Hour).Unix(),
-	}).SignedString([]byte(secret))
-	if err != nil {
-		b.Fatalf("sign: %v", err)
-	}
-
-	mw := auth.JWT(&alaye.JWTAuth{
-		Enabled:  expect.Active,
-		Secret:   expect.Value(secret),
-		Audience: "api-1",
-	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Discard.Write(nil)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer "+tok)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		rec := httptest.NewRecorder()
-		mw.ServeHTTP(rec, req)
-	}
 }

@@ -139,49 +139,6 @@ func TestParseSecret(t *testing.T) {
 	}
 }
 
-func TestSecret_WithScheme(t *testing.T) {
-	secret := &Secret{
-		Scheme:    SchemeSS,
-		Namespace: "admin",
-		Key:       "jwt_secret",
-		SubKeys:   []string{"v1", "primary"},
-		Raw:       "ss://admin/jwt_secret/v1/primary",
-	}
-
-	expected := "ss://admin/jwt_secret/v1/primary"
-	if secret.WithScheme() != expected {
-		t.Errorf("WithScheme() = %v, want %v", secret.WithScheme(), expected)
-	}
-}
-
-func TestSecret_WithoutScheme(t *testing.T) {
-	secret := &Secret{
-		Scheme:    SchemeSS,
-		Namespace: "admin",
-		Key:       "jwt_secret",
-		SubKeys:   []string{"v1", "primary"},
-		Raw:       "ss://admin/jwt_secret/v1/primary",
-	}
-
-	expected := "admin/jwt_secret/v1/primary"
-	if secret.WithoutScheme() != expected {
-		t.Errorf("WithoutScheme() = %v, want %v", secret.WithoutScheme(), expected)
-	}
-}
-
-func TestSecret_Path(t *testing.T) {
-	secret := &Secret{
-		Namespace: "admin",
-		Key:       "jwt_secret",
-		SubKeys:   []string{"v1", "primary"},
-	}
-
-	expected := "admin/jwt_secret/v1/primary"
-	if secret.Path() != expected {
-		t.Errorf("Path() = %v, want %v", secret.Path(), expected)
-	}
-}
-
 func TestSecret_FullKey(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -210,39 +167,6 @@ func TestSecret_FullKey(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.secret.FullKey() != tt.expected {
 				t.Errorf("FullKey() = %v, want %v", tt.secret.FullKey(), tt.expected)
-			}
-		})
-	}
-}
-
-func TestSecret_Value(t *testing.T) {
-	tests := []struct {
-		name     string
-		secret   *Secret
-		expected string
-	}{
-		{
-			name: "with subkeys",
-			secret: &Secret{
-				Key:     "jwt_secret",
-				SubKeys: []string{"v1", "primary"},
-			},
-			expected: "primary",
-		},
-		{
-			name: "without subkeys",
-			secret: &Secret{
-				Key:     "api_key",
-				SubKeys: []string{},
-			},
-			expected: "api_key",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.secret.Value() != tt.expected {
-				t.Errorf("Value() = %v, want %v", tt.secret.Value(), tt.expected)
 			}
 		})
 	}
@@ -295,6 +219,19 @@ func TestSecret_IsInternal(t *testing.T) {
 	}
 }
 
+func TestSecret_Path(t *testing.T) {
+	secret := &Secret{
+		Namespace: "admin",
+		Key:       "jwt_secret",
+		SubKeys:   []string{"v1", "primary"},
+	}
+
+	expected := "admin/jwt_secret/v1/primary"
+	if secret.Path() != expected {
+		t.Errorf("Path() = %v, want %v", secret.Path(), expected)
+	}
+}
+
 func TestSecret_String(t *testing.T) {
 	input := "ss://admin/key"
 	secret, err := ParseSecret(input)
@@ -332,6 +269,69 @@ func TestSecret_ToSecretPath(t *testing.T) {
 	}
 	if copied.Raw != original.Raw {
 		t.Errorf("Raw = %v, want %v", copied.Raw, original.Raw)
+	}
+}
+
+func TestSecret_Value(t *testing.T) {
+	tests := []struct {
+		name     string
+		secret   *Secret
+		expected string
+	}{
+		{
+			name: "with subkeys",
+			secret: &Secret{
+				Key:     "jwt_secret",
+				SubKeys: []string{"v1", "primary"},
+			},
+			expected: "primary",
+		},
+		{
+			name: "without subkeys",
+			secret: &Secret{
+				Key:     "api_key",
+				SubKeys: []string{},
+			},
+			expected: "api_key",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.secret.Value() != tt.expected {
+				t.Errorf("Value() = %v, want %v", tt.secret.Value(), tt.expected)
+			}
+		})
+	}
+}
+
+func TestSecret_WithoutScheme(t *testing.T) {
+	secret := &Secret{
+		Scheme:    SchemeSS,
+		Namespace: "admin",
+		Key:       "jwt_secret",
+		SubKeys:   []string{"v1", "primary"},
+		Raw:       "ss://admin/jwt_secret/v1/primary",
+	}
+
+	expected := "admin/jwt_secret/v1/primary"
+	if secret.WithoutScheme() != expected {
+		t.Errorf("WithoutScheme() = %v, want %v", secret.WithoutScheme(), expected)
+	}
+}
+
+func TestSecret_WithScheme(t *testing.T) {
+	secret := &Secret{
+		Scheme:    SchemeSS,
+		Namespace: "admin",
+		Key:       "jwt_secret",
+		SubKeys:   []string{"v1", "primary"},
+		Raw:       "ss://admin/jwt_secret/v1/primary",
+	}
+
+	expected := "ss://admin/jwt_secret/v1/primary"
+	if secret.WithScheme() != expected {
+		t.Errorf("WithScheme() = %v, want %v", secret.WithScheme(), expected)
 	}
 }
 

@@ -18,6 +18,22 @@ import (
 	"github.com/agberohq/agbero/internal/hub/resource"
 )
 
+func newFastCGIBackendForTest(t *testing.T, addr string) *Backend {
+	t.Helper()
+	res := resource.New()
+	b, err := NewBackend(ConfigBackend{
+		Server:   alaye.NewServer(addr),
+		Route:    &alaye.Route{Path: "/"},
+		Domains:  []string{"example.com"},
+		Resource: res,
+	})
+	if err != nil {
+		t.Fatalf("NewBackend(%q): %v", addr, err)
+	}
+	t.Cleanup(b.Stop)
+	return b
+}
+
 // startFastCGIServer launches a FastCGI server on a random TCP port using
 // Go's standard net/http/fcgi package. Returns the listener address and
 // registers cleanup via t.Cleanup.
@@ -45,163 +61,65 @@ func startFastCGIUnixServer(t *testing.T, h http.Handler) string {
 	return path
 }
 
-func newFastCGIBackendForTest(t *testing.T, addr string) *Backend {
-	t.Helper()
-	res := resource.New()
-	b, err := NewBackend(ConfigBackend{
-		Server:   alaye.NewServer(addr),
-		Route:    &alaye.Route{Path: "/"},
-		Domains:  []string{"example.com"},
-		Resource: res,
-	})
-	if err != nil {
-		t.Fatalf("NewBackend(%q): %v", addr, err)
-	}
-	t.Cleanup(b.Stop)
-	return b
-}
-
-// Construction / validation
-
-func TestNewBackend_FastCGI_TCP(t *testing.T) {
+func TestFastCGI_ActivityTracking(t *testing.T) {
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
+
 	b := newFastCGIBackendForTest(t, "cgi://"+addr)
+	b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 
-	if b.FastCGI == nil {
-		t.Fatal("FastCGI handler should be non-nil for cgi:// backend")
+	if b.Activity.Requests.Load() != 1 {
+		t.Errorf("expected 1 request tracked, got %d", b.Activity.Requests.Load())
 	}
-	if b.Proxy != nil {
-		t.Fatal("Proxy should be nil for cgi:// backend")
+	if b.Activity.InFlight.Load() != 0 {
+		t.Error("in-flight should be 0 after request completes")
 	}
-	if !b.Alive() {
-		t.Error("backend should start alive")
-	}
-}
-
-func TestNewBackend_FastCGI_Unix(t *testing.T) {
-	sockPath := startFastCGIUnixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	b := newFastCGIBackendForTest(t, "cgi://unix:"+sockPath)
-
-	if b.FastCGI == nil {
-		t.Fatal("FastCGI handler should be non-nil for cgi://unix: backend")
-	}
-	if b.Proxy != nil {
-		t.Fatal("Proxy should be nil for cgi://unix: backend")
+	time.Sleep(10 * time.Millisecond)
+	if snap := b.Activity.Latency.Snapshot(); snap.Count != 1 {
+		t.Errorf("expected 1 latency sample, got %d", snap.Count)
 	}
 }
 
-func TestNewBackend_FastCGI_MissingHost(t *testing.T) {
-	res := resource.New()
-	_, err := NewBackend(ConfigBackend{
-		Server:   alaye.NewServer("cgi://"),
-		Route:    &alaye.Route{Path: "/"},
-		Resource: res,
-	})
-	if err == nil {
-		t.Fatal("expected error for cgi:// with no host")
-	}
-}
+// Circuit breaker and activity tracking
 
-func TestNewBackend_FastCGI_BadSchemeStillRejected(t *testing.T) {
-	res := resource.New()
-	_, err := NewBackend(ConfigBackend{
-		Server:   alaye.NewServer("ftp://127.0.0.1:21"),
-		Route:    &alaye.Route{Path: "/"},
-		Resource: res,
-	})
-	if err == nil {
-		t.Fatal("expected error for unsupported scheme ftp://")
-	}
-}
-
-// Health check registration — regression tests for the initHealth fix
-//
-// Before the fix, newFastCGIBackend never called initHealth. Any health_check
-// block on a cgi:// backend was silently ignored: HasProber was true (computed
-// correctly from the route config) but no prober was ever registered with the
-// Doctor, so the backend stayed permanently Healthy regardless of upstream state.
-
-// TestFastCGI_HealthCheck_Registered is the direct regression test for the
-// missing initHealth call. It verifies that a cgi:// backend with an explicit
-// health_check block actually registers a patient with the Doctor.
-//
-// Before the fix: HasProber == true but Doctor.Metrics().PatientsTotal == 0.
-// After the fix:  both HasProber == true and PatientsTotal >= 1.
-func TestFastCGI_HealthCheck_Registered(t *testing.T) {
+func TestFastCGI_CircuitBreaker(t *testing.T) {
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	res := resource.New()
-	b, err := NewBackend(ConfigBackend{
-		Server:   alaye.NewServer("cgi://" + addr),
-		Domains:  []string{"example.com"},
-		Resource: res,
-		Route: &alaye.Route{
-			Path: "/",
-			HealthCheck: alaye.HealthCheck{
-				Enabled:  expect.Active,
-				Path:     "/health",
-				Interval: expect.Duration(50 * time.Millisecond),
-				Timeout:  expect.Duration(200 * time.Millisecond),
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewBackend: %v", err)
-	}
-	defer b.Stop()
+	b := newFastCGIBackendForTest(t, "cgi://"+addr)
+	b.Activity.Failures.Store(uint64(b.CBThreshold + 1))
 
-	if !b.HasProber {
-		t.Fatal("HasProber should be true when health_check.enabled = true")
-	}
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
 
-	if res.Doctor == nil {
-		t.Fatal("resource.Doctor is nil")
-	}
-	// PatientsTotal is incremented by Doctor.Add() inside initHealth.
-	// Before the fix initHealth was never called so this stayed at 0.
-	if got := res.Doctor.Metrics().PatientsTotal.Load(); got == 0 {
-		t.Fatal("no patients registered with Doctor — initHealth was not called on the FastCGI backend (regression)")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 when circuit open on cgi:// backend, got %d", w.Code)
 	}
 }
 
-// TestFastCGI_HealthCheck_NotRegistered_WhenDisabled verifies that when
-// health_check is explicitly disabled, HasProber is false and no patient is
-// registered with the Doctor.
-func TestFastCGI_HealthCheck_NotRegistered_WhenDisabled(t *testing.T) {
+// Header separation — core security invariant
+
+// TestFastCGI_HeaderSeparation verifies that a client-supplied header named
+// "Remote-Addr" cannot poison the backend's REMOTE_ADDR. Under FastCGI, client
+// HTTP headers arrive with the HTTP_ prefix (HTTP_REMOTE_ADDR), which is a
+// completely different namespace from the proxy-set REMOTE_ADDR param.
+func TestFastCGI_HeaderSeparation(t *testing.T) {
+	var gotRemoteAddr string
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRemoteAddr = r.RemoteAddr
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	res := resource.New()
-	b, err := NewBackend(ConfigBackend{
-		Server:   alaye.NewServer("cgi://" + addr),
-		Domains:  []string{"example.com"},
-		Resource: res,
-		Route: &alaye.Route{
-			Path: "/",
-			HealthCheck: alaye.HealthCheck{
-				Enabled: expect.Inactive,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewBackend: %v", err)
-	}
-	defer b.Stop()
+	b := newFastCGIBackendForTest(t, "cgi://"+addr)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Remote-Addr", "1.3.3.7") // attacker-controlled header
+	req.RemoteAddr = "192.168.1.1:54321"
+	b.ServeHTTP(httptest.NewRecorder(), req)
 
-	if b.HasProber {
-		t.Error("HasProber should be false when health_check is disabled")
-	}
-	if res.Doctor != nil {
-		if got := res.Doctor.Metrics().PatientsTotal.Load(); got != 0 {
-			t.Errorf("PatientsTotal should be 0 when health_check is disabled, got %d", got)
-		}
+	if gotRemoteAddr == "1.3.3.7" {
+		t.Error("REMOTE_ADDR was poisoned by client-supplied Remote-Addr header")
 	}
 }
 
@@ -239,6 +157,41 @@ func TestFastCGI_HealthCheck_ImplicitEnable(t *testing.T) {
 	}
 	if got := res.Doctor.Metrics().PatientsTotal.Load(); got == 0 {
 		t.Error("patient should be registered for implicit health check enable")
+	}
+}
+
+// TestFastCGI_HealthCheck_NotRegistered_WhenDisabled verifies that when
+// health_check is explicitly disabled, HasProber is false and no patient is
+// registered with the Doctor.
+func TestFastCGI_HealthCheck_NotRegistered_WhenDisabled(t *testing.T) {
+	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	res := resource.New()
+	b, err := NewBackend(ConfigBackend{
+		Server:   alaye.NewServer("cgi://" + addr),
+		Domains:  []string{"example.com"},
+		Resource: res,
+		Route: &alaye.Route{
+			Path: "/",
+			HealthCheck: alaye.HealthCheck{
+				Enabled: expect.Inactive,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackend: %v", err)
+	}
+	defer b.Stop()
+
+	if b.HasProber {
+		t.Error("HasProber should be false when health_check is disabled")
+	}
+	if res.Doctor != nil {
+		if got := res.Doctor.Metrics().PatientsTotal.Load(); got != 0 {
+			t.Errorf("PatientsTotal should be 0 when health_check is disabled, got %d", got)
+		}
 	}
 }
 
@@ -304,6 +257,64 @@ func TestFastCGI_HealthCheck_Parity(t *testing.T) {
 	}
 }
 
+// Health check registration — regression tests for the initHealth fix
+//
+// Before the fix, newFastCGIBackend never called initHealth. Any health_check
+// block on a cgi:// backend was silently ignored: HasProber was true (computed
+// correctly from the route config) but no prober was ever registered with the
+// Doctor, so the backend stayed permanently Healthy regardless of upstream state.
+
+// TestFastCGI_HealthCheck_Registered is the direct regression test for the
+// missing initHealth call. It verifies that a cgi:// backend with an explicit
+// health_check block actually registers a patient with the Doctor.
+//
+// Before the fix: HasProber == true but Doctor.Metrics().PatientsTotal == 0.
+// After the fix:  both HasProber == true and PatientsTotal >= 1.
+func TestFastCGI_HealthCheck_Registered(t *testing.T) {
+	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	res := resource.New()
+	b, err := NewBackend(ConfigBackend{
+		Server:   alaye.NewServer("cgi://" + addr),
+		Domains:  []string{"example.com"},
+		Resource: res,
+		Route: &alaye.Route{
+			Path: "/",
+			HealthCheck: alaye.HealthCheck{
+				Enabled:  expect.Active,
+				Path:     "/health",
+				Interval: expect.Duration(50 * time.Millisecond),
+				Timeout:  expect.Duration(200 * time.Millisecond),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackend: %v", err)
+	}
+	defer b.Stop()
+
+	if !b.HasProber {
+		t.Fatal("HasProber should be true when health_check.enabled = true")
+	}
+
+	if res.Doctor == nil {
+		t.Fatal("resource.Doctor is nil")
+	}
+	// PatientsTotal is incremented by Doctor.Add() inside initHealth.
+	// Before the fix initHealth was never called so this stayed at 0.
+	if got := res.Doctor.Metrics().PatientsTotal.Load(); got == 0 {
+		t.Fatal("no patients registered with Doctor — initHealth was not called on the FastCGI backend (regression)")
+	}
+}
+
+func TestFastCGI_SchemeConstant(t *testing.T) {
+	if def.FastCGI != "cgi" {
+		t.Errorf("def.FastCGI = %q, want %q", def.FastCGI, "cgi")
+	}
+}
+
 // Request forwarding
 
 func TestFastCGI_ServeHTTP_BasicRequest(t *testing.T) {
@@ -351,27 +362,34 @@ func TestFastCGI_ServeHTTP_MethodAndPath(t *testing.T) {
 	}
 }
 
-// Header separation — core security invariant
+// Stop — idempotent, no nil-pointer panic when b.Proxy is nil
 
-// TestFastCGI_HeaderSeparation verifies that a client-supplied header named
-// "Remote-Addr" cannot poison the backend's REMOTE_ADDR. Under FastCGI, client
-// HTTP headers arrive with the HTTP_ prefix (HTTP_REMOTE_ADDR), which is a
-// completely different namespace from the proxy-set REMOTE_ADDR param.
-func TestFastCGI_HeaderSeparation(t *testing.T) {
-	var gotRemoteAddr string
+func TestFastCGI_Stop_NoPanic(t *testing.T) {
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotRemoteAddr = r.RemoteAddr
+		w.WriteHeader(http.StatusOK)
+	}))
+	b := newFastCGIBackendForTest(t, "cgi://"+addr)
+	b.Stop()
+	b.Stop() // idempotent
+}
+
+// TestFastCGI_TrustedParams_ListenerCtx verifies that SERVER_PORT is taken
+// from ListenerCtx when available.
+func TestFastCGI_TrustedParams_ListenerCtx(t *testing.T) {
+	var gotPort string
+	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPort = fcgi.ProcessEnv(r)["SERVER_PORT"]
 		w.WriteHeader(http.StatusOK)
 	}))
 
 	b := newFastCGIBackendForTest(t, "cgi://"+addr)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Remote-Addr", "1.3.3.7") // attacker-controlled header
-	req.RemoteAddr = "192.168.1.1:54321"
+	ctx := context.WithValue(req.Context(), woos.ListenerCtxKey, woos.ListenerCtx{Port: "8443"})
+	req = req.WithContext(ctx)
 	b.ServeHTTP(httptest.NewRecorder(), req)
 
-	if gotRemoteAddr == "1.3.3.7" {
-		t.Error("REMOTE_ADDR was poisoned by client-supplied Remote-Addr header")
+	if gotPort != "8443" {
+		t.Errorf("expected SERVER_PORT=8443 from ListenerCtx, got %q", gotPort)
 	}
 }
 
@@ -422,23 +440,23 @@ func TestFastCGI_TrustedParams_TLS(t *testing.T) {
 	}
 }
 
-// TestFastCGI_TrustedParams_ListenerCtx verifies that SERVER_PORT is taken
-// from ListenerCtx when available.
-func TestFastCGI_TrustedParams_ListenerCtx(t *testing.T) {
-	var gotPort string
+// TestFastCGI_WebSocket_CaseInsensitive verifies that WebSocket rejection works
+// regardless of Upgrade header casing (strings.EqualFold fix).
+func TestFastCGI_WebSocket_CaseInsensitive(t *testing.T) {
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPort = fcgi.ProcessEnv(r)["SERVER_PORT"]
 		w.WriteHeader(http.StatusOK)
 	}))
-
 	b := newFastCGIBackendForTest(t, "cgi://"+addr)
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	ctx := context.WithValue(req.Context(), woos.ListenerCtxKey, woos.ListenerCtx{Port: "8443"})
-	req = req.WithContext(ctx)
-	b.ServeHTTP(httptest.NewRecorder(), req)
 
-	if gotPort != "8443" {
-		t.Errorf("expected SERVER_PORT=8443 from ListenerCtx, got %q", gotPort)
+	for _, upgradeVal := range []string{"websocket", "WebSocket", "WEBSOCKET", "WebSoCkEt"} {
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Upgrade", upgradeVal)
+		req.Header.Set("Connection", "Upgrade")
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, req)
+		if w.Code != http.StatusNotImplemented {
+			t.Errorf("Upgrade: %q → expected 501, got %d", upgradeVal, w.Code)
+		}
 	}
 }
 
@@ -458,26 +476,6 @@ func TestFastCGI_WebSocket_Rejected(t *testing.T) {
 
 	if w.Code != http.StatusNotImplemented {
 		t.Errorf("expected 501 for WebSocket on cgi:// backend, got %d", w.Code)
-	}
-}
-
-// TestFastCGI_WebSocket_CaseInsensitive verifies that WebSocket rejection works
-// regardless of Upgrade header casing (strings.EqualFold fix).
-func TestFastCGI_WebSocket_CaseInsensitive(t *testing.T) {
-	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	b := newFastCGIBackendForTest(t, "cgi://"+addr)
-
-	for _, upgradeVal := range []string{"websocket", "WebSocket", "WEBSOCKET", "WebSoCkEt"} {
-		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
-		req.Header.Set("Upgrade", upgradeVal)
-		req.Header.Set("Connection", "Upgrade")
-		w := httptest.NewRecorder()
-		b.ServeHTTP(w, req)
-		if w.Code != http.StatusNotImplemented {
-			t.Errorf("Upgrade: %q → expected 501, got %d", upgradeVal, w.Code)
-		}
 	}
 }
 
@@ -505,73 +503,60 @@ func TestHTTP_WebSocket_NotRejected(t *testing.T) {
 	}
 }
 
-// Circuit breaker and activity tracking
-
-func TestFastCGI_CircuitBreaker(t *testing.T) {
-	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	b := newFastCGIBackendForTest(t, "cgi://"+addr)
-	b.Activity.Failures.Store(uint64(b.CBThreshold + 1))
-
-	w := httptest.NewRecorder()
-	b.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected 503 when circuit open on cgi:// backend, got %d", w.Code)
+func TestNewBackend_FastCGI_BadSchemeStillRejected(t *testing.T) {
+	res := resource.New()
+	_, err := NewBackend(ConfigBackend{
+		Server:   alaye.NewServer("ftp://127.0.0.1:21"),
+		Route:    &alaye.Route{Path: "/"},
+		Resource: res,
+	})
+	if err == nil {
+		t.Fatal("expected error for unsupported scheme ftp://")
 	}
 }
 
-func TestFastCGI_ActivityTracking(t *testing.T) {
-	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	b := newFastCGIBackendForTest(t, "cgi://"+addr)
-	b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-
-	if b.Activity.Requests.Load() != 1 {
-		t.Errorf("expected 1 request tracked, got %d", b.Activity.Requests.Load())
-	}
-	if b.Activity.InFlight.Load() != 0 {
-		t.Error("in-flight should be 0 after request completes")
-	}
-	time.Sleep(10 * time.Millisecond)
-	if snap := b.Activity.Latency.Snapshot(); snap.Count != 1 {
-		t.Errorf("expected 1 latency sample, got %d", snap.Count)
+func TestNewBackend_FastCGI_MissingHost(t *testing.T) {
+	res := resource.New()
+	_, err := NewBackend(ConfigBackend{
+		Server:   alaye.NewServer("cgi://"),
+		Route:    &alaye.Route{Path: "/"},
+		Resource: res,
+	})
+	if err == nil {
+		t.Fatal("expected error for cgi:// with no host")
 	}
 }
 
-// Stop — idempotent, no nil-pointer panic when b.Proxy is nil
+// Construction / validation
 
-func TestFastCGI_Stop_NoPanic(t *testing.T) {
+func TestNewBackend_FastCGI_TCP(t *testing.T) {
 	addr := startFastCGIServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	b := newFastCGIBackendForTest(t, "cgi://"+addr)
-	b.Stop()
-	b.Stop() // idempotent
+
+	if b.FastCGI == nil {
+		t.Fatal("FastCGI handler should be non-nil for cgi:// backend")
+	}
+	if b.Proxy != nil {
+		t.Fatal("Proxy should be nil for cgi:// backend")
+	}
+	if !b.Alive() {
+		t.Error("backend should start alive")
+	}
 }
 
-// Server helpers — IsFastCGI / FastCGINetwork / Validate
+func TestNewBackend_FastCGI_Unix(t *testing.T) {
+	sockPath := startFastCGIUnixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	b := newFastCGIBackendForTest(t, "cgi://unix:"+sockPath)
 
-func TestServer_IsFastCGI(t *testing.T) {
-	cases := []struct {
-		addr string
-		want bool
-	}{
-		{"cgi://127.0.0.1:9001", true},
-		{"cgi://unix:/var/run/app.sock", true},
-		{"http://127.0.0.1:8080", false},
-		{"https://127.0.0.1:8080", false},
-		{"127.0.0.1:8080", false},
+	if b.FastCGI == nil {
+		t.Fatal("FastCGI handler should be non-nil for cgi://unix: backend")
 	}
-	for _, c := range cases {
-		s := alaye.NewServer(c.addr)
-		if got := s.IsFastCGI(); got != c.want {
-			t.Errorf("IsFastCGI(%q) = %v, want %v", c.addr, got, c.want)
-		}
+	if b.Proxy != nil {
+		t.Fatal("Proxy should be nil for cgi://unix: backend")
 	}
 }
 
@@ -595,6 +580,27 @@ func TestServer_FastCGINetwork(t *testing.T) {
 	}
 }
 
+// Server helpers — IsFastCGI / FastCGINetwork / Validate
+
+func TestServer_IsFastCGI(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"cgi://127.0.0.1:9001", true},
+		{"cgi://unix:/var/run/app.sock", true},
+		{"http://127.0.0.1:8080", false},
+		{"https://127.0.0.1:8080", false},
+		{"127.0.0.1:8080", false},
+	}
+	for _, c := range cases {
+		s := alaye.NewServer(c.addr)
+		if got := s.IsFastCGI(); got != c.want {
+			t.Errorf("IsFastCGI(%q) = %v, want %v", c.addr, got, c.want)
+		}
+	}
+}
+
 func TestServer_Validate_FastCGI(t *testing.T) {
 	cases := []struct {
 		addr    string
@@ -610,11 +616,5 @@ func TestServer_Validate_FastCGI(t *testing.T) {
 		if (err != nil) != c.wantErr {
 			t.Errorf("Validate(%q): err=%v, wantErr=%v", c.addr, err, c.wantErr)
 		}
-	}
-}
-
-func TestFastCGI_SchemeConstant(t *testing.T) {
-	if def.FastCGI != "cgi" {
-		t.Errorf("def.FastCGI = %q, want %q", def.FastCGI, "cgi")
 	}
 }

@@ -14,6 +14,8 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         const section = find('#clusterNodesSection');
         const cards   = find('#clusterNodeCards');
         if (!grid || !cards) return;
+        const addBtn = find('#addClusterRouteBtn');
+        if (addBtn) addBtn.style.display = clusterStats?.enabled ? '' : 'none';
         if (!clusterStats?.enabled) {
             grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><span>Cluster mode is disabled</span><span>Enable gossip in agbero.hcl to use clustering</span></div>`;
             if (section) section.style.display = 'none';

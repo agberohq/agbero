@@ -7,20 +7,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
-// Store is the cache backend interface.
-// PurgeByTag is required for CDN surrogate-key invalidation.
-type Store interface {
-	Get(key string) (*Entry, bool)
-	Set(key string, entry *Entry, ttl time.Duration)
-	SetWithPolicy(key string, entry *Entry, policy *alaye.TTLPolicy, defaultTTL time.Duration)
-	Delete(key string)
-	Clear() error
-	Close() error
-
-	// Purge removes all cached entries that carry the given surrogate tag.
-	Purge(tag string) error
-}
-
 type Config struct {
 	Driver     string
 	DefaultTTL time.Duration
@@ -33,6 +19,20 @@ type Config struct {
 
 	Redis  *alaye.RedisCache
 	Policy *alaye.TTLPolicy
+}
+
+// Store is the cache backend interface.
+// PurgeByTag is required for CDN surrogate-key invalidation.
+type Store interface {
+	Clear() error
+	Close() error
+	Delete(key string)
+	Get(key string) (*Entry, bool)
+	// Purge removes all cached entries that carry the given surrogate tag.
+	Purge(tag string) error
+	Set(key string, entry *Entry, ttl time.Duration)
+
+	SetWithPolicy(key string, entry *Entry, policy *alaye.TTLPolicy, defaultTTL time.Duration)
 }
 
 func NewStore(cfg *Config) (Store, error) {

@@ -4,22 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/agberohq/agbero/internal/hub/cluster"
 	"github.com/agberohq/keeper"
 	"github.com/go-chi/chi/v5"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/hub/cluster"
 )
-
-// ClusterHandler registers all cluster API routes directly on the provided chi.Router.
-// It wires HTTP methods to dedicated handler functions on the Cluster instance.
-func ClusterHandler(s *Shared, r chi.Router) {
-	c := NewCluster(s)
-
-	r.Group(func(r chi.Router) {
-		r.Post("/cluster", c.addRoute)
-		r.Delete("/cluster", c.deleteRoute)
-	})
-}
 
 // Cluster provides HTTP handlers for cluster route management operations.
 // It encapsulates dependencies for logging, security, and cluster coordination.
@@ -114,4 +104,15 @@ func (c *Cluster) jsonResponse(w http.ResponseWriter, code int, data any) {
 			c.logger.Error("failed to encode response", "err", err)
 		}
 	}
+}
+
+// ClusterHandler registers all cluster API routes directly on the provided chi.Router.
+// It wires HTTP methods to dedicated handler functions on the Cluster instance.
+func ClusterHandler(s *Shared, r chi.Router) {
+	c := NewCluster(s)
+
+	r.Group(func(r chi.Router) {
+		r.Post("/cluster", c.addRoute)
+		r.Delete("/cluster", c.deleteRoute)
+	})
 }

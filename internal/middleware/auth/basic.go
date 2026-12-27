@@ -5,11 +5,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/olekukonko/ll"
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/ll"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Basic returns middleware that enforces HTTP Basic authentication against bcrypt-hashed credentials.

@@ -20,6 +20,125 @@ func getSnapshotEventually(lt *Latency, condition func(s LatencySnapshot) bool) 
 	return snap
 }
 
+func TestConcurrentRecord(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	const goroutines = 10
+	const recordsPerGoroutine = 1000
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			for i := range recordsPerGoroutine {
+				lt.Record(int64(i + 1))
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
+		return s.Count == uint64(goroutines*recordsPerGoroutine)
+	})
+
+	expected := goroutines * recordsPerGoroutine
+	if snap.Count != uint64(expected) {
+		t.Errorf("Expected count %d, got %d", expected, snap.Count)
+	}
+}
+
+func TestEviction(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	// Record to allocate a histogram
+	lt.Record(100)
+	snap1 := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
+		return s.Count == 1
+	})
+	if snap1.Count != 1 {
+		t.Fatalf("Expected count 1, got %d", snap1.Count)
+	}
+
+	// Manually set lastAccess to trigger eviction
+	lt.shards[0].mu.Lock()
+	lt.shards[0].lastAccess = time.Now().Add(-10 * time.Minute).UnixNano()
+	lt.shards[0].mu.Unlock()
+
+	// Trigger eviction
+	lt.evictIdle()
+
+	lt.shards[0].mu.Lock()
+	evicted := lt.shards[0].histogram == nil
+	lt.shards[0].mu.Unlock()
+
+	if !evicted {
+		t.Error("Expected histogram to be evicted after idle timeout")
+	}
+}
+
+func TestHistogram_Accuracy(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	values := []int64{100, 200, 300, 400, 500, 600, 700, 800, 900, 1000}
+	for _, v := range values {
+		lt.Record(v)
+	}
+
+	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
+		return s.Count == 10
+	})
+
+	if snap.P50 < 400 || snap.P50 > 600 {
+		t.Errorf("P50 should be around 500, got %d", snap.P50)
+	}
+	if snap.P90 < 800 || snap.P90 > 1000 {
+		t.Errorf("P90 should be around 900, got %d", snap.P90)
+	}
+	if snap.P99 < 900 || snap.P99 > 1000 {
+		t.Errorf("P99 should be around 990, got %d", snap.P99)
+	}
+}
+
+func TestLazyAllocation(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	// Before any records, histograms should be nil
+	activeShards := 0
+	for i := range lt.shards {
+		s := &lt.shards[i]
+		s.mu.Lock()
+		if s.histogram != nil {
+			activeShards++
+		}
+		s.mu.Unlock()
+	}
+	if activeShards != 0 {
+		t.Errorf("Expected 0 active shards initially, got %d", activeShards)
+	}
+
+	// Record once - should allocate exactly one shard
+	lt.Record(100)
+
+	activeShards = 0
+	for i := range lt.shards {
+		s := &lt.shards[i]
+		s.mu.Lock()
+		if s.histogram != nil {
+			activeShards++
+		}
+		s.mu.Unlock()
+	}
+	if activeShards == 0 {
+		t.Error("Expected at least 1 active shard after recording")
+	}
+}
+
 func TestNewLatency(t *testing.T) {
 	lt := NewLatency()
 	defer lt.Close()
@@ -38,6 +157,18 @@ func TestNewLatency(t *testing.T) {
 		if lt.shards[i].histogram != nil {
 			t.Errorf("Shard %d should start with nil histogram", i)
 		}
+	}
+}
+
+func TestRecord_AfterClose(t *testing.T) {
+	lt := NewLatency()
+	lt.Close()
+
+	lt.Record(100)
+
+	snap := lt.Snapshot()
+	if snap.Count != 0 {
+		t.Errorf("Should not record after close, got count %d", snap.Count)
 	}
 }
 
@@ -67,6 +198,43 @@ func TestRecord_Basic(t *testing.T) {
 	}
 	if snap.Max != 300 {
 		t.Errorf("Expected Max 300, got %d", snap.Max)
+	}
+}
+
+func TestRecord_MinBoundary(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	lt.Record(def.MinUS)
+
+	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
+		return s.Count == 1
+	})
+
+	if snap.Max != def.MinUS {
+		t.Errorf("MinUS should record exactly, got %d", snap.Max)
+	}
+	if snap.Sum != int64(def.MinUS) {
+		t.Errorf("Sum should be MinUS, got %d", snap.Sum)
+	}
+}
+
+func TestRecord_Negative(t *testing.T) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	lt.Record(-100)
+
+	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
+		return s.Count == 1
+	})
+
+	if snap.Count != 1 {
+		t.Errorf("Should record negative, count: %d", snap.Count)
+	}
+	// Negative values are clamped to MinUS (1)
+	if snap.Max < def.MinUS {
+		t.Errorf("Negative should be clamped to MinUS (%d), got %d", def.MinUS, snap.Max)
 	}
 }
 
@@ -144,36 +312,6 @@ func TestRotation(t *testing.T) {
 	}
 }
 
-func TestConcurrentRecord(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	const goroutines = 10
-	const recordsPerGoroutine = 1000
-	var wg sync.WaitGroup
-	wg.Add(goroutines)
-
-	for range goroutines {
-		go func() {
-			defer wg.Done()
-			for i := range recordsPerGoroutine {
-				lt.Record(int64(i + 1))
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
-		return s.Count == uint64(goroutines*recordsPerGoroutine)
-	})
-
-	expected := goroutines * recordsPerGoroutine
-	if snap.Count != uint64(expected) {
-		t.Errorf("Expected count %d, got %d", expected, snap.Count)
-	}
-}
-
 func TestSnapshot_Isolation(t *testing.T) {
 	lt := NewLatency()
 	defer lt.Close()
@@ -199,144 +337,6 @@ func TestSnapshot_Isolation(t *testing.T) {
 	}
 	if snap2.Sum != 300 {
 		t.Errorf("Second snapshot should have sum 300, got %d", snap2.Sum)
-	}
-}
-
-func TestHistogram_Accuracy(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	values := []int64{100, 200, 300, 400, 500, 600, 700, 800, 900, 1000}
-	for _, v := range values {
-		lt.Record(v)
-	}
-
-	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
-		return s.Count == 10
-	})
-
-	if snap.P50 < 400 || snap.P50 > 600 {
-		t.Errorf("P50 should be around 500, got %d", snap.P50)
-	}
-	if snap.P90 < 800 || snap.P90 > 1000 {
-		t.Errorf("P90 should be around 900, got %d", snap.P90)
-	}
-	if snap.P99 < 900 || snap.P99 > 1000 {
-		t.Errorf("P99 should be around 990, got %d", snap.P99)
-	}
-}
-
-func TestRecord_Negative(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	lt.Record(-100)
-
-	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
-		return s.Count == 1
-	})
-
-	if snap.Count != 1 {
-		t.Errorf("Should record negative, count: %d", snap.Count)
-	}
-	// Negative values are clamped to MinUS (1)
-	if snap.Max < def.MinUS {
-		t.Errorf("Negative should be clamped to MinUS (%d), got %d", def.MinUS, snap.Max)
-	}
-}
-
-func TestRecord_AfterClose(t *testing.T) {
-	lt := NewLatency()
-	lt.Close()
-
-	lt.Record(100)
-
-	snap := lt.Snapshot()
-	if snap.Count != 0 {
-		t.Errorf("Should not record after close, got count %d", snap.Count)
-	}
-}
-
-func TestRecord_MinBoundary(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	lt.Record(def.MinUS)
-
-	snap := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
-		return s.Count == 1
-	})
-
-	if snap.Max != def.MinUS {
-		t.Errorf("MinUS should record exactly, got %d", snap.Max)
-	}
-	if snap.Sum != int64(def.MinUS) {
-		t.Errorf("Sum should be MinUS, got %d", snap.Sum)
-	}
-}
-
-func TestLazyAllocation(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	// Before any records, histograms should be nil
-	activeShards := 0
-	for i := range lt.shards {
-		s := &lt.shards[i]
-		s.mu.Lock()
-		if s.histogram != nil {
-			activeShards++
-		}
-		s.mu.Unlock()
-	}
-	if activeShards != 0 {
-		t.Errorf("Expected 0 active shards initially, got %d", activeShards)
-	}
-
-	// Record once - should allocate exactly one shard
-	lt.Record(100)
-
-	activeShards = 0
-	for i := range lt.shards {
-		s := &lt.shards[i]
-		s.mu.Lock()
-		if s.histogram != nil {
-			activeShards++
-		}
-		s.mu.Unlock()
-	}
-	if activeShards == 0 {
-		t.Error("Expected at least 1 active shard after recording")
-	}
-}
-
-func TestEviction(t *testing.T) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	// Record to allocate a histogram
-	lt.Record(100)
-	snap1 := getSnapshotEventually(lt, func(s LatencySnapshot) bool {
-		return s.Count == 1
-	})
-	if snap1.Count != 1 {
-		t.Fatalf("Expected count 1, got %d", snap1.Count)
-	}
-
-	// Manually set lastAccess to trigger eviction
-	lt.shards[0].mu.Lock()
-	lt.shards[0].lastAccess = time.Now().Add(-10 * time.Minute).UnixNano()
-	lt.shards[0].mu.Unlock()
-
-	// Trigger eviction
-	lt.evictIdle()
-
-	lt.shards[0].mu.Lock()
-	evicted := lt.shards[0].histogram == nil
-	lt.shards[0].mu.Unlock()
-
-	if !evicted {
-		t.Error("Expected histogram to be evicted after idle timeout")
 	}
 }
 

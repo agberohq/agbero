@@ -673,7 +673,6 @@ code, pre { font-family: var(--font-mono); }
     padding: 12px 0 24px;
     transform: translateX(100%);
     transition: transform 0.25s cubic-bezier(0.4,0,0.2,1);
-    box-shadow: -8px 0 32px rgba(0,0,0,0.12);
     overflow-y: auto;
 }
 /* On desktop the drawer is always off-screen and never interactive */
@@ -681,7 +680,7 @@ code, pre { font-family: var(--font-mono); }
     .nav-mobile-drawer { transform: translateX(100%) !important; pointer-events: none !important; }
     .nav-hamburger     { display: none !important; }
 }
-.nav-mobile-drawer.open { transform: translateX(0); pointer-events: auto; }
+.nav-mobile-drawer.open { transform: translateX(0); pointer-events: auto; box-shadow: -8px 0 32px rgba(0,0,0,0.12); }
 
 .nav-mobile-close {
     align-self: flex-end;
@@ -1300,106 +1299,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 }
 @keyframes login-spin { to { transform: rotate(360deg); } }
 
-.login-node {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 20px;
-    padding: 7px 11px;
-    background: var(--panel-bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    font-size: 11px;
-}
-.login-node-label {
-    font-size: 9px;
-    text-transform: uppercase;
-    letter-spacing: 1px;
-    color: var(--text-mute);
-    flex-shrink: 0;
-}
-.login-node-value {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg);
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
 /* Node panel */
-.login-node-panel {
-    display: none;
-    flex-direction: column;
-    gap: 0;
-    margin-bottom: 16px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-    /* Fixed total height — list scrolls inside, add form stays pinned at bottom */
-    max-height: 280px;
-}
-.login-node-list {
-    display: flex;
-    flex-direction: column;
-    overflow-y: auto;
-    flex: 1;
-    min-height: 0;
-}
-.login-node-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 12px;
-    border-bottom: 1px solid var(--border);
-    transition: background .15s;
-}
-.login-node-row:last-child { border-bottom: none; }
-.login-node-row:hover { background: var(--hover-bg); }
-.login-node-row.active { background: rgba(59,130,246,0.06); }
-.login-node-row-info {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-.login-node-row-label {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-main);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.login-node-row-url {
-    font-size: 10px;
-    font-family: var(--font-mono);
-    color: var(--text-mute);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.login-node-add {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 10px 12px;
-    background: var(--panel-bg);
-    border-top: 1px solid var(--border);
-}
-.login-node-add-label,
-.login-node-add-url {
-    margin: 0;
-    font-size: 12px;
-    height: 32px;
-    padding: 0 10px;
-}
-.login-node-add-actions {
-    display: flex;
-    gap: 6px;
-}
-.login-node-add-actions .btn { flex: 1; font-size: 11px; }
 
 /* Perf modal */
 .modal-perf { max-width: 760px; width: 95vw; padding: 24px; }
@@ -3128,11 +3028,6 @@ details.config-collapse > pre { padding: 0 14px 14px; }
 .wz-item-row,
 .wz-path-row,
 .wz-backend-row,
-.login-node-edit {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
 
 .wz-inline-row input,
 .wz-inline-row select,
@@ -3831,3 +3726,21 @@ textarea.wz-input { height: auto; min-height: 80px; }
 @media (max-width: 768px) {
     .graph-toolbar { padding: 8px 16px; }
 }
+
+/* Grouped navigation */
+.nav-group { gap: 5px; }
+.nav-caret { font-size: 9px; opacity: .7; }
+.nav-group[aria-expanded="true"] { color: var(--fg); }
+.nav-mobile-group {
+    padding: 14px 20px 4px;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: .5px;
+    color: var(--text-mute);
+}
+
+/* The traffic totals are shown on the dashboard only */
+.no-stats { --footer-height: 0px; }
+.no-stats .stats-footer { display: none; }
+
+.log-host { color: var(--accent); margin-right: 4px; }

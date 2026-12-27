@@ -6,15 +6,30 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	"github.com/olekukonko/ll"
 )
 
 var (
 	testLogger = ll.New("tlss").Disable()
 )
+
+func setupManager(t *testing.T) (*Manager, string) {
+	tmpDir := t.TempDir()
+	global := &alaye.Global{
+		Storage: alaye.Storage{
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
+		},
+		Gossip: alaye.Gossip{SecretKey: "test-secret-1234567890123456"},
+	}
+	hm := discovery.NewHost(expect.NewFolder(tmpDir))
+	mgr := NewManager(ll.New("test").Disable(), hm, global, nil)
+	return mgr, tmpDir
+}
 
 // SetupTestManager creates a Manager with mock mode enabled for testing
 func SetupTestManager(t *testing.T, global *alaye.Global) (*Manager, string) {
@@ -43,20 +58,6 @@ func SetupTestManager(t *testing.T, global *alaye.Global) (*Manager, string) {
 	// Also set environment variable to indicate test mode
 	os.Setenv("AGBERO_TEST_MODE", "1")
 
-	return mgr, tmpDir
-}
-
-func setupManager(t *testing.T) (*Manager, string) {
-	tmpDir := t.TempDir()
-	global := &alaye.Global{
-		Storage: alaye.Storage{
-			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
-			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
-		},
-		Gossip: alaye.Gossip{SecretKey: "test-secret-1234567890123456"},
-	}
-	hm := discovery.NewHost(expect.NewFolder(tmpDir))
-	mgr := NewManager(ll.New("test").Disable(), hm, global, nil)
 	return mgr, tmpDir
 }
 

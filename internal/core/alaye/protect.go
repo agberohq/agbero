@@ -3,9 +3,10 @@ package alaye
 import (
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 // Protect configures a route-local login form and session cookie.
@@ -19,6 +20,14 @@ type Protect struct {
 	Users      []string        `hcl:"users,attr" json:"users"`
 	SessionTTL expect.Duration `hcl:"session_ttl,attr" json:"session_ttl,omitempty"`
 	CookieName string          `hcl:"cookie_name,attr" json:"cookie_name,omitempty"`
+}
+
+func (a Protect) IsZero() bool {
+	return a.Enabled.IsZero() &&
+		a.Title == "" &&
+		len(a.Users) == 0 &&
+		a.SessionTTL == 0 &&
+		a.CookieName == ""
 }
 
 // Validate checks that enabled Protect has users and a usable configuration.
@@ -55,14 +64,6 @@ func (a *Protect) Validate() error {
 		}
 	}
 	return nil
-}
-
-func (a Protect) IsZero() bool {
-	return a.Enabled.IsZero() &&
-		a.Title == "" &&
-		len(a.Users) == 0 &&
-		a.SessionTTL == 0 &&
-		a.CookieName == ""
 }
 
 // effectiveSessionTTL returns the configured TTL or the shared default.

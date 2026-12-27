@@ -60,12 +60,15 @@ type ServerSnapshot struct {
 	LastAuth          *AuthFailure    `json:"last_auth,omitempty"`
 }
 
-func fingerprint(s string) string {
-	if s == "" {
-		return ""
+func (d *Dispatcher) Snapshot() []ServerSnapshot {
+	if d == nil {
+		return nil
 	}
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:6])
+	out := make([]ServerSnapshot, 0, len(d.servers))
+	for _, s := range d.servers {
+		out = append(out, s.Snapshot())
+	}
+	return out
 }
 
 func (s *Server) Snapshot() ServerSnapshot {
@@ -119,13 +122,10 @@ func (s *Server) Snapshot() ServerSnapshot {
 	return out
 }
 
-func (d *Dispatcher) Snapshot() []ServerSnapshot {
-	if d == nil {
-		return nil
+func fingerprint(s string) string {
+	if s == "" {
+		return ""
 	}
-	out := make([]ServerSnapshot, 0, len(d.servers))
-	for _, s := range d.servers {
-		out = append(out, s.Snapshot())
-	}
-	return out
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:6])
 }

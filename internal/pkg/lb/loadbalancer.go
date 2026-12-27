@@ -4,32 +4,11 @@ import (
 	"encoding/binary"
 	"net/http"
 
+	"github.com/cespare/xxhash/v2"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/pkg/raw/ahash"
-	"github.com/cespare/xxhash/v2"
 )
-
-type Activity interface {
-	InFlight() int64
-	ResponseTime() int64
-}
-
-type Backend interface {
-	Activity
-	Status(v bool)
-	Alive() bool
-	IsUsable() bool
-	Weight() int
-}
-
-type Balancer interface {
-	Pick(r *http.Request, keyFunc func() uint64) Backend
-	Update(backends []Backend)
-	Backends() []Backend
-	Stop()
-}
-
-type Strategy uint8
 
 const (
 	StrategyRoundRobin Strategy = iota
@@ -43,16 +22,38 @@ const (
 	StrategyConsistentHash
 )
 
-// HashString processes the payload rapidly targeting the underlying architecture.
-// Uses hardware-accelerated CRC32 instructions for routing resolutions.
-func HashString(s string) uint64 {
-	return ahash.CRC32Hash(s)
+type Strategy uint8
+
+type Activity interface {
+	InFlight() int64
+	ResponseTime() int64
+}
+
+type Backend interface {
+	Activity
+	Alive() bool
+	IsUsable() bool
+	Status(v bool)
+	Weight() int
+}
+
+type Balancer interface {
+	Backends() []Backend
+	Pick(r *http.Request, keyFunc func() uint64) Backend
+	Stop()
+	Update(backends []Backend)
 }
 
 // HashBytes processes the payload rapidly targeting the underlying architecture.
 // Uses hardware-accelerated CRC32 instructions for routing resolutions.
 func HashBytes(b []byte) uint64 {
 	return ahash.CRC32HashBytes(b)
+}
+
+// HashString processes the payload rapidly targeting the underlying architecture.
+// Uses hardware-accelerated CRC32 instructions for routing resolutions.
+func HashString(s string) uint64 {
+	return ahash.CRC32Hash(s)
 }
 
 // HashUint64 retains xxhash purely to satisfy distribution qualities required by consistent hashing.

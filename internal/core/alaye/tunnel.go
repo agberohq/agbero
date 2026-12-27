@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 // Tunnel defines a named outbound tunnel pool for routing backend connections
@@ -40,6 +41,30 @@ type Tunnel struct {
 	Password expect.Value    `hcl:"password,attr,omitempty" json:"password,omitempty"`
 	Strategy string          `hcl:"strategy,attr,omitempty" json:"strategy,omitempty"`
 	Timeout  expect.Duration `hcl:"timeout,attr,omitempty"  json:"timeout,omitempty"`
+}
+
+// DisplayAddr returns a loggable, credential-free representation of the
+// tunnel's server list. Passwords are never included.
+func (t *Tunnel) DisplayAddr() string {
+	if len(t.Servers) == 1 {
+		if t.Username != "" {
+			return fmt.Sprintf("socks5://%s@%s", t.Username, t.Servers[0])
+		}
+		return fmt.Sprintf("socks5://%s", t.Servers[0])
+	}
+	return fmt.Sprintf("socks5://[%d servers, strategy=%s]", len(t.Servers), t.Strategy)
+}
+
+// IsZero reports whether this Tunnel is empty (all zero values).
+func (t *Tunnel) IsZero() bool {
+	return t.Enabled.IsZero() &&
+		t.Name == "" &&
+		t.Protocol == "" &&
+		len(t.Servers) == 0 &&
+		t.Username == "" &&
+		t.Password == "" &&
+		t.Strategy == "" &&
+		t.Timeout == 0
 }
 
 // Validate checks that the tunnel configuration is complete and consistent.
@@ -95,28 +120,4 @@ func validateTunnelServer(tunnelName string, idx int, server string) error {
 		return errors.Newf("tunnel %q: servers[%d] %q: port cannot be empty", tunnelName, idx, server)
 	}
 	return nil
-}
-
-// IsZero reports whether this Tunnel is empty (all zero values).
-func (t *Tunnel) IsZero() bool {
-	return t.Enabled.IsZero() &&
-		t.Name == "" &&
-		t.Protocol == "" &&
-		len(t.Servers) == 0 &&
-		t.Username == "" &&
-		t.Password == "" &&
-		t.Strategy == "" &&
-		t.Timeout == 0
-}
-
-// DisplayAddr returns a loggable, credential-free representation of the
-// tunnel's server list. Passwords are never included.
-func (t *Tunnel) DisplayAddr() string {
-	if len(t.Servers) == 1 {
-		if t.Username != "" {
-			return fmt.Sprintf("socks5://%s@%s", t.Username, t.Servers[0])
-		}
-		return fmt.Sprintf("socks5://%s", t.Servers[0])
-	}
-	return fmt.Sprintf("socks5://[%d servers, strategy=%s]", len(t.Servers), t.Strategy)
 }

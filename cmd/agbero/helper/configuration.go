@@ -2,112 +2,28 @@ package helper
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	discovery "github.com/agberohq/agbero/internal/hub/discovery"
+	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/tlss"
 	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 	"github.com/agberohq/agbero/internal/setup"
-	"github.com/olekukonko/ll"
 )
 
 type Configuration struct {
 	p *Helper
-}
-
-func (c *Configuration) Validate(configFile string) error {
-	global, err := loadGlobal(configFile)
-	if err != nil {
-		return err
-	}
-
-	if err := global.Validate(); err != nil {
-		return fmt.Errorf("global config invalid: %w", err)
-	}
-
-	hm := discovery.NewHost(global.Storage.HostsDir, discovery.WithLogger(c.p.Logger))
-	hosts, err := hm.LoadAll()
-	if err != nil {
-		return err
-	}
-
-	u := ui.New()
-	u.Render(func() {
-		u.SectionHeader("Config validation")
-		u.KeyValueBlock("", []ui.KV{
-			{Label: "Config file", Value: configFile},
-			{Label: "Hosts dir", Value: global.Storage.HostsDir.Path()},
-			{Label: "Hosts found", Value: fmt.Sprintf("%d", len(hosts))},
-		})
-		u.SuccessLine("configuration is valid")
-	})
-	return nil
-}
-
-func (c *Configuration) Reload(configFile string) error {
-	global, err := loadGlobal(configFile)
-	if err != nil {
-		return fmt.Errorf("could not load config: %w", err)
-	}
-	if global.Storage.DataDir == "" {
-		return fmt.Errorf("data_dir not configured")
-	}
-
-	pidFile := global.Storage.DataDir.FilePath(def.DefaultPIDName)
-	b, err := os.ReadFile(pidFile)
-	if err != nil {
-		return fmt.Errorf("could not read pid file %s: %w", pidFile, err)
-	}
-
-	pid := 0
-	if _, err := fmt.Sscan(strings.TrimSpace(string(b)), &pid); err != nil {
-		return fmt.Errorf("invalid pid in file: %w", err)
-	}
-
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("could not find process %d: %w", pid, err)
-	}
-	if err := process.Signal(syscall.SIGHUP); err != nil {
-		return fmt.Errorf("failed to signal process %d: %w", pid, err)
-	}
-	return nil
-}
-
-func (c *Configuration) Path(configFile string) {
-	u := ui.New()
-	u.SuccessLine(configFile)
-	u.Flush()
-}
-
-func (c *Configuration) View(configFile, editor string) {
-
-	u := ui.New()
-	if editor != "" {
-		runEditor(editor, configFile)
-		return
-	}
-	content, err := os.ReadFile(configFile)
-	if err != nil {
-		u.ErrorHint("failed to read file", err.Error())
-		u.Flush()
-		return
-	}
-
-	u.Render(func() {
-		u.SectionHeader("Config file")
-		u.KeyValue("Path", configFile)
-	})
-	u.Println(string(content))
-	u.Flush()
 }
 
 func (c *Configuration) Edit(configFile string) error {
@@ -146,30 +62,104 @@ func (c *Configuration) Edit(configFile string) error {
 	return cmd.Run()
 }
 
-func ResolveConfigPath(logger *ll.Logger, flagPath string) (string, bool) {
-	if strings.TrimSpace(flagPath) != "" {
-		p := flagPath
-		if abs, err := filepath.Abs(flagPath); err == nil {
-			p = abs
+func (c *Configuration) Path(configFile string) {
+	u := ui.New()
+	u.SuccessLine(configFile)
+	u.Flush()
+}
+
+func (c *Configuration) Reload(configFile string) error {
+	global, err := loadGlobal(configFile)
+	if err != nil {
+		return fmt.Errorf("could not load config: %w", err)
+	}
+	if global.Storage.DataDir == "" {
+		return fmt.Errorf("data_dir not configured")
+	}
+
+	pidFile := global.Storage.DataDir.FilePath(def.DefaultPIDName)
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		return fmt.Errorf("could not read pid file %s: %w", pidFile, err)
+	}
+
+	pid := 0
+	if _, err := fmt.Sscan(strings.TrimSpace(string(b)), &pid); err != nil {
+		return fmt.Errorf("invalid pid in file: %w", err)
+	}
+
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return fmt.Errorf("could not find process %d: %w", pid, err)
+	}
+	if err := process.Signal(syscall.SIGHUP); err != nil {
+		return fmt.Errorf("failed to signal process %d: %w", pid, err)
+	}
+	return nil
+}
+
+func (c *Configuration) Validate(configFile string) error {
+	global, err := loadGlobal(configFile)
+	if err != nil {
+		return err
+	}
+
+	if err := global.Validate(); err != nil {
+		return fmt.Errorf("global config invalid: %w", err)
+	}
+
+	hm := discovery.NewHost(global.Storage.HostsDir, discovery.WithLogger(c.p.Logger))
+	hosts, err := hm.LoadAll()
+	if err != nil {
+		return err
+	}
+
+	invalid, err := hm.InvalidFiles()
+	if err != nil {
+		return err
+	}
+
+	u := ui.New()
+	u.Render(func() {
+		u.SectionHeader("Config validation")
+		u.KeyValueBlock("", []ui.KV{
+			{Label: "Config file", Value: configFile},
+			{Label: "Hosts dir", Value: global.Storage.HostsDir.Path()},
+			{Label: "Hosts found", Value: fmt.Sprintf("%d", len(hosts))},
+		})
+		for _, name := range slices.Sorted(maps.Keys(invalid)) {
+			u.ErrorHint(name, invalid[name].Error())
 		}
-		if _, err := os.Stat(p); err == nil {
-			return p, true
+		if len(invalid) == 0 {
+			u.SuccessLine("configuration is valid")
 		}
-		return p, false
+	})
+	if len(invalid) > 0 {
+		return fmt.Errorf("%d host file(s) are invalid", len(invalid))
+	}
+	return nil
+}
+
+func (c *Configuration) View(configFile, editor string) {
+
+	u := ui.New()
+	if editor != "" {
+		runEditor(editor, configFile)
+		return
+	}
+	content, err := os.ReadFile(configFile)
+	if err != nil {
+		u.ErrorHint("failed to read file", err.Error())
+		u.Flush()
+		return
 	}
 
-	cwd, _ := os.Getwd()
-	cwdPath := filepath.Join(cwd, def.DefaultConfigName)
-	if _, err := os.Stat(cwdPath); err == nil {
-		return cwdPath, true
-	}
-
-	ctx := setup.NewContext(logger)
-	if _, err := os.Stat(ctx.Paths.ConfigFile); err == nil {
-		return ctx.Paths.ConfigFile, true
-	}
-
-	return "", false
+	u.Render(func() {
+		u.SectionHeader("Config file")
+		u.KeyValue("Path", configFile)
+	})
+	u.Println(string(content))
+	u.Flush()
 }
 
 func InitConfiguration(logger *ll.Logger, targetDir string) (string, error) {
@@ -219,4 +209,30 @@ func InstallConfiguration(logger *ll.Logger, here bool) (string, error) {
 
 	ctx := setup.NewContext(logger)
 	return InitConfiguration(logger, ctx.Paths.BaseDir.Path())
+}
+
+func ResolveConfigPath(logger *ll.Logger, flagPath string) (string, bool) {
+	if strings.TrimSpace(flagPath) != "" {
+		p := flagPath
+		if abs, err := filepath.Abs(flagPath); err == nil {
+			p = abs
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p, true
+		}
+		return p, false
+	}
+
+	cwd, _ := os.Getwd()
+	cwdPath := filepath.Join(cwd, def.DefaultConfigName)
+	if _, err := os.Stat(cwdPath); err == nil {
+		return cwdPath, true
+	}
+
+	ctx := setup.NewContext(logger)
+	if _, err := os.Stat(ctx.Paths.ConfigFile); err == nil {
+		return ctx.Paths.ConfigFile, true
+	}
+
+	return "", false
 }

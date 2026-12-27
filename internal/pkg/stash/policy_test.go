@@ -10,6 +10,81 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+// removeHopByHopHeaders removes hop-by-hop headers that should not be cached
+func removeHopByHopHeaders(hdr http.Header) {
+	hop := []string{
+		"Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "TE", "Trailers",
+		"Transfer-Encoding", "Upgrade",
+	}
+	for _, h := range hop {
+		hdr.Del(h)
+	}
+}
+
+// Helper function for default caching behavior when no policy
+func shouldCacheResponseDefault(status int, hdr http.Header) bool {
+	// 2xx and 3xx except 300
+	if status < 200 || status >= 400 {
+		return false
+	}
+
+	// 300 Multiple Choices is not cacheable
+	if status == http.StatusMultipleChoices {
+		return false
+	}
+
+	// 304 Not Modified is cacheable
+	if status == http.StatusNotModified {
+		return true
+	}
+
+	cc := hdr.Get("Cache-Control")
+	if strings.Contains(cc, "no-store") ||
+		strings.Contains(cc, "private") ||
+		strings.Contains(cc, "no-cache") {
+		return false
+	}
+
+	if hdr.Get("WWW-Authenticate") != "" {
+		return false
+	}
+
+	return true
+}
+
+func TestRemoveHopByHopHeaders(t *testing.T) {
+	headers := http.Header{
+		"Connection":         []string{"close"},
+		"Keep-Alive":         []string{"timeout=5"},
+		"Proxy-Authenticate": []string{"Basic"},
+		"Transfer-Encoding":  []string{"chunked"},
+		"Upgrade":            []string{"websocket"},
+		"Content-Type":       []string{"application/json"},
+		"Cache-Control":      []string{"max-age=3600"},
+		"Content-Length":     []string{"123"},
+	}
+
+	removeHopByHopHeaders(headers)
+
+	hopHeaders := []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Transfer-Encoding", "Upgrade"}
+	for _, h := range hopHeaders {
+		if headers.Get(h) != "" {
+			t.Errorf("hop-by-hop header %s should be removed", h)
+		}
+	}
+
+	if headers.Get("Content-Type") != "application/json" {
+		t.Error("Content-Type should remain")
+	}
+	if headers.Get("Cache-Control") != "max-age=3600" {
+		t.Error("Cache-Control should remain")
+	}
+	if headers.Get("Content-Length") != "123" {
+		t.Error("Content-Length should remain")
+	}
+}
+
 func TestTTLPolicyGetTTL(t *testing.T) {
 	defaultTTL := 5 * time.Minute
 
@@ -353,80 +428,5 @@ func TestTTLPolicyShouldCacheResponse(t *testing.T) {
 				t.Errorf("ShouldCacheResponse() = %v, want %v", result, tt.expected)
 			}
 		})
-	}
-}
-
-// Helper function for default caching behavior when no policy
-func shouldCacheResponseDefault(status int, hdr http.Header) bool {
-	// 2xx and 3xx except 300
-	if status < 200 || status >= 400 {
-		return false
-	}
-
-	// 300 Multiple Choices is not cacheable
-	if status == http.StatusMultipleChoices {
-		return false
-	}
-
-	// 304 Not Modified is cacheable
-	if status == http.StatusNotModified {
-		return true
-	}
-
-	cc := hdr.Get("Cache-Control")
-	if strings.Contains(cc, "no-store") ||
-		strings.Contains(cc, "private") ||
-		strings.Contains(cc, "no-cache") {
-		return false
-	}
-
-	if hdr.Get("WWW-Authenticate") != "" {
-		return false
-	}
-
-	return true
-}
-
-func TestRemoveHopByHopHeaders(t *testing.T) {
-	headers := http.Header{
-		"Connection":         []string{"close"},
-		"Keep-Alive":         []string{"timeout=5"},
-		"Proxy-Authenticate": []string{"Basic"},
-		"Transfer-Encoding":  []string{"chunked"},
-		"Upgrade":            []string{"websocket"},
-		"Content-Type":       []string{"application/json"},
-		"Cache-Control":      []string{"max-age=3600"},
-		"Content-Length":     []string{"123"},
-	}
-
-	removeHopByHopHeaders(headers)
-
-	hopHeaders := []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Transfer-Encoding", "Upgrade"}
-	for _, h := range hopHeaders {
-		if headers.Get(h) != "" {
-			t.Errorf("hop-by-hop header %s should be removed", h)
-		}
-	}
-
-	if headers.Get("Content-Type") != "application/json" {
-		t.Error("Content-Type should remain")
-	}
-	if headers.Get("Cache-Control") != "max-age=3600" {
-		t.Error("Cache-Control should remain")
-	}
-	if headers.Get("Content-Length") != "123" {
-		t.Error("Content-Length should remain")
-	}
-}
-
-// removeHopByHopHeaders removes hop-by-hop headers that should not be cached
-func removeHopByHopHeaders(hdr http.Header) {
-	hop := []string{
-		"Connection", "Keep-Alive", "Proxy-Authenticate",
-		"Proxy-Authorization", "TE", "Trailers",
-		"Transfer-Encoding", "Upgrade",
-	}
-	for _, h := range hop {
-		hdr.Del(h)
 	}
 }

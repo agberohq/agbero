@@ -13,9 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/ll"
 	"github.com/yeka/zip"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // newTestSystem returns a System with fatal exits disabled.
@@ -23,6 +24,12 @@ func newTestSystem(t *testing.T) *System {
 	t.Helper()
 	logger := ll.New("test", ll.WithFatalExits(false)).Disable()
 	return NewSystem(SystemConfig{Logger: logger})
+}
+
+// sha256Hex returns the hex-encoded SHA-256 digest of b.
+func sha256Hex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 // writeTestZip creates a valid backup archive at path.
@@ -122,44 +129,18 @@ func writeTestZip(t *testing.T, path, password string, files map[string]string, 
 	return manifest
 }
 
-// sha256Hex returns the hex-encoded SHA-256 digest of b.
-func sha256Hex(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
-}
+// buildAllowedRoots
 
-// isSafeRestorePath
-
-func TestIsSafeRestorePath_allow(t *testing.T) {
+func TestBuildAllowedRoots_deduplicates(t *testing.T) {
 	root := t.TempDir()
-	target := filepath.Join(root, "hosts.d", "example.hcl")
-	if err := isSafeRestorePath(target, []string{filepath.Join(root, "hosts.d")}); err != nil {
-		t.Errorf("expected allowed path to pass: %v", err)
+	entries := []BackupEntry{
+		{OriginalPath: filepath.Join(root, "hosts.d", "a.hcl")},
+		{OriginalPath: filepath.Join(root, "hosts.d", "b.hcl")},
+		{OriginalPath: filepath.Join(root, "certs.d", "cert.pem")},
 	}
-}
-
-func TestIsSafeRestorePath_escape(t *testing.T) {
-	root := t.TempDir()
-	probe := filepath.Join(t.TempDir(), "agbero_zipslip_probe")
-	if err := isSafeRestorePath(probe, []string{filepath.Join(root, "hosts.d")}); err == nil {
-		t.Error("path outside allowed roots must be rejected")
-	}
-}
-
-func TestIsSafeRestorePath_dotdot(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "hosts.d", "..", "..", "etc", "cron.d", "pwned")
-	if err := isSafeRestorePath(target, []string{filepath.Join(root, "hosts.d")}); err == nil {
-		t.Error("dot-dot traversal must be rejected")
-	}
-}
-
-func TestIsSafeRestorePath_multipleRoots(t *testing.T) {
-	root1 := t.TempDir()
-	root2 := t.TempDir()
-	target := filepath.Join(root2, "certs.d", "cert.pem")
-	if err := isSafeRestorePath(target, []string{root1, root2}); err != nil {
-		t.Errorf("path under second root should be allowed: %v", err)
+	roots := buildAllowedRoots(entries)
+	if len(roots) != 2 {
+		t.Errorf("expected 2 unique roots, got %d", len(roots))
 	}
 }
 
@@ -202,18 +183,108 @@ func TestComputeManifestHMAC_noPasswordIsMachineBound(t *testing.T) {
 	}
 }
 
-// buildAllowedRoots
+// isSafeRestorePath
 
-func TestBuildAllowedRoots_deduplicates(t *testing.T) {
+func TestIsSafeRestorePath_allow(t *testing.T) {
 	root := t.TempDir()
-	entries := []BackupEntry{
-		{OriginalPath: filepath.Join(root, "hosts.d", "a.hcl")},
-		{OriginalPath: filepath.Join(root, "hosts.d", "b.hcl")},
-		{OriginalPath: filepath.Join(root, "certs.d", "cert.pem")},
+	target := filepath.Join(root, "hosts.d", "example.hcl")
+	if err := isSafeRestorePath(target, []string{filepath.Join(root, "hosts.d")}); err != nil {
+		t.Errorf("expected allowed path to pass: %v", err)
 	}
-	roots := buildAllowedRoots(entries)
-	if len(roots) != 2 {
-		t.Errorf("expected 2 unique roots, got %d", len(roots))
+}
+
+func TestIsSafeRestorePath_dotdot(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "hosts.d", "..", "..", "etc", "cron.d", "pwned")
+	if err := isSafeRestorePath(target, []string{filepath.Join(root, "hosts.d")}); err == nil {
+		t.Error("dot-dot traversal must be rejected")
+	}
+}
+
+func TestIsSafeRestorePath_escape(t *testing.T) {
+	root := t.TempDir()
+	probe := filepath.Join(t.TempDir(), "agbero_zipslip_probe")
+	if err := isSafeRestorePath(probe, []string{filepath.Join(root, "hosts.d")}); err == nil {
+		t.Error("path outside allowed roots must be rejected")
+	}
+}
+
+func TestIsSafeRestorePath_multipleRoots(t *testing.T) {
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	target := filepath.Join(root2, "certs.d", "cert.pem")
+	if err := isSafeRestorePath(target, []string{root1, root2}); err != nil {
+		t.Errorf("path under second root should be allowed: %v", err)
+	}
+}
+
+// Restore — encrypted round-trip
+
+func TestRestore_EncryptedRoundTrip(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostsDir := filepath.Join(tmpDir, "hosts.d")
+	_ = os.MkdirAll(hostsDir, 0755)
+
+	target := filepath.Join(hostsDir, "test.hcl")
+	content := `domains = ["test.local"]`
+	_ = os.WriteFile(target, []byte(content), def.ConfigFilePerm)
+
+	zipPath := filepath.Join(tmpDir, "backup_enc.zip")
+	writeTestZip(t, zipPath, "super_secure_password_123", map[string]string{target: content}, false)
+	_ = os.Remove(target)
+
+	if err := newTestSystem(t).Restore(zipPath, "", "super_secure_password_123", true, true); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("restored file not found: %v", err)
+	}
+	if string(got) != content {
+		t.Errorf("content mismatch: got %q", string(got))
+	}
+}
+
+// Restore — hash mismatch (corrupt archive)
+
+func TestRestore_HashMismatch(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostsDir := filepath.Join(tmpDir, "hosts.d")
+	_ = os.MkdirAll(hostsDir, 0755)
+	target := filepath.Join(hostsDir, "test.hcl")
+
+	ts := time.Now()
+	manifest := BackupManifest{
+		Version: 1, Timestamp: ts, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		Files: []BackupEntry{{
+			OriginalPath: target, ArchivePath: "files/0",
+			SHA256: strings.Repeat("0", 64), Size: 7, Mode: def.ConfigFilePerm,
+		}},
+	}
+	manifestBytes, _ := json.MarshalIndent(manifest, "", "  ")
+
+	zipPath := filepath.Join(tmpDir, "corrupt.zip")
+	f, _ := os.Create(zipPath)
+	zw := zip.NewWriter(f)
+	ew, _ := zw.Create("files/0")
+	fmt.Fprint(ew, "content")
+	mw, _ := zw.Create("agbero.manifest.json")
+	mw.Write(manifestBytes)
+	sw, _ := zw.Create("agbero.manifest.sig")
+	fmt.Fprint(sw, computeManifestHMAC(manifestBytes, "", ts))
+	zw.Close()
+	f.Close()
+
+	err := newTestSystem(t).Restore(zipPath, "", "", true, true)
+	if err == nil {
+		t.Error("hash mismatch must return an error")
+	}
+	if !strings.Contains(err.Error(), "CORRUPTION") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if _, statErr := os.Stat(target); statErr == nil {
+		t.Error("corrupt file must not be written")
 	}
 }
 
@@ -234,6 +305,93 @@ func TestRestore_MissingSig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "agbero.manifest.sig not found") {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// Restore — overwrite tampered file
+
+func TestRestore_OverwriteTamperedFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostsDir := filepath.Join(tmpDir, "hosts.d")
+	_ = os.MkdirAll(hostsDir, 0755)
+	target := filepath.Join(hostsDir, "test.hcl")
+	original := "original content"
+
+	zipPath := filepath.Join(tmpDir, "backup.zip")
+	writeTestZip(t, zipPath, "", map[string]string{target: original}, false)
+	_ = os.WriteFile(target, []byte("tampered"), def.ConfigFilePerm)
+
+	if err := newTestSystem(t).Restore(zipPath, "", "", true, true); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("file not found after restore: %v", err)
+	}
+	if string(got) != original {
+		t.Errorf("tampered file not overwritten: got %q", string(got))
+	}
+}
+
+// Restore — manifest HMAC
+
+func TestRestore_TamperedSignature(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostsDir := filepath.Join(tmpDir, "hosts.d")
+	_ = os.MkdirAll(hostsDir, 0755)
+	target := filepath.Join(hostsDir, "x.hcl")
+
+	ts := time.Now()
+	h := sha256.Sum256([]byte("real content"))
+	manifest := BackupManifest{
+		Version: 1, Timestamp: ts, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		Files: []BackupEntry{{
+			OriginalPath: target, ArchivePath: "files/0",
+			SHA256: hex.EncodeToString(h[:]), Size: 12, Mode: def.ConfigFilePerm,
+		}},
+	}
+	manifestBytes, _ := json.MarshalIndent(manifest, "", "  ")
+
+	zipPath := filepath.Join(tmpDir, "tampered.zip")
+	f, _ := os.Create(zipPath)
+	zw := zip.NewWriter(f)
+	ew, _ := zw.Create("files/0")
+	fmt.Fprint(ew, "real content")
+	mw, _ := zw.Create("agbero.manifest.json")
+	mw.Write(manifestBytes)
+	sw, _ := zw.Create("agbero.manifest.sig")
+	fmt.Fprint(sw, "deadbeefdeadbeef")
+	zw.Close()
+	f.Close()
+
+	err := newTestSystem(t).Restore(zipPath, "", "", true, true)
+	if err == nil {
+		t.Error("tampered signature must return an error")
+	}
+	if !strings.Contains(err.Error(), "signature verification failed") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if _, statErr := os.Stat(target); statErr == nil {
+		t.Error("target file must not exist after signature rejection")
+	}
+}
+
+func TestRestore_WrongPassword(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostsDir := filepath.Join(tmpDir, "hosts.d")
+	_ = os.MkdirAll(hostsDir, 0755)
+	target := filepath.Join(hostsDir, "test.hcl")
+
+	zipPath := filepath.Join(tmpDir, "backup_enc.zip")
+	writeTestZip(t, zipPath, "correct", map[string]string{target: "hello"}, false)
+
+	err := newTestSystem(t).Restore(zipPath, "", "wrong", true, true)
+	if err == nil {
+		t.Error("wrong password must return an error")
+	}
+	if _, statErr := os.Stat(target); statErr == nil {
+		t.Error("file must not be written with wrong password")
 	}
 }
 
@@ -342,162 +500,5 @@ func TestRestore_ZipSlip_originalPath(t *testing.T) {
 	}
 	if _, statErr := os.Stat(probe); statErr == nil {
 		t.Error("probe file must not exist after rejection")
-	}
-}
-
-// Restore — manifest HMAC
-
-func TestRestore_TamperedSignature(t *testing.T) {
-	tmpDir := t.TempDir()
-	hostsDir := filepath.Join(tmpDir, "hosts.d")
-	_ = os.MkdirAll(hostsDir, 0755)
-	target := filepath.Join(hostsDir, "x.hcl")
-
-	ts := time.Now()
-	h := sha256.Sum256([]byte("real content"))
-	manifest := BackupManifest{
-		Version: 1, Timestamp: ts, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		Files: []BackupEntry{{
-			OriginalPath: target, ArchivePath: "files/0",
-			SHA256: hex.EncodeToString(h[:]), Size: 12, Mode: def.ConfigFilePerm,
-		}},
-	}
-	manifestBytes, _ := json.MarshalIndent(manifest, "", "  ")
-
-	zipPath := filepath.Join(tmpDir, "tampered.zip")
-	f, _ := os.Create(zipPath)
-	zw := zip.NewWriter(f)
-	ew, _ := zw.Create("files/0")
-	fmt.Fprint(ew, "real content")
-	mw, _ := zw.Create("agbero.manifest.json")
-	mw.Write(manifestBytes)
-	sw, _ := zw.Create("agbero.manifest.sig")
-	fmt.Fprint(sw, "deadbeefdeadbeef")
-	zw.Close()
-	f.Close()
-
-	err := newTestSystem(t).Restore(zipPath, "", "", true, true)
-	if err == nil {
-		t.Error("tampered signature must return an error")
-	}
-	if !strings.Contains(err.Error(), "signature verification failed") {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if _, statErr := os.Stat(target); statErr == nil {
-		t.Error("target file must not exist after signature rejection")
-	}
-}
-
-// Restore — encrypted round-trip
-
-func TestRestore_EncryptedRoundTrip(t *testing.T) {
-	tmpDir := t.TempDir()
-	hostsDir := filepath.Join(tmpDir, "hosts.d")
-	_ = os.MkdirAll(hostsDir, 0755)
-
-	target := filepath.Join(hostsDir, "test.hcl")
-	content := `domains = ["test.local"]`
-	_ = os.WriteFile(target, []byte(content), def.ConfigFilePerm)
-
-	zipPath := filepath.Join(tmpDir, "backup_enc.zip")
-	writeTestZip(t, zipPath, "super_secure_password_123", map[string]string{target: content}, false)
-	_ = os.Remove(target)
-
-	if err := newTestSystem(t).Restore(zipPath, "", "super_secure_password_123", true, true); err != nil {
-		t.Fatalf("restore failed: %v", err)
-	}
-
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("restored file not found: %v", err)
-	}
-	if string(got) != content {
-		t.Errorf("content mismatch: got %q", string(got))
-	}
-}
-
-func TestRestore_WrongPassword(t *testing.T) {
-	tmpDir := t.TempDir()
-	hostsDir := filepath.Join(tmpDir, "hosts.d")
-	_ = os.MkdirAll(hostsDir, 0755)
-	target := filepath.Join(hostsDir, "test.hcl")
-
-	zipPath := filepath.Join(tmpDir, "backup_enc.zip")
-	writeTestZip(t, zipPath, "correct", map[string]string{target: "hello"}, false)
-
-	err := newTestSystem(t).Restore(zipPath, "", "wrong", true, true)
-	if err == nil {
-		t.Error("wrong password must return an error")
-	}
-	if _, statErr := os.Stat(target); statErr == nil {
-		t.Error("file must not be written with wrong password")
-	}
-}
-
-// Restore — hash mismatch (corrupt archive)
-
-func TestRestore_HashMismatch(t *testing.T) {
-	tmpDir := t.TempDir()
-	hostsDir := filepath.Join(tmpDir, "hosts.d")
-	_ = os.MkdirAll(hostsDir, 0755)
-	target := filepath.Join(hostsDir, "test.hcl")
-
-	ts := time.Now()
-	manifest := BackupManifest{
-		Version: 1, Timestamp: ts, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		Files: []BackupEntry{{
-			OriginalPath: target, ArchivePath: "files/0",
-			SHA256: strings.Repeat("0", 64), Size: 7, Mode: def.ConfigFilePerm,
-		}},
-	}
-	manifestBytes, _ := json.MarshalIndent(manifest, "", "  ")
-
-	zipPath := filepath.Join(tmpDir, "corrupt.zip")
-	f, _ := os.Create(zipPath)
-	zw := zip.NewWriter(f)
-	ew, _ := zw.Create("files/0")
-	fmt.Fprint(ew, "content")
-	mw, _ := zw.Create("agbero.manifest.json")
-	mw.Write(manifestBytes)
-	sw, _ := zw.Create("agbero.manifest.sig")
-	fmt.Fprint(sw, computeManifestHMAC(manifestBytes, "", ts))
-	zw.Close()
-	f.Close()
-
-	err := newTestSystem(t).Restore(zipPath, "", "", true, true)
-	if err == nil {
-		t.Error("hash mismatch must return an error")
-	}
-	if !strings.Contains(err.Error(), "CORRUPTION") {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if _, statErr := os.Stat(target); statErr == nil {
-		t.Error("corrupt file must not be written")
-	}
-}
-
-// Restore — overwrite tampered file
-
-func TestRestore_OverwriteTamperedFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	hostsDir := filepath.Join(tmpDir, "hosts.d")
-	_ = os.MkdirAll(hostsDir, 0755)
-	target := filepath.Join(hostsDir, "test.hcl")
-	original := "original content"
-
-	zipPath := filepath.Join(tmpDir, "backup.zip")
-	writeTestZip(t, zipPath, "", map[string]string{target: original}, false)
-	_ = os.WriteFile(target, []byte("tampered"), def.ConfigFilePerm)
-
-	if err := newTestSystem(t).Restore(zipPath, "", "", true, true); err != nil {
-		t.Fatalf("restore failed: %v", err)
-	}
-
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("file not found after restore: %v", err)
-	}
-	if string(got) != original {
-		t.Errorf("tampered file not overwritten: got %q", string(got))
 	}
 }

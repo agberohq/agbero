@@ -16,15 +16,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/tlss"
-	"github.com/go-chi/chi/v5"
 )
 
 type mockHostManagerForCerts struct {
 	*discovery.Host
+}
+
+func generateTestCert(domain string) (certPEM, keyPEM []byte, err error) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: domain},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{domain},
+	}
+
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
+	return certPEM, keyPEM, nil
 }
 
 func newMockHostManagerForCerts(t *testing.T) *mockHostManagerForCerts {
@@ -77,30 +104,90 @@ func setupTestCerts(t *testing.T) (*Shared, func()) {
 	}
 }
 
-func generateTestCert(domain string) (certPEM, keyPEM []byte, err error) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+func TestCertsHandler_Delete_InvalidDomain(t *testing.T) {
+	shared, cleanup := setupTestCerts(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	CertsHandler(shared, r)
+
+	req := httptest.NewRequest(http.MethodDelete, "/certs/..", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400, got %d", w.Code)
+	}
+}
+
+func TestCertsHandler_Delete_NoDomain(t *testing.T) {
+	shared, cleanup := setupTestCerts(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	CertsHandler(shared, r)
+
+	req := httptest.NewRequest(http.MethodDelete, "/certs", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Expected 405, got %d", w.Code)
+	}
+}
+
+func TestCertsHandler_Delete_WildcardDomain(t *testing.T) {
+	shared, cleanup := setupTestCerts(t)
+	defer cleanup()
+
+	certPEM, keyPEM, err := generateTestCert("*.wildcard.com")
 	if err != nil {
-		return nil, nil, err
+		t.Fatalf("Failed to generate test cert: %v", err)
 	}
 
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: domain},
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{domain},
+	if err := shared.State().TLSS.UpdateCertificate("*.wildcard.com", certPEM, keyPEM); err != nil {
+		t.Fatalf("Failed to update certificate: %v", err)
 	}
 
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
-	if err != nil {
-		return nil, nil, err
+	r := chi.NewRouter()
+	CertsHandler(shared, r)
+
+	req := httptest.NewRequest(http.MethodDelete, "/certs/*.wildcard.com", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCertsHandler_List_Empty(t *testing.T) {
+	shared, cleanup := setupTestCerts(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	CertsHandler(shared, r)
+
+	req := httptest.NewRequest(http.MethodGet, "/certs", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d", w.Code)
 	}
 
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
-	return certPEM, keyPEM, nil
+	var resp map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("Failed to decode response: %v", err)
+	}
+
+	certs, ok := resp["certificates"].([]any)
+	if !ok {
+		t.Fatal("Expected certificates array")
+	}
+	if len(certs) != 0 {
+		t.Errorf("Expected 0 certificates, got %d", len(certs))
+	}
 }
 
 func TestCertsHandler_List_WithWildcardCert(t *testing.T) {
@@ -149,35 +236,6 @@ func TestCertsHandler_List_WithWildcardCert(t *testing.T) {
 	}
 }
 
-func TestCertsHandler_List_Empty(t *testing.T) {
-	shared, cleanup := setupTestCerts(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	CertsHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodGet, "/certs", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("Expected 200, got %d", w.Code)
-	}
-
-	var resp map[string]any
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	certs, ok := resp["certificates"].([]any)
-	if !ok {
-		t.Fatal("Expected certificates array")
-	}
-	if len(certs) != 0 {
-		t.Errorf("Expected 0 certificates, got %d", len(certs))
-	}
-}
-
 func TestCertsHandler_Upload(t *testing.T) {
 	shared, cleanup := setupTestCerts(t)
 	defer cleanup()
@@ -209,62 +267,5 @@ func TestCertsHandler_Upload(t *testing.T) {
 	}
 	if resp["status"] != "ok" {
 		t.Errorf("Expected status=ok, got %v", resp)
-	}
-}
-
-func TestCertsHandler_Delete_WildcardDomain(t *testing.T) {
-	shared, cleanup := setupTestCerts(t)
-	defer cleanup()
-
-	certPEM, keyPEM, err := generateTestCert("*.wildcard.com")
-	if err != nil {
-		t.Fatalf("Failed to generate test cert: %v", err)
-	}
-
-	if err := shared.State().TLSS.UpdateCertificate("*.wildcard.com", certPEM, keyPEM); err != nil {
-		t.Fatalf("Failed to update certificate: %v", err)
-	}
-
-	r := chi.NewRouter()
-	CertsHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodDelete, "/certs/*.wildcard.com", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestCertsHandler_Delete_InvalidDomain(t *testing.T) {
-	shared, cleanup := setupTestCerts(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	CertsHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodDelete, "/certs/..", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("Expected 400, got %d", w.Code)
-	}
-}
-
-func TestCertsHandler_Delete_NoDomain(t *testing.T) {
-	shared, cleanup := setupTestCerts(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	CertsHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodDelete, "/certs", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusMethodNotAllowed {
-		t.Errorf("Expected 405, got %d", w.Code)
 	}
 }

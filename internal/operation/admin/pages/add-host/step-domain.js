@@ -2,27 +2,22 @@
  * pages/add-host/step-domain.js — Domain + TLS step.
  */
 import { emit } from '../../lib/oja.full.esm.js';
+import { isLocalDomain, isHidden } from '../../js/host-builder.js';
 
 export default async function({ find, findAll, on, onUnmount, ready, props, inject }) {
     const { api } = inject('app');
     const { wizard } = props;
 
-    function _isLocal(d) {
-        const h=(d||'').trim().toLowerCase();
-        if(!h)return false;
-        if(/^\d+\.\d+\.\d+\.\d+$/.test(h))return true;
-        const exact=['localhost'];
-        const suffixes=['.localhost','.local','.internal','.test','.example'];
-        return exact.includes(h)||suffixes.some(s=>h===s.slice(1)||h.endsWith(s));
-    }
     function _currentMode(){return find('[name="tls_mode"]:checked')?.value||'auto';}
     function _applyTLSVisibility(){
-        const local=_isLocal(find('#wzDomainInput')?.value||''),mode=_currentMode(),tlsSection=find('#wzTLSSection');
-        if(tlsSection)tlsSection.classList.toggle('wz-collapsed',local);
+        const local=isLocalDomain(find('#wzDomainInput')?.value||''),mode=_currentMode();
+        const autoLabel=find('#wzTLSAutoLabel'),localHint=find('#wzTLSLocalHint');
+        if(autoLabel)autoLabel.textContent=local?'Auto — local development certificate (recommended)':"Auto — Let's Encrypt (recommended)";
+        if(localHint)localHint.style.display=local?'':'none';
         const leF=find('#wzLEFields'),localF=find('#wzLocalCertFields'),caF=find('#wzCustomCAFields');
         if(leF)leF.style.display=(!local&&mode==='auto')?'':'none';
-        if(localF)localF.style.display=(!local&&mode==='local')?'':'none';
-        if(caF)caF.style.display=(!local&&mode==='custom_ca')?'':'none';
+        if(localF)localF.style.display=(mode==='local')?'':'none';
+        if(caF)caF.style.display=(mode==='custom_ca')?'':'none';
     }
 
     const d = wizard.draftGet();
@@ -50,13 +45,15 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
     _applyTLSVisibility();
 
     if(d._edit&&domainInput){domainInput.readOnly=true;domainInput.title='The domain cannot change while editing; create a new host instead.';}
+    const extraEl=find('#wzExtraDomains');
+    if(extraEl&&d._edit&&d.extra_domains?.length){extraEl.textContent='Also serves: '+d.extra_domains.join(', ')+' (kept on save; use Edit HCL to change them)';extraEl.style.display='';}
     let _domainDebounce=null;
     domainInput?.addEventListener('input',()=>{
         const val=(domainInput.value||'').trim().toLowerCase();
         wizard.draftSet('domain',val);_applyTLSVisibility();
         const domainStatus=find('#wzDomainStatus');if(domainStatus)domainStatus.textContent='';
         clearTimeout(_domainDebounce);if(!val||val.includes('://')||val.length<3)return;
-        _domainDebounce=setTimeout(async()=>{try{const exists=await api.checkHostExists(val);const ds=find('#wzDomainStatus');if(ds){ds.textContent=exists?'⚠ already exists':'✓ available';ds.style.color=exists?'var(--warning)':'var(--success)';}}catch{}},600);
+        _domainDebounce=setTimeout(async()=>{try{const exists=val!==d._edit&&await api.checkHostExists(val);if(val!==(domainInput.value||'').trim().toLowerCase())return;const ds=find('#wzDomainStatus');if(ds){ds.textContent=exists?'⚠ already exists':'✓ available';ds.style.color=exists?'var(--warning)':'var(--success)';}}catch{}},600);
     });
 
     findAll('[name="tls_mode"]').forEach(r=>{r.addEventListener('change',()=>{wizard.draftSet('tls_mode',r.value);_applyTLSVisibility();});});
@@ -110,7 +107,7 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
         return null;
     }
 
-    emit('wizard:set-validate',{validate:()=>{
+    emit('wizard:set-validate',{validate:async()=>{
         const relayErr=_validateRelay();
         if(relayErr)return relayErr;
         if(wizard.draftGet('host_type')==='relay'&&wizard.draftGet('relay_mode')!=='server')return{msg:'A relay host needs “Serve a relay on this host” in the Relay section',field:'wzRelayServerToken'};
@@ -126,15 +123,22 @@ export default async function({ find, findAll, on, onUnmount, ready, props, inje
             return false;
         });
         if(badAlias)return{msg:`Invalid accept alias "${badAlias}" — use "host" or "host /path"`,field:'wzAcceptAliases'};
-        const mode=wizard.draftGet('tls_mode')||'auto',local=_isLocal(dom);
-        if(!local){
-            if(mode==='auto'&&!(wizard.draftGet('tls_le_email')||'').includes('@'))return{msg:"Let's Encrypt requires a valid email address",field:'wzLEEmail'};
-            if(mode==='local'){
-                if(!(wizard.draftGet('tls_cert')||'').trim())return{msg:'Certificate file path is required',field:'wzTLSCert'};
-                if(!(wizard.draftGet('tls_key')||'').trim())return{msg:'Key file path is required',field:'wzTLSKey'};
+        const mode=wizard.draftGet('tls_mode')||'auto';
+        if(mode==='auto'&&!isLocalDomain(dom)){
+            const email=(wizard.draftGet('tls_le_email')||'').trim();
+            if(email&&!isHidden(email)&&!/^\S+@\S+$/.test(email))return{msg:'This is not a valid email address',field:'wzLEEmail'};
+            if(!email&&wizard.draftGet('tls_le_staging')==='on')return{msg:'The staging option needs an email address',field:'wzLEEmail'};
+            if(!email&&!d._edit){
+                const cfg=await api.fetchConfig();
+                if(cfg?.global&&cfg.global.lets_encrypt?.enabled!=='on')return{msg:"Let's Encrypt needs an email address: none is set in the global configuration",field:'wzLEEmail'};
             }
-            if(mode==='custom_ca'&&!(wizard.draftGet('tls_ca_root')||'').trim())return{msg:'CA root path is required for Custom CA mode',field:'wzCARoot'};
         }
+        if(mode==='local'){
+            if(!(wizard.draftGet('tls_cert')||'').trim().startsWith('/'))return{msg:'Certificate file: an absolute path is required',field:'wzTLSCert'};
+            if(!(wizard.draftGet('tls_key')||'').trim().startsWith('/'))return{msg:'Key file: an absolute path is required',field:'wzTLSKey'};
+        }
+        if(mode==='custom_ca'&&!(wizard.draftGet('tls_ca_root')||'').trim().startsWith('/'))return{msg:'CA root: an absolute path is required',field:'wzCARoot'};
+        if(!d._edit&&await api.checkHostExists(dom))return{msg:dom+' already exists. Edit it from the Hosts page instead.',field:'wzDomainInput'};
         return null;
     }});
 

@@ -5,11 +5,12 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/olekukonko/errors"
 )
 
 var hopHeaders = []string{
@@ -21,6 +22,11 @@ var hopHeaders = []string{
 	def.HeaderTrailers,
 	def.HeaderTransferEncoding,
 	def.HeaderKeyUpgrade,
+}
+
+type ipRule struct {
+	ip   net.IP
+	cidr *net.IPNet
 }
 
 type ConfigProxy struct {
@@ -47,7 +53,8 @@ type ConfigBackend struct {
 	TunnelPool *tunnel.Pool
 
 	// BulkheadPartition is the partition name used when the resource Bulkhead
-	// is configured. Typically set to the route path or name. Empty = no bulkhead.
+	// is configured. It must name the host as well as the route, or hosts with the
+	// same path would share one budget. Empty = no bulkhead.
 	BulkheadPartition string
 	// UseHedger enables speculative retry on slow responses using the shared
 	// resource.Hedger. Off by default — only enable for idempotent backends.
@@ -76,9 +83,4 @@ func (c ConfigBackend) Validate() error {
 		return errors.New("health registry required")
 	}
 	return nil
-}
-
-type ipRule struct {
-	ip   net.IP
-	cidr *net.IPNet
 }

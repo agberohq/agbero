@@ -31,23 +31,21 @@ import (
 //   - This gives more stable session pinning than src:port alone
 
 const (
-	stunMinLen    = 20
 	stunMagicB0   = 0x21
 	stunMagicB1   = 0x12
 	stunMagicB2   = 0xA4
 	stunMagicB3   = 0x42
-	stunTxIDStart = 8
+	stunMinLen    = 20
 	stunTxIDEnd   = 20
+	stunTxIDStart = 8
 )
-
-// stunMatcher implements Matcher for STUN/WebRTC ICE traffic.
-type stunMatcher struct{}
 
 func init() {
 	registerMatcher(&stunMatcher{})
 }
 
-func (s *stunMatcher) Name() string { return "stun" }
+// stunMatcher implements Matcher for STUN/WebRTC ICE traffic.
+type stunMatcher struct{}
 
 // Match returns the STUN transaction ID (24-char hex string) as the
 // session key.  Returns ("", false) for non-STUN datagrams.
@@ -71,6 +69,8 @@ func (s *stunMatcher) Match(data []byte) (string, bool) {
 	txID := hex.EncodeToString(data[stunTxIDStart:stunTxIDEnd])
 	return txID, true
 }
+
+func (s *stunMatcher) Name() string { return "stun" }
 
 // IsSTUN returns true if data looks like a STUN datagram.
 // Exported for use in tests and health executor.

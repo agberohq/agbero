@@ -3,13 +3,12 @@ package alaye
 import (
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
+
+	"github.com/olekukonko/errors"
 
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/cespare/xxhash/v2"
-	"github.com/olekukonko/errors"
 )
 
 type Route struct {
@@ -53,6 +52,28 @@ type Route struct {
 	// to force SSRF protection on all backends regardless of global config.
 	// It is never set by HCL config or JSON deserialisation.
 	EnforceBackendSSRF bool `hcl:"-" json:"-"`
+
+	// HandlerKey is the HostRouteKey stamped by discovery when it publishes the
+	// route, so the request path never has to hash the configuration.
+	HandlerKey string `hcl:"-" json:"-" fingerprint:"-"`
+}
+
+// Key fingerprints the route's complete configuration. It is not host-scoped;
+// handler caches must use HostRouteKey.
+func (r *Route) Key() string {
+	return fingerprint(*r)
+}
+
+func (r *Route) KeyBackend(domain, backendAddr string) Key {
+	return r.backendKey(def.RouteProtocolHTTP, domain, backendAddr)
+}
+
+func (r *Route) KeyReplay(domain, replayName string) Key {
+	return r.backendKey("serverless", domain, replayName)
+}
+
+func (r *Route) KeyWorker(domain, workerName string) Key {
+	return r.backendKey("worker", domain, workerName)
 }
 
 func (r *Route) Validate() error {
@@ -66,6 +87,10 @@ func (r *Route) Validate() error {
 	case "", def.RouteProtocolHTTP, def.RouteProtocolMCP:
 	default:
 		return errors.Newf("route %q: protocol must be http or mcp", r.Path)
+	}
+
+	if err := r.CheckSecrets(); err != nil {
+		return errors.Newf("route %q: %w", r.Path, err)
 	}
 
 	for i := range r.Exposes {
@@ -119,8 +144,8 @@ func (r *Route) Validate() error {
 		return errors.Newf("fallback: %w", err)
 	}
 
-	for i, rw := range r.Rewrites {
-		if err := rw.Validate(); err != nil {
+	for i := range r.Rewrites {
+		if err := r.Rewrites[i].Validate(); err != nil {
 			return errors.Newf("rewrite[%d]: %w", i, err)
 		}
 	}
@@ -150,6 +175,22 @@ func (r *Route) Validate() error {
 	return r.validateWebRoute()
 }
 
+func (r *Route) backendKey(protocol, domain, addr string) Key {
+	if domain == "" {
+		domain = "*"
+	}
+	path := r.Path
+	if path == "" {
+		path = "/"
+	}
+	return Key{
+		Protocol: protocol,
+		Domain:   domain,
+		Path:     path,
+		Addr:     addr,
+	}
+}
+
 func (r *Route) validateAuth() error {
 	// protect owns the browser session and login endpoints, so it cannot
 	// be layered with another primary auth mode. Existing combinations such as
@@ -169,9 +210,6 @@ func (r *Route) validateAuth() error {
 	}
 	if err := r.Protect.Validate(); err != nil {
 		return errors.Newf("protect: %w", err)
-	}
-	if err := r.ForwardAuth.Validate(); err != nil {
-		return errors.Newf("basic_auth: %w", err)
 	}
 	if err := r.ForwardAuth.Validate(); err != nil {
 		return errors.Newf("forward_auth: %w", err)
@@ -196,33 +234,6 @@ func (r *Route) validatePlugins() error {
 		return errors.Newf("compression: %w", err)
 	}
 	return nil
-}
-
-func (r *Route) validateWebRoute() error {
-	if !r.Web.Root.IsSet() && !r.Web.Git.Enabled.Active() && len(r.Web.Mounts) == 0 {
-		return def.ErrWebRouteRootRequired
-	}
-	if err := r.Web.Validate(); err != nil {
-		return errors.Newf("web: %w", err)
-	}
-	if r.Backends.Strategy != "" && r.Backends.Strategy != def.StrategyRoundRobin {
-		return def.ErrWebRouteUnsupportedLB
-	}
-	if r.HealthCheck.Enabled.Active() {
-		return def.ErrWebRouteHealthCheck
-	}
-	if r.CircuitBreaker.Enabled.Active() {
-		return def.ErrWebRouteCircuitBreaker
-	}
-	if r.Timeouts.Enabled.Active() {
-		if err := r.Timeouts.Validate(); err != nil {
-			return errors.Newf("timeouts: %w", err)
-		}
-	}
-	if err := r.validateAuth(); err != nil {
-		return err
-	}
-	return r.validatePlugins()
 }
 
 func (r *Route) validateProxyRoute() error {
@@ -275,304 +286,31 @@ func (r *Route) validateProxyRoute() error {
 	return r.validatePlugins()
 }
 
-func (r *Route) Key() string {
-	w := xxhash.New()
-
-	w.WriteString(r.Path)
-
-	if r.Backends.Enabled.Active() {
-		w.WriteString(strings.ToLower(strings.TrimSpace(r.Backends.Strategy)))
-		for _, b := range r.Backends.Servers {
-			w.WriteString(b.Address.String())
-			w.WriteString(fmt.Sprint(b.Weight))
-		}
+func (r *Route) validateWebRoute() error {
+	if !r.Web.Root.IsSet() && !r.Web.Git.Enabled.Active() && len(r.Web.Mounts) == 0 {
+		return def.ErrWebRouteRootRequired
 	}
-
-	for _, p := range r.StripPrefixes {
-		w.WriteString(p)
+	if err := r.Web.Validate(); err != nil {
+		return errors.Newf("web: %w", err)
 	}
-	for _, ip := range r.AllowedIPs {
-		w.WriteString(ip)
+	if r.Backends.Strategy != "" && r.Backends.Strategy != def.StrategyRoundRobin {
+		return def.ErrWebRouteUnsupportedLB
 	}
-
 	if r.HealthCheck.Enabled.Active() {
-		w.WriteString(r.HealthCheck.Path)
-		w.WriteString(fmt.Sprint(r.HealthCheck.Interval))
-		w.WriteString(fmt.Sprint(r.HealthCheck.Timeout))
-		w.WriteString(fmt.Sprint(r.HealthCheck.Threshold))
+		return def.ErrWebRouteHealthCheck
 	}
-
 	if r.CircuitBreaker.Enabled.Active() {
-		w.WriteString(fmt.Sprint(r.CircuitBreaker.Threshold))
-		w.WriteString(fmt.Sprint(r.CircuitBreaker.Duration))
+		return def.ErrWebRouteCircuitBreaker
 	}
-
 	if r.Timeouts.Enabled.Active() {
-		w.WriteString(fmt.Sprint(r.Timeouts.Request))
-	}
-
-	if r.Compression.Enabled.Active() {
-		w.WriteString(r.Compression.Type)
-		w.WriteString(fmt.Sprint(r.Compression.Level))
-	}
-
-	if r.Headers.Enabled.Active() {
-		w.WriteString("hd")
-	}
-
-	if r.BasicAuth.Enabled.Active() {
-		for _, u := range r.BasicAuth.Users {
-			w.WriteString(u)
+		if err := r.Timeouts.Validate(); err != nil {
+			return errors.Newf("timeouts: %w", err)
 		}
 	}
-
-	if r.Protect.Enabled.Active() {
-		w.WriteString("protect")
-		w.WriteString(r.Protect.Title)
-		w.WriteString(r.Protect.CookieName)
-		w.WriteString(r.Protect.SessionTTL.String())
-		for _, u := range r.Protect.Users {
-			w.WriteString(u)
-		}
+	if err := r.validateAuth(); err != nil {
+		return err
 	}
-
-	if r.ForwardAuth.Enabled.Active() {
-		w.WriteString(r.ForwardAuth.URL)
-	}
-
-	if r.JWTAuth.Enabled.Active() {
-		w.WriteString(r.JWTAuth.Secret.String())
-	}
-
-	if r.OAuth.Enabled.Active() {
-		w.WriteString(r.OAuth.Provider)
-		w.WriteString(r.OAuth.ClientID)
-	}
-
-	if r.Web.Root.IsSet() || r.Web.Git.Enabled.Active() || len(r.Web.Mounts) > 0 || r.Web.Enabled.Active() {
-		w.WriteString(r.Web.Root.String())
-
-		for _, idx := range r.Web.Index {
-			w.WriteString(idx)
-		}
-
-		if r.Web.Listing.Active() {
-			w.WriteString("ls")
-		}
-		if r.Web.SPA.Active() {
-			w.WriteString("spa")
-		}
-		if r.Web.NoCache.Active() {
-			w.WriteString("nocache")
-		}
-		if r.Web.CacheControl != "" {
-			w.WriteString("cc")
-			w.WriteString(r.Web.CacheControl)
-		}
-
-		if r.Web.PHP.Enabled.Active() {
-			w.WriteString("php")
-			w.WriteString(r.Web.PHP.Address)
-		}
-
-		if r.Web.Git.Enabled.Active() {
-			writeWebGitKey(w, &r.Web.Git)
-		}
-		for _, mount := range r.Web.Mounts {
-			w.WriteString("mount")
-			w.WriteString(mount.Path)
-			w.WriteString(mount.Root.String())
-			if mount.Git.Enabled.Active() {
-				writeWebGitKey(w, &mount.Git)
-			}
-		}
-		for _, ex := range r.Exposes {
-			w.WriteString("expose")
-			w.WriteString(ex.ID)
-			w.WriteString(ex.Via)
-			w.WriteString(fmt.Sprint(ex.Path, ex.Subdomain))
-			w.WriteString(ex.LocalPath)
-			w.WriteString(ex.LocalHost)
-			if ex.TCP != nil {
-				w.WriteString(fmt.Sprint("tcp", ex.TCP.PublicPort, ex.TCP.Local))
-			}
-			if ex.UDP != nil {
-				w.WriteString(fmt.Sprint("udp", ex.UDP.PublicPort, ex.UDP.Local))
-			}
-		}
-
-		if r.Web.Markdown.Enabled.Active() {
-			w.WriteString("md")
-			w.WriteString(r.Web.Markdown.View)
-			w.WriteString(r.Web.Markdown.Template)
-			if r.Web.Markdown.UnsafeHTML.Active() {
-				w.WriteString("unsafe")
-			}
-			if r.Web.Markdown.TableOfContents.Active() {
-				w.WriteString("toc")
-			}
-			if r.Web.Markdown.SyntaxHighlight.Enabled.Active() {
-				w.WriteString("hl")
-				w.WriteString(r.Web.Markdown.SyntaxHighlight.Theme)
-			}
-		}
-	}
-
-	if r.Wasm.Enabled.Active() {
-		w.WriteString(r.Wasm.Module)
-		keys := make([]string, 0, len(r.Wasm.Config))
-		for k := range r.Wasm.Config {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			w.WriteString(k)
-			w.WriteString(r.Wasm.Config[k])
-		}
-	}
-
-	if r.RateLimit.Enabled.Active() {
-		w.WriteString("rl_on")
-		if r.RateLimit.IgnoreGlobal {
-			w.WriteString("ig")
-		}
-		w.WriteString(r.RateLimit.UsePolicy)
-		if rule := r.RateLimit.Rule; rule.Enabled.Active() {
-			w.WriteString(rule.Name)
-			w.WriteString(fmt.Sprint(rule.Requests))
-			w.WriteString(fmt.Sprint(rule.Window))
-			w.WriteString(fmt.Sprint(rule.Burst))
-			w.WriteString(rule.Key)
-			for _, p := range rule.Prefixes {
-				w.WriteString(p)
-			}
-			for _, m := range rule.Methods {
-				w.WriteString(m)
-			}
-		}
-	}
-
-	if r.Firewall.Status.Active() {
-		w.WriteString("fw_on")
-		if r.Firewall.IgnoreGlobal {
-			w.WriteString("ig")
-		}
-		for _, rule := range r.Firewall.Rules {
-			w.WriteString(rule.Name)
-		}
-	}
-
-	// WAF route contribution — mirrors the Firewall block above
-	if r.WAF.Status.Active() {
-		w.WriteString("waf_on")
-		if r.WAF.IgnoreGlobal {
-			w.WriteString("ig")
-		}
-		if r.WAF.Mode != "" {
-			w.WriteString(r.WAF.Mode)
-		}
-		for _, d := range r.WAF.Directives {
-			w.WriteString(d)
-		}
-	}
-
-	if r.CORS.Enabled.Active() {
-		w.WriteString("cors")
-		for _, o := range r.CORS.AllowedOrigins {
-			w.WriteString(o)
-		}
-	}
-
-	for _, rw := range r.Rewrites {
-		w.WriteString(rw.Pattern)
-		w.WriteString(rw.Target)
-	}
-
-	for _, sp := range r.StripPrefixes {
-		w.WriteString(sp)
-	}
-
-	if r.Cache.Enabled.Active() {
-		w.WriteString("cache")
-		w.WriteString(r.Cache.Driver)
-		w.WriteString(r.Cache.TTL.String())
-	}
-
-	if r.Serverless.Enabled.Active() {
-		w.WriteString("sl")
-		for _, rp := range r.Serverless.Replay {
-			w.WriteString(rp.Name)
-			w.WriteString(rp.URL)
-			for _, m := range rp.Methods {
-				w.WriteString(m)
-			}
-			for k, v := range rp.Headers {
-				w.WriteString(k)
-				w.WriteString(v)
-			}
-			for _, d := range rp.AllowedDomains {
-				w.WriteString(d)
-			}
-			w.WriteString(rp.Timeout.String())
-			w.WriteString(rp.RefererMode)
-			w.WriteString(fmt.Sprint(rp.StripHeaders))
-			if rp.Cache.Enabled.Active() {
-				w.WriteString(rp.Cache.Driver)
-				w.WriteString(rp.Cache.TTL.String())
-			}
-		}
-		for _, wk := range r.Serverless.Workers {
-			w.WriteString(wk.Name)
-			for _, c := range wk.Command {
-				w.WriteString(c)
-			}
-			w.WriteString(wk.Schedule)
-			w.WriteString(wk.Restart)
-			w.WriteString(fmt.Sprint(wk.Background))
-			w.WriteString(fmt.Sprint(wk.RunOnce))
-		}
-	}
-
-	return fmt.Sprintf("%x", w.Sum64())
-}
-
-func writeWebGitKey(w interface{ WriteString(string) (int, error) }, g *Git) {
-	w.WriteString("git")
-	w.WriteString(g.ID)
-	w.WriteString(g.URL)
-	w.WriteString(g.Branch)
-	w.WriteString(g.WorkDir.String())
-	w.WriteString(g.SubDir)
-	w.WriteString(g.Interval.String())
-	w.WriteString(g.EffectiveMode())
-}
-
-func (r *Route) KeyBackend(domain, backendAddr string) Key {
-	return r.backendKey(def.RouteProtocolHTTP, domain, backendAddr)
-}
-
-func (r *Route) KeyReplay(domain, replayName string) Key {
-	return r.backendKey("serverless", domain, replayName)
-}
-
-func (r *Route) KeyWorker(domain, workerName string) Key {
-	return r.backendKey("worker", domain, workerName)
-}
-
-func (r *Route) backendKey(protocol, domain, addr string) Key {
-	if domain == "" {
-		domain = "*"
-	}
-	path := r.Path
-	if path == "" {
-		path = "/"
-	}
-	return Key{
-		Protocol: protocol,
-		Domain:   domain,
-		Path:     path,
-		Addr:     addr,
-	}
+	return r.validatePlugins()
 }
 
 // validateInlineTunnel checks that an inline tunnel= value is a valid socks5:// URI.

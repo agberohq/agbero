@@ -11,30 +11,23 @@ import (
 )
 
 const (
-	defaultMaxSize  = 10000
-	targetHitRate   = 98.0 // percentage
-	growthFactor    = 1.5
-	shrinkFactor    = 0.8
-	metricsInterval = 5 * time.Minute
-	minSampleSize   = 10000
-	maxMaxSize      = 500000
-	minMaxSize      = 1000
 	cacheTTLBot     = 1 * time.Hour
 	cacheTTLNotBot  = 24 * time.Hour
+	defaultMaxSize  = 10000
+	growthFactor    = 1.5
+	maxMaxSize      = 500000
+	metricsInterval = 5 * time.Minute
+	minMaxSize      = 1000
+	minSampleSize   = 10000
+	shrinkFactor    = 0.8
+	targetHitRate   = 98.0 // percentage
 )
 
 var (
-	parserOnce sync.Once
 	parser     *uaparser.Parser
 	parserErr  error
+	parserOnce sync.Once
 )
-
-func getParser() (*uaparser.Parser, error) {
-	parserOnce.Do(func() {
-		parser, parserErr = uaparser.New()
-	})
-	return parser, parserErr
-}
 
 type Checker struct {
 	cache  *mappo.LRU[string, bool]
@@ -108,6 +101,29 @@ func (b *Checker) IsBot(ua string) bool {
 	return val
 }
 
+func (b *Checker) Resize(newSize int) {
+	if newSize < minMaxSize {
+		newSize = minMaxSize
+	}
+	if newSize > maxMaxSize {
+		newSize = maxMaxSize
+	}
+	b.cache.Resize(newSize)
+	b.currentMaxSize = newSize
+}
+
+func (b *Checker) Stats() (hitRate float64, size int, maxSize int) {
+	hits := b.hits.Load()
+	misses := b.misses.Load()
+	total := hits + misses
+	if total > 0 {
+		hitRate = float64(hits) / float64(total) * 100
+	}
+	size = b.cache.Len()
+	maxSize = b.currentMaxSize
+	return
+}
+
 func (b *Checker) maybeAdapt() {
 	hits := b.hits.Load()
 	misses := b.misses.Load()
@@ -145,25 +161,9 @@ func (b *Checker) maybeAdapt() {
 	b.misses.Store(0)
 }
 
-func (b *Checker) Stats() (hitRate float64, size int, maxSize int) {
-	hits := b.hits.Load()
-	misses := b.misses.Load()
-	total := hits + misses
-	if total > 0 {
-		hitRate = float64(hits) / float64(total) * 100
-	}
-	size = b.cache.Len()
-	maxSize = b.currentMaxSize
-	return
-}
-
-func (b *Checker) Resize(newSize int) {
-	if newSize < minMaxSize {
-		newSize = minMaxSize
-	}
-	if newSize > maxMaxSize {
-		newSize = maxMaxSize
-	}
-	b.cache.Resize(newSize)
-	b.currentMaxSize = newSize
+func getParser() (*uaparser.Parser, error) {
+	parserOnce.Do(func() {
+		parser, parserErr = uaparser.New()
+	})
+	return parser, parserErr
 }

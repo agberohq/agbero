@@ -8,9 +8,17 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
+
+var relayIDRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+var relayReservedIDs = map[string]bool{
+	"admin": true, "api": true, "www": true, "mail": true,
+	"relay": true, "_agbero": true, "well-known": true,
+}
 
 // Relay is the remote side of an Agbero-to-Agbero reverse tunnel. Agents dial
 // it, enroll, authenticate, and publish paths, subdomains, and ports.
@@ -21,76 +29,7 @@ type Relay struct {
 	Policy RelayPolicy `hcl:"policy,block" json:"policy"`
 }
 
-type RelayListen struct {
-	Address  string `hcl:"address,attr" json:"address"`
-	Port     int    `hcl:"port,attr" json:"port"`
-	Protocol string `hcl:"protocol,attr" json:"protocol"`
-}
-
-type RelayAuth struct {
-	Method string       `hcl:"method,attr" json:"method"`
-	Token  expect.Value `hcl:"token,attr" json:"token,omitempty"`
-}
-
-type RelayPolicy struct {
-	Namespace      string   `hcl:"namespace,attr" json:"namespace,omitempty"`
-	AllowHTTP      bool     `hcl:"allow_http,attr" json:"allow_http"`
-	AllowSubdomain bool     `hcl:"allow_subdomain,attr" json:"allow_subdomain"`
-	AllowTCPPorts  []string `hcl:"allow_tcp_ports,attr" json:"allow_tcp_ports,omitempty"`
-	AllowUDPPorts  []string `hcl:"allow_udp_ports,attr" json:"allow_udp_ports,omitempty"`
-	MaxAgents      int      `hcl:"max_agents,attr" json:"max_agents"`
-	MaxStreams     int      `hcl:"max_streams,attr" json:"max_streams"`
-}
-
-// Agent is the local side of a reverse tunnel. It makes outbound connections
-// only, so the local Agbero never needs a public listener or certificate. The
-// name is a relay-wide identity: two machines using the same name replace each
-// other's session, so use one name per machine/cluster, or one central agent
-// for several local hosts.
-type Agent struct {
-	Name          string       `hcl:"name,label" json:"name"`
-	Relay         string       `hcl:"relay,attr" json:"relay"`
-	Enroll        expect.Value `hcl:"enroll,attr" json:"enroll,omitempty"`
-	Token         expect.Value `hcl:"token,attr" json:"token,omitempty"`
-	Local         string       `hcl:"local,attr" json:"local"`
-	LocalSNI      string       `hcl:"local_sni,attr" json:"local_sni,omitempty"`
-	LocalInsecure bool         `hcl:"local_insecure,attr" json:"local_insecure"`
-	Insecure      bool         `hcl:"insecure,attr" json:"insecure"`
-	Reconnect     bool         `hcl:"reconnect,attr" json:"reconnect"`
-	// Pool is retained for configuration compatibility. The mux transport
-	// opens work streams on demand, so it is ignored.
-	Pool int `hcl:"pool,attr" json:"pool"`
-}
-
-// Expose publishes one public identity on the relay. The ID is a single DNS
-// label; the remote domain is fixed by the relay, never supplied by the agent.
-// Path/subdomain IDs and TCP/UDP ports are relay-global, so duplicates are
-// rejected.
-type Expose struct {
-	ID        string `hcl:"id,label" json:"id"`
-	Via       string `hcl:"via,attr" json:"via"`
-	Path      bool   `hcl:"path,attr" json:"path"`
-	Subdomain bool   `hcl:"subdomain,attr" json:"subdomain"`
-	// LocalPath is prepended to the suffix left after the public prefix is
-	// stripped. Set it to preserve an app's base path (e.g. an SPA built with
-	// base "/app" needs local_path = "/app" to avoid a redirect loop).
-	LocalPath string       `hcl:"local_path,attr" json:"local_path,omitempty"`
-	LocalHost string       `hcl:"local_host,attr" json:"local_host,omitempty"`
-	TCP       *RelayTarget `hcl:"tcp,block" json:"tcp,omitempty"`
-	UDP       *RelayTarget `hcl:"udp,block" json:"udp,omitempty"`
-}
-
-type RelayTarget struct {
-	PublicPort int    `hcl:"public_port,attr" json:"public_port"`
-	Local      string `hcl:"local,attr" json:"local"`
-}
-
-var relayIDRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-
-var relayReservedIDs = map[string]bool{
-	"admin": true, "api": true, "www": true, "mail": true,
-	"relay": true, "_agbero": true, "well-known": true,
-}
+func (r Relay) IsZero() bool { return r.Name == "" }
 
 func (r *Relay) Validate() error {
 	r.Name = strings.TrimSpace(r.Name)
@@ -107,6 +46,12 @@ func (r *Relay) Validate() error {
 		return errors.Newf("relay %q: %w", r.Name, err)
 	}
 	return nil
+}
+
+type RelayListen struct {
+	Address  string `hcl:"address,attr" json:"address"`
+	Port     int    `hcl:"port,attr" json:"port"`
+	Protocol string `hcl:"protocol,attr" json:"protocol"`
 }
 
 func (l *RelayListen) Validate() error {
@@ -127,6 +72,11 @@ func (l *RelayListen) Validate() error {
 	return nil
 }
 
+type RelayAuth struct {
+	Method string       `hcl:"method,attr" json:"method"`
+	Token  expect.Value `hcl:"token,attr" json:"token,omitempty"`
+}
+
 func (a *RelayAuth) Validate() error {
 	a.Method = strings.ToLower(strings.TrimSpace(a.Method))
 	switch a.Method {
@@ -139,6 +89,16 @@ func (a *RelayAuth) Validate() error {
 		return errors.New("auth.token is required")
 	}
 	return nil
+}
+
+type RelayPolicy struct {
+	Namespace      string   `hcl:"namespace,attr" json:"namespace,omitempty"`
+	AllowHTTP      bool     `hcl:"allow_http,attr" json:"allow_http"`
+	AllowSubdomain bool     `hcl:"allow_subdomain,attr" json:"allow_subdomain"`
+	AllowTCPPorts  []string `hcl:"allow_tcp_ports,attr" json:"allow_tcp_ports,omitempty"`
+	AllowUDPPorts  []string `hcl:"allow_udp_ports,attr" json:"allow_udp_ports,omitempty"`
+	MaxAgents      int      `hcl:"max_agents,attr" json:"max_agents"`
+	MaxStreams     int      `hcl:"max_streams,attr" json:"max_streams"`
 }
 
 func (p *RelayPolicy) Validate() error {
@@ -174,25 +134,27 @@ func (p *RelayPolicy) Validate() error {
 	return nil
 }
 
-func parsePortRange(raw string) ([2]int, error) {
-	raw = strings.TrimSpace(raw)
-	parts := strings.Split(raw, "-")
-	if len(parts) > 2 {
-		return [2]int{}, errors.Newf("invalid port range %q", raw)
-	}
-	start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-	if err != nil || start < 1 || start > 65535 {
-		return [2]int{}, errors.Newf("invalid port range %q", raw)
-	}
-	end := start
-	if len(parts) == 2 {
-		end, err = strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil || end < start || end > 65535 {
-			return [2]int{}, errors.Newf("invalid port range %q", raw)
-		}
-	}
-	return [2]int{start, end}, nil
+// Agent is the local side of a reverse tunnel. It makes outbound connections
+// only, so the local Agbero never needs a public listener or certificate. The
+// name is a relay-wide identity: two machines using the same name replace each
+// other's session, so use one name per machine/cluster, or one central agent
+// for several local hosts.
+type Agent struct {
+	Name          string       `hcl:"name,label" json:"name"`
+	Relay         string       `hcl:"relay,attr" json:"relay"`
+	Enroll        expect.Value `hcl:"enroll,attr" json:"enroll,omitempty"`
+	Token         expect.Value `hcl:"token,attr" json:"token,omitempty"`
+	Local         string       `hcl:"local,attr" json:"local"`
+	LocalSNI      string       `hcl:"local_sni,attr" json:"local_sni,omitempty"`
+	LocalInsecure bool         `hcl:"local_insecure,attr" json:"local_insecure"`
+	Insecure      bool         `hcl:"insecure,attr" json:"insecure"`
+	Reconnect     bool         `hcl:"reconnect,attr" json:"reconnect"`
+	// Pool is retained for configuration compatibility. The mux transport
+	// opens work streams on demand, so it is ignored.
+	Pool int `hcl:"pool,attr" json:"pool"`
 }
+
+func (a Agent) IsZero() bool { return a.Name == "" && a.Relay == "" && a.Enroll == "" && a.Token == "" }
 
 func (a *Agent) Validate() error {
 	a.Name = strings.TrimSpace(a.Name)
@@ -235,56 +197,24 @@ func (a *Agent) Validate() error {
 	return nil
 }
 
-func (e *Expose) Validate() error {
-	e.ID = strings.TrimSpace(e.ID)
-	if !relayIDRe.MatchString(e.ID) {
-		return errors.Newf("expose %q: id must be a single lowercase DNS label", e.ID)
-	}
-	if relayReservedIDs[e.ID] {
-		return errors.Newf("expose %q: id is reserved", e.ID)
-	}
-	e.Via = strings.TrimSpace(e.Via)
-	if e.Via == "" {
-		return errors.Newf("expose %q: via is required", e.ID)
-	}
-	if !e.Path && !e.Subdomain && e.TCP == nil && e.UDP == nil {
-		return errors.Newf("expose %q: enable path, subdomain, tcp, or udp", e.ID)
-	}
-	if e.LocalPath != "" && !strings.HasPrefix(e.LocalPath, "/") {
-		return errors.Newf("expose %q: local_path must start with '/'", e.ID)
-	}
-	if e.LocalHost != "" && strings.ContainsAny(e.LocalHost, "/\\") {
-		return errors.Newf("expose %q: local_host is invalid", e.ID)
-	}
-	if e.TCP != nil {
-		if err := e.TCP.Validate(); err != nil {
-			return errors.Newf("expose %q: tcp: %w", e.ID, err)
-		}
-	}
-	if e.UDP != nil {
-		if err := e.UDP.Validate(); err != nil {
-			return errors.Newf("expose %q: udp: %w", e.ID, err)
-		}
-	}
-	return nil
+// Expose publishes one public identity on the relay. The ID is a single DNS
+// label; the remote domain is fixed by the relay, never supplied by the agent.
+// Path/subdomain IDs and TCP/UDP ports are relay-global, so duplicates are
+// rejected.
+type Expose struct {
+	ID        string `hcl:"id,label" json:"id"`
+	Via       string `hcl:"via,attr" json:"via"`
+	Path      bool   `hcl:"path,attr" json:"path"`
+	Subdomain bool   `hcl:"subdomain,attr" json:"subdomain"`
+	// LocalPath is prepended to the suffix left after the public prefix is
+	// stripped. Set it to preserve an app's base path (e.g. an SPA built with
+	// base "/app" needs local_path = "/app" to avoid a redirect loop).
+	LocalPath string       `hcl:"local_path,attr" json:"local_path,omitempty"`
+	LocalHost string       `hcl:"local_host,attr" json:"local_host,omitempty"`
+	TCP       *RelayTarget `hcl:"tcp,block" json:"tcp,omitempty"`
+	UDP       *RelayTarget `hcl:"udp,block" json:"udp,omitempty"`
 }
 
-func (t *RelayTarget) Validate() error {
-	if t.PublicPort < 1 || t.PublicPort > 65535 {
-		return errors.Newf("public_port %d is invalid", t.PublicPort)
-	}
-	host, port, err := net.SplitHostPort(strings.TrimSpace(t.Local))
-	if err != nil || host == "" || port == "" {
-		return errors.Newf("local %q must be host:port", t.Local)
-	}
-	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
-		return errors.Newf("local %q has an invalid port", t.Local)
-	}
-	return nil
-}
-
-func (r Relay) IsZero() bool { return r.Name == "" }
-func (a Agent) IsZero() bool { return a.Name == "" && a.Relay == "" && a.Enroll == "" && a.Token == "" }
 func (e Expose) IsZero() bool {
 	return e.ID == "" && e.Via == "" && !e.Path && !e.Subdomain && e.TCP == nil && e.UDP == nil
 }
@@ -310,6 +240,65 @@ func (e *Expose) PublicKeys() []string {
 		keys = append(keys, fmt.Sprintf("udp:%d", e.UDP.PublicPort))
 	}
 	return keys
+}
+
+// Validate runs again on live routes while other goroutines read them, so it
+// writes a field only when trimming changes it.
+func (e *Expose) Validate() error {
+	if id := strings.TrimSpace(e.ID); id != e.ID {
+		e.ID = id
+	}
+	if !relayIDRe.MatchString(e.ID) {
+		return errors.Newf("expose %q: id must be a single lowercase DNS label", e.ID)
+	}
+	if relayReservedIDs[e.ID] {
+		return errors.Newf("expose %q: id is reserved", e.ID)
+	}
+	if via := strings.TrimSpace(e.Via); via != e.Via {
+		e.Via = via
+	}
+	if e.Via == "" {
+		return errors.Newf("expose %q: via is required", e.ID)
+	}
+	if !e.Path && !e.Subdomain && e.TCP == nil && e.UDP == nil {
+		return errors.Newf("expose %q: enable path, subdomain, tcp, or udp", e.ID)
+	}
+	if e.LocalPath != "" && !strings.HasPrefix(e.LocalPath, "/") {
+		return errors.Newf("expose %q: local_path must start with '/'", e.ID)
+	}
+	if e.LocalHost != "" && strings.ContainsAny(e.LocalHost, "/\\") {
+		return errors.Newf("expose %q: local_host is invalid", e.ID)
+	}
+	if e.TCP != nil {
+		if err := e.TCP.Validate(); err != nil {
+			return errors.Newf("expose %q: tcp: %w", e.ID, err)
+		}
+	}
+	if e.UDP != nil {
+		if err := e.UDP.Validate(); err != nil {
+			return errors.Newf("expose %q: udp: %w", e.ID, err)
+		}
+	}
+	return nil
+}
+
+type RelayTarget struct {
+	PublicPort int    `hcl:"public_port,attr" json:"public_port"`
+	Local      string `hcl:"local,attr" json:"local"`
+}
+
+func (t *RelayTarget) Validate() error {
+	if t.PublicPort < 1 || t.PublicPort > 65535 {
+		return errors.Newf("public_port %d is invalid", t.PublicPort)
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(t.Local))
+	if err != nil || host == "" || port == "" {
+		return errors.Newf("local %q must be host:port", t.Local)
+	}
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return errors.Newf("local %q has an invalid port", t.Local)
+	}
+	return nil
 }
 
 // ValidateHosts checks the relay-wide rules a single host cannot: every expose
@@ -423,4 +412,24 @@ func ValidateHosts(hosts map[string]*Host) error {
 		}
 	}
 	return nil
+}
+
+func parsePortRange(raw string) ([2]int, error) {
+	raw = strings.TrimSpace(raw)
+	parts := strings.Split(raw, "-")
+	if len(parts) > 2 {
+		return [2]int{}, errors.Newf("invalid port range %q", raw)
+	}
+	start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || start < 1 || start > 65535 {
+		return [2]int{}, errors.Newf("invalid port range %q", raw)
+	}
+	end := start
+	if len(parts) == 2 {
+		end, err = strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || end < start || end > 65535 {
+			return [2]int{}, errors.Newf("invalid port range %q", raw)
+		}
+	}
+	return [2]int{start, end}, nil
 }

@@ -41,14 +41,6 @@ func NewCAWithStore(ctx *Context, store tlsstore.Store) *CA {
 	}
 }
 
-func (c *CA) IsInstalled() bool {
-	if c.store == nil {
-		return false
-	}
-	_, _, err := c.store.Load("ca")
-	return err == nil
-}
-
 func (c *CA) Install() error {
 	if c.store == nil {
 		return fmt.Errorf("TLS store not available")
@@ -63,27 +55,12 @@ func (c *CA) Install() error {
 	return nil
 }
 
-func (c *CA) Uninstall() error {
+func (c *CA) IsInstalled() bool {
 	if c.store == nil {
-		return fmt.Errorf("TLS store not available")
+		return false
 	}
-
-	installer := tlss.NewLocal(c.ctx.Logger, c.store)
-	return installer.UninstallCARoot()
-}
-
-func (c *CA) printNSSHint(loc *tlss.Local) {
-	if loc.HasCertutil() {
-		return
-	}
-	switch runtime.GOOS {
-	case def.Darwin:
-		c.ctx.Logger.Warn(def.NSSInstallHintDarwin)
-	case def.Linux:
-		c.ctx.Logger.Warn(def.NSSInstallHintLinux)
-	default:
-		c.ctx.Logger.Warn(def.NSSInstallHintOther)
-	}
+	_, _, err := c.store.Load("ca")
+	return err == nil
 }
 
 func (c *CA) PromptAndInstall() error {
@@ -123,4 +100,27 @@ func (c *CA) PromptAndInstall() error {
 	}
 
 	return nil
+}
+
+func (c *CA) Uninstall() error {
+	if c.store == nil {
+		return fmt.Errorf("TLS store not available")
+	}
+
+	installer := tlss.NewLocal(c.ctx.Logger, c.store)
+	return installer.UninstallCARoot()
+}
+
+func (c *CA) printNSSHint(loc *tlss.Local) {
+	if loc.HasCertutil() {
+		return
+	}
+	switch runtime.GOOS {
+	case def.Darwin:
+		c.ctx.Logger.Warn(def.NSSInstallHintDarwin)
+	case def.Linux:
+		c.ctx.Logger.Warn(def.NSSInstallHintLinux)
+	default:
+		c.ctx.Logger.Warn(def.NSSInstallHintOther)
+	}
 }

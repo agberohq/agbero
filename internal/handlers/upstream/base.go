@@ -5,13 +5,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/jack"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/pkg/gate"
 	"github.com/agberohq/agbero/internal/pkg/health"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/jack"
 )
 
 // halfOpenCooldown is how long after the circuit trips before a half-open
@@ -64,7 +66,7 @@ type Base struct {
 	tripped *atomic.Bool
 
 	breaker *jack.Breaker
-	sem     *jack.Semaphore
+	sem     *gate.Gate
 
 	resource  *resource.Resource
 	PatientID string
@@ -101,9 +103,9 @@ func NewBase(c Config) (Base, error) {
 		jack.BreakerWithHalfOpenLimit(1),
 	)
 
-	var sem *jack.Semaphore
+	var sem *gate.Gate
 	if c.MaxConnections > 0 {
-		sem = jack.NewSemaphore(int(c.MaxConnections))
+		sem = gate.New(int(c.MaxConnections), def.GateMaxWait)
 	}
 
 	b := Base{
@@ -125,52 +127,6 @@ func NewBase(c Config) (Base, error) {
 	}
 	b.LastRecov.Store(time.Now().UnixNano())
 	return b, nil
-}
-
-func (b *Base) Status(v bool) {
-	if !v {
-		b.HealthScore.Update(health.Record{
-			ProbeSuccess: false,
-			ConnHealth:   30,
-			PassiveRate:  0.6,
-		})
-		if b.CBThreshold > 0 {
-			b.Activity.Failures.Store(uint64(b.CBThreshold + 1))
-			if b.tripped.CompareAndSwap(false, true) {
-				b.LastRecov.Store(time.Now().UnixNano())
-			}
-		}
-	} else {
-		b.HealthScore.Update(health.Record{
-			ProbeLatency: 10 * time.Millisecond,
-			ProbeSuccess: true,
-			ConnHealth:   100,
-			PassiveRate:  0,
-		})
-		b.HealthScore.ForceHealthy()
-		b.Activity.Failures.Store(0)
-		b.tripped.Store(false)
-		b.LastRecov.Store(time.Now().UnixNano())
-		if b.breaker != nil {
-			b.breaker.Reset()
-		}
-	}
-}
-
-// Alive reports whether this backend can accept traffic.
-// Reads Activity.Failures directly — the canonical observable counter — so
-// tests and health probes that set it directly are respected.
-func (b *Base) Alive() bool {
-	if b.CBThreshold > 0 && b.Activity.Failures.Load() >= uint64(b.CBThreshold) {
-		return false
-	}
-	if b.HealthScore != nil {
-		state := b.HealthScore.State()
-		if state == health.StateDead || state == health.StateUnhealthy {
-			return false
-		}
-	}
-	return true
 }
 
 // AcquireCircuit returns true if a request may proceed.
@@ -212,6 +168,86 @@ func (b *Base) AcquireCircuit() bool {
 	return false
 }
 
+// AcquireSem acquires a concurrency slot when MaxConns is configured.
+func (b *Base) AcquireSem(ctx context.Context) (func(), error) {
+	if b.sem == nil {
+		return func() {}, nil
+	}
+	if err := b.sem.Enter(ctx); err != nil {
+		return nil, err
+	}
+	return b.sem.Leave, nil
+}
+
+// Alive reports whether this backend can accept traffic.
+// Reads Activity.Failures directly — the canonical observable counter — so
+// tests and health probes that set it directly are respected.
+func (b *Base) Alive() bool {
+	if b.CBThreshold > 0 && b.Activity.Failures.Load() >= uint64(b.CBThreshold) {
+		return false
+	}
+	if b.HealthScore != nil {
+		state := b.HealthScore.State()
+		if state == health.StateDead || state == health.StateUnhealthy {
+			return false
+		}
+	}
+	return true
+}
+
+// BreakerState returns the jack.Breaker state for logging/observability.
+func (b *Base) BreakerState() jack.BreakerState {
+	if b.breaker == nil {
+		return jack.BreakerClosed
+	}
+	return b.breaker.State()
+}
+
+func (b *Base) Doctor() any {
+	if b.resource == nil {
+		return nil
+	}
+	return b.resource.Doctor
+}
+
+func (b *Base) InFlight() int64 { return b.Activity.InFlight.Load() }
+
+// IsUsable reports whether the LB should route to this backend.
+// Returns true in half-open state (cooldown elapsed) — the actual probe CAS
+// happens in AcquireCircuit within the request path.
+func (b *Base) IsUsable() bool {
+	if b.HealthScore != nil {
+		state := b.HealthScore.State()
+		if state == health.StateDead || state == health.StateUnhealthy {
+			return false
+		}
+	}
+	if b.MaxConns > 0 && b.Activity.InFlight.Load() >= b.MaxConns {
+		return false
+	}
+	if b.CBThreshold > 0 && b.Activity.Failures.Load() >= uint64(b.CBThreshold) {
+		return time.Now().UnixNano()-b.LastRecov.Load() > halfOpenCooldown
+	}
+	return true
+}
+
+func (b *Base) LastRecovery() time.Time {
+	return time.Unix(0, b.LastRecov.Load())
+}
+
+// OnDialFailure is called when a dial-level error occurs. Increments
+// Activity.Failures once and feeds the result into RecordResult which manages
+// the trip timestamp. Does NOT double-count.
+func (b *Base) OnDialFailure(err error) {
+	b.Activity.Failures.Add(1)
+	// RecordResult reads Activity.Failures to decide whether to record a trip —
+	// it does NOT increment again.
+	b.RecordResult(false)
+	if b.HealthScore != nil {
+		b.HealthScore.RecordPassiveRequest(false)
+	}
+}
+
 // RecordResult manages the circuit trip timestamp after a request completes.
 // Returns true if the circuit just tripped on this call.
 //
@@ -247,100 +283,6 @@ func (b *Base) RecordResult(success bool) bool {
 	return false
 }
 
-// WrapWithBreaker executes fn through jack.Breaker for the HTTP backend path.
-// This provides Open→HalfOpen→Closed state management with proper half-open
-// probing. After success, syncs Activity.Failures to 0.
-// Returns jack.ErrBreakerOpen when AcquireCircuit() denies the request.
-func (b *Base) WrapWithBreaker(ctx context.Context, fn func(context.Context) error) error {
-	if !b.AcquireCircuit() {
-		return jack.ErrBreakerOpen
-	}
-	err := fn(ctx)
-	if err == nil {
-		b.Activity.Failures.Store(0)
-		b.tripped.Store(false)
-		b.LastRecov.Store(time.Now().UnixNano())
-		if b.breaker != nil {
-			b.breaker.Reset()
-		}
-	}
-	return err
-}
-
-// AcquireSem acquires a concurrency slot when MaxConns is configured.
-func (b *Base) AcquireSem(ctx context.Context, p jack.Priority) (func(), error) {
-	if b.sem == nil {
-		return func() {}, nil
-	}
-	if err := b.sem.Acquire(ctx, p); err != nil {
-		return nil, err
-	}
-	return func() { b.sem.Release() }, nil
-}
-
-// IsUsable reports whether the LB should route to this backend.
-// Returns true in half-open state (cooldown elapsed) — the actual probe CAS
-// happens in AcquireCircuit within the request path.
-func (b *Base) IsUsable() bool {
-	if b.HealthScore != nil {
-		state := b.HealthScore.State()
-		if state == health.StateDead || state == health.StateUnhealthy {
-			return false
-		}
-	}
-	if b.MaxConns > 0 && b.Activity.InFlight.Load() >= b.MaxConns {
-		return false
-	}
-	if b.CBThreshold > 0 && b.Activity.Failures.Load() >= uint64(b.CBThreshold) {
-		return time.Now().UnixNano()-b.LastRecov.Load() > halfOpenCooldown
-	}
-	return true
-}
-
-// BreakerState returns the jack.Breaker state for logging/observability.
-func (b *Base) BreakerState() jack.BreakerState {
-	if b.breaker == nil {
-		return jack.BreakerClosed
-	}
-	return b.breaker.State()
-}
-
-func (b *Base) Weight() int {
-	if b.HealthScore == nil {
-		return b.WeightVal
-	}
-	return b.Weights.EffectiveWeight(b.WeightVal, b.HealthScore)
-}
-
-func (b *Base) InFlight() int64 { return b.Activity.InFlight.Load() }
-
-func (b *Base) ResponseTime() int64 {
-	v := b.Activity.EWMA()
-	if v == 0 {
-		return 0
-	}
-	return v
-}
-
-// OnDialFailure is called when a dial-level error occurs. Increments
-// Activity.Failures once and feeds the result into RecordResult which manages
-// the trip timestamp. Does NOT double-count.
-func (b *Base) OnDialFailure(err error) {
-	b.Activity.Failures.Add(1)
-	// RecordResult reads Activity.Failures to decide whether to record a trip —
-	// it does NOT increment again.
-	b.RecordResult(false)
-	if b.HealthScore != nil {
-		b.HealthScore.RecordPassiveRequest(false)
-	}
-}
-
-func (b *Base) Uptime() time.Duration { return time.Since(b.StartTime) }
-
-func (b *Base) LastRecovery() time.Time {
-	return time.Unix(0, b.LastRecov.Load())
-}
-
 func (b *Base) RegisterHealth(probeCfg health.ProbeConfig, checkFn func(ctx context.Context) error, onRemove func()) error {
 	if !b.HasProber {
 		return nil
@@ -359,9 +301,69 @@ func (b *Base) RegisterHealth(probeCfg health.ProbeConfig, checkFn func(ctx cont
 	return b.resource.Doctor.Add(patient)
 }
 
-func (b *Base) Doctor() any {
-	if b.resource == nil {
-		return nil
+func (b *Base) ResponseTime() int64 {
+	v := b.Activity.EWMA()
+	if v == 0 {
+		return 0
 	}
-	return b.resource.Doctor
+	return v
+}
+
+func (b *Base) Status(v bool) {
+	if !v {
+		b.HealthScore.Update(health.Record{
+			ProbeSuccess: false,
+			ConnHealth:   30,
+			PassiveRate:  0.6,
+		})
+		if b.CBThreshold > 0 {
+			b.Activity.Failures.Store(uint64(b.CBThreshold + 1))
+			if b.tripped.CompareAndSwap(false, true) {
+				b.LastRecov.Store(time.Now().UnixNano())
+			}
+		}
+	} else {
+		b.HealthScore.Update(health.Record{
+			ProbeLatency: 10 * time.Millisecond,
+			ProbeSuccess: true,
+			ConnHealth:   100,
+			PassiveRate:  0,
+		})
+		b.HealthScore.ForceHealthy()
+		b.Activity.Failures.Store(0)
+		b.tripped.Store(false)
+		b.LastRecov.Store(time.Now().UnixNano())
+		if b.breaker != nil {
+			b.breaker.Reset()
+		}
+	}
+}
+
+func (b *Base) Uptime() time.Duration { return time.Since(b.StartTime) }
+
+func (b *Base) Weight() int {
+	if b.HealthScore == nil {
+		return b.WeightVal
+	}
+	return b.Weights.EffectiveWeight(b.WeightVal, b.HealthScore)
+}
+
+// WrapWithBreaker executes fn through jack.Breaker for the HTTP backend path.
+// This provides Open→HalfOpen→Closed state management with proper half-open
+// probing. After success, syncs Activity.Failures to 0.
+// Returns jack.ErrBreakerOpen when AcquireCircuit() denies the request.
+func (b *Base) WrapWithBreaker(ctx context.Context, fn func(context.Context) error) error {
+	if !b.AcquireCircuit() {
+		return jack.ErrBreakerOpen
+	}
+	err := fn(ctx)
+	if err == nil {
+		b.Activity.Failures.Store(0)
+		b.tripped.Store(false)
+		b.LastRecov.Store(time.Now().UnixNano())
+		if b.breaker != nil {
+			b.breaker.Reset()
+		}
+	}
+	return err
 }

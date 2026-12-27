@@ -7,25 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
 )
-
-// AutoRouteHandler registers the service self-registration routes under /auto/v1.
-// Unlike RouterHandler (admin), these routes scope DELETE to the calling service's
-// own identity — a service may only deregister routes it registered itself.
-func AutoRouteHandler(s *Shared, r chi.Router) {
-	rt := NewAutoRoute(s)
-
-	r.Group(func(r chi.Router) {
-		r.Get("/ping", rt.ping)
-		r.Post("/route", rt.addRoute)
-		r.Delete("/route", rt.deleteRoute)
-	})
-}
 
 type AutoRoute struct {
 	shared *Shared
@@ -37,16 +25,6 @@ func NewAutoRoute(cfg *Shared) *AutoRoute {
 		shared: cfg,
 		logger: cfg.Logger.Namespace("api/auto"),
 	}
-}
-
-// ping confirms the token is valid and returns the verified service identity.
-// Useful for healthcheck and token validation without side effects.
-func (rt *AutoRoute) ping(w http.ResponseWriter, r *http.Request) {
-	serviceName := r.Header.Get(def.HeaderXAgberoService)
-	rt.jsonResponse(w, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"service": serviceName,
-	})
 }
 
 func (rt *AutoRoute) addRoute(w http.ResponseWriter, r *http.Request) {
@@ -78,14 +56,7 @@ func (rt *AutoRoute) addRoute(w http.ResponseWriter, r *http.Request) {
 	// routes come from potentially untrusted service tokens and must never be
 	// allowed to reach private IP space.
 	payload.Route.EnforceBackendSSRF = true
-	wrapper := discovery.ClusterRouteWrapper{
-		Route: payload.Route,
-	}
-	if payload.TTLSeconds > 0 {
-		wrapper.ExpiresAt = time.Now().Add(time.Duration(payload.TTLSeconds) * time.Second)
-	}
-
-	val, err := json.Marshal(wrapper)
+	val, err := discovery.EncodeClusterRoute(payload.Route, time.Duration(payload.TTLSeconds)*time.Second)
 	if err != nil {
 		rt.errorResponse(w, http.StatusInternalServerError, "failed to serialize route")
 		return
@@ -151,6 +122,29 @@ func (rt *AutoRoute) jsonResponse(w http.ResponseWriter, code int, data any) {
 			rt.logger.Error("failed to encode response", "err", err)
 		}
 	}
+}
+
+// ping confirms the token is valid and returns the verified service identity.
+// Useful for healthcheck and token validation without side effects.
+func (rt *AutoRoute) ping(w http.ResponseWriter, r *http.Request) {
+	serviceName := r.Header.Get(def.HeaderXAgberoService)
+	rt.jsonResponse(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"service": serviceName,
+	})
+}
+
+// AutoRouteHandler registers the service self-registration routes under /auto/v1.
+// Unlike RouterHandler (admin), these routes scope DELETE to the calling service's
+// own identity — a service may only deregister routes it registered itself.
+func AutoRouteHandler(s *Shared, r chi.Router) {
+	rt := NewAutoRoute(s)
+
+	r.Group(func(r chi.Router) {
+		r.Get("/ping", rt.ping)
+		r.Post("/route", rt.addRoute)
+		r.Delete("/route", rt.deleteRoute)
+	})
 }
 
 // enforceServiceScope verifies that the requesting service is only operating

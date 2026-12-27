@@ -38,6 +38,12 @@ type Backend struct {
 	Idempotent bool `hcl:"idempotent,attr,omitempty" json:"idempotent,omitempty"`
 }
 
+// HasTunnel reports whether this backend routes through a tunnel (either
+// inline or via a named reference).
+func (b Backend) HasTunnel() bool {
+	return strings.TrimSpace(b.Via) != "" || strings.TrimSpace(b.Tunnel) != ""
+}
+
 func (b Backend) IsZero() bool {
 	return b.Enabled.IsZero() &&
 		b.Strategy == "" &&
@@ -45,10 +51,4 @@ func (b Backend) IsZero() bool {
 		len(b.Servers) == 0 &&
 		b.Via == "" &&
 		b.Tunnel == ""
-}
-
-// HasTunnel reports whether this backend routes through a tunnel (either
-// inline or via a named reference).
-func (b Backend) HasTunnel() bool {
-	return strings.TrimSpace(b.Via) != "" || strings.TrimSpace(b.Tunnel) != ""
 }

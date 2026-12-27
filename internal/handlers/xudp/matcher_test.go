@@ -1,19 +1,17 @@
 package xudp
 
 import (
-	"github.com/agberohq/agbero/internal/core/def"
 	"testing"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
-func TestLookupMatcher_Empty(t *testing.T) {
-	if lookupMatcher("") != nil {
-		t.Fatal("empty name should return nil")
-	}
-}
-
-func TestLookupMatcher_Unknown(t *testing.T) {
-	if lookupMatcher("nonexistent-protocol-xyz") != nil {
-		t.Fatal("unknown matcher should return nil")
+func TestLookupMatcher_AllRegistered(t *testing.T) {
+	expected := []string{"stun", "dns", "sip"}
+	for _, name := range expected {
+		if lookupMatcher(name) == nil {
+			t.Errorf("matcher %q should be registered", name)
+		}
 	}
 }
 
@@ -30,12 +28,15 @@ func TestLookupMatcher_CaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestLookupMatcher_AllRegistered(t *testing.T) {
-	expected := []string{"stun", "dns", "sip"}
-	for _, name := range expected {
-		if lookupMatcher(name) == nil {
-			t.Errorf("matcher %q should be registered", name)
-		}
+func TestLookupMatcher_Empty(t *testing.T) {
+	if lookupMatcher("") != nil {
+		t.Fatal("empty name should return nil")
+	}
+}
+
+func TestLookupMatcher_Unknown(t *testing.T) {
+	if lookupMatcher("nonexistent-protocol-xyz") != nil {
+		t.Fatal("unknown matcher should return nil")
 	}
 }
 

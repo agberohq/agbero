@@ -8,12 +8,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	"github.com/go-chi/chi/v5"
 )
+
+// requestWithService builds a test request with the X-Agbero-Service header
+// pre-set, simulating what auth.Internal would inject after token verification.
+func requestWithService(method, url string, body []byte, service string) *http.Request {
+	var req *http.Request
+	if body != nil {
+		req = httptest.NewRequest(method, url, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req = httptest.NewRequest(method, url, nil)
+	}
+	req.Header.Set(def.HeaderXAgberoService, service)
+	return req
+}
 
 // setupAutoCluster spins up a single-node cluster for auto route tests
 // and returns a Shared and a mockHandler so tests can assert on gossip state.
@@ -43,18 +58,90 @@ func setupAutoCluster(t *testing.T) (*Shared, *mockHandler, func()) {
 	return shared, handler, func() { cMgr.Shutdown() }
 }
 
-// requestWithService builds a test request with the X-Agbero-Service header
-// pre-set, simulating what auth.Internal would inject after token verification.
-func requestWithService(method, url string, body []byte, service string) *http.Request {
-	var req *http.Request
-	if body != nil {
-		req = httptest.NewRequest(method, url, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-	} else {
-		req = httptest.NewRequest(method, url, nil)
+func TestAutoHandler_Deregister(t *testing.T) {
+	shared, handler, cleanup := setupAutoCluster(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	AutoHandler(shared, r)
+
+	// Register first
+	payload, _ := json.Marshal(routePayload{
+		Host: "my-service-node2.cluster.internal",
+		Route: alaye.Route{
+			Path:     "/",
+			Backends: alaye.Backend{Servers: []alaye.Server{{Address: "http://10.0.0.2:8080"}}},
+		},
+		TTLSeconds: 30,
+	})
+	req := requestWithService(http.MethodPost, "/auto/v1/route", payload, "my-service")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("register failed: %d — %s", w.Code, w.Body.String())
 	}
-	req.Header.Set(def.HeaderXAgberoService, service)
-	return req
+	time.Sleep(200 * time.Millisecond)
+
+	// Deregister
+	req = requestWithService(http.MethodDelete,
+		"/auto/v1/route?host=my-service-node2.cluster.internal&path=/", nil, "my-service")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("deregister failed: %d — %s", w.Code, w.Body.String())
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	key := "route:my-service-node2.cluster.internal|/"
+	if _, ok := handler.kv[key]; ok {
+		t.Error("route still present in cluster state after deregister")
+	}
+}
+
+// TestAutoHandler_MissingServiceHeader ensures requests with no service
+// identity header are rejected — this catches misconfigured middleware.
+func TestAutoHandler_MissingServiceHeader(t *testing.T) {
+	shared, _, cleanup := setupAutoCluster(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	AutoHandler(shared, r)
+
+	payload, _ := json.Marshal(routePayload{
+		Host: "my-service-y.cluster.internal",
+		Route: alaye.Route{
+			Path:     "/",
+			Backends: alaye.Backend{Servers: []alaye.Server{{Address: "http://10.0.0.4:8080"}}},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/auto/v1/route", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 with no service header, got %d — body: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestAutoHandler_NoCluster ensures graceful 503 when cluster is not configured.
+func TestAutoHandler_NoCluster(t *testing.T) {
+	shared := &Shared{Logger: testLogger}
+
+	r := chi.NewRouter()
+	AutoHandler(shared, r)
+
+	payload, _ := json.Marshal(routePayload{
+		Host:  "my-service-x.cluster.internal",
+		Route: alaye.Route{Path: "/"},
+	})
+	req := requestWithService(http.MethodPost, "/auto/v1/route", payload, "my-service")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 with no cluster, got %d", w.Code)
+	}
 }
 
 func TestAutoHandler_Ping(t *testing.T) {
@@ -112,43 +199,22 @@ func TestAutoHandler_Register(t *testing.T) {
 	}
 }
 
-func TestAutoHandler_Deregister(t *testing.T) {
-	shared, handler, cleanup := setupAutoCluster(t)
+// TestAutoHandler_ScopeEnforcement_Deregister ensures a service cannot
+// deregister routes belonging to a different service.
+func TestAutoHandler_ScopeEnforcement_Deregister(t *testing.T) {
+	shared, _, cleanup := setupAutoCluster(t)
 	defer cleanup()
 
 	r := chi.NewRouter()
 	AutoHandler(shared, r)
 
-	// Register first
-	payload, _ := json.Marshal(routePayload{
-		Host: "my-service-node2.cluster.internal",
-		Route: alaye.Route{
-			Path:     "/",
-			Backends: alaye.Backend{Servers: []alaye.Server{{Address: "http://10.0.0.2:8080"}}},
-		},
-		TTLSeconds: 30,
-	})
-	req := requestWithService(http.MethodPost, "/auto/v1/route", payload, "my-service")
+	req := requestWithService(http.MethodDelete,
+		"/auto/v1/route?host=other-service.cluster.internal&path=/", nil, "my-service")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("register failed: %d — %s", w.Code, w.Body.String())
-	}
-	time.Sleep(200 * time.Millisecond)
 
-	// Deregister
-	req = requestWithService(http.MethodDelete,
-		"/auto/v1/route?host=my-service-node2.cluster.internal&path=/", nil, "my-service")
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("deregister failed: %d — %s", w.Code, w.Body.String())
-	}
-	time.Sleep(200 * time.Millisecond)
-
-	key := "route:my-service-node2.cluster.internal|/"
-	if _, ok := handler.kv[key]; ok {
-		t.Error("route still present in cluster state after deregister")
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for out-of-scope deregister, got %d — body: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -178,68 +244,32 @@ func TestAutoHandler_ScopeEnforcement_Register(t *testing.T) {
 	}
 }
 
-// TestAutoHandler_ScopeEnforcement_Deregister ensures a service cannot
-// deregister routes belonging to a different service.
-func TestAutoHandler_ScopeEnforcement_Deregister(t *testing.T) {
-	shared, _, cleanup := setupAutoCluster(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	AutoHandler(shared, r)
-
-	req := requestWithService(http.MethodDelete,
-		"/auto/v1/route?host=other-service.cluster.internal&path=/", nil, "my-service")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("expected 403 for out-of-scope deregister, got %d — body: %s", w.Code, w.Body.String())
+func TestEnforceServiceScope(t *testing.T) {
+	cases := []struct {
+		name        string
+		serviceName string
+		host        string
+		wantErr     bool
+	}{
+		{"valid scope exact", "app", "app.internal", false},
+		{"valid scope with deployment suffix", "app", "app-v2.internal", false},
+		{"valid: my-service with node suffix", "my-service", "my-service-node1.cluster.internal", false},
+		{"valid: auth-service exact", "auth-service", "auth-service.internal", false},
+		{"valid: auth-service with suffix", "auth-service", "auth-service-v2.cluster.local", false},
+		{"empty service name", "", "app.internal", true},
+		{"empty host", "app", "", true},
+		{"service name contains dot — blocked before hasServicePrefix", "api.internal", "api.internal.evil.com", true},
+		{"out of scope: different service", "app", "other.internal", true},
+		{"out of scope: no domain", "app", "app", true},
 	}
-}
 
-// TestAutoHandler_NoCluster ensures graceful 503 when cluster is not configured.
-func TestAutoHandler_NoCluster(t *testing.T) {
-	shared := &Shared{Logger: testLogger}
-
-	r := chi.NewRouter()
-	AutoHandler(shared, r)
-
-	payload, _ := json.Marshal(routePayload{
-		Host:  "my-service-x.cluster.internal",
-		Route: alaye.Route{Path: "/"},
-	})
-	req := requestWithService(http.MethodPost, "/auto/v1/route", payload, "my-service")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected 503 with no cluster, got %d", w.Code)
-	}
-}
-
-// TestAutoHandler_MissingServiceHeader ensures requests with no service
-// identity header are rejected — this catches misconfigured middleware.
-func TestAutoHandler_MissingServiceHeader(t *testing.T) {
-	shared, _, cleanup := setupAutoCluster(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	AutoHandler(shared, r)
-
-	payload, _ := json.Marshal(routePayload{
-		Host: "my-service-y.cluster.internal",
-		Route: alaye.Route{
-			Path:     "/",
-			Backends: alaye.Backend{Servers: []alaye.Server{{Address: "http://10.0.0.4:8080"}}},
-		},
-	})
-	req := httptest.NewRequest(http.MethodPost, "/auto/v1/route", bytes.NewReader(payload))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("expected 403 with no service header, got %d — body: %s", w.Code, w.Body.String())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := enforceServiceScope(tc.serviceName, tc.host)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("enforceServiceScope(%q, %q) error = %v, wantErr %v", tc.serviceName, tc.host, err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -319,35 +349,6 @@ func TestHasServicePrefix(t *testing.T) {
 			got := hasServicePrefix(tc.host, tc.serviceName)
 			if got != tc.want {
 				t.Errorf("hasServicePrefix(%q, %q) = %v, want %v", tc.host, tc.serviceName, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestEnforceServiceScope(t *testing.T) {
-	cases := []struct {
-		name        string
-		serviceName string
-		host        string
-		wantErr     bool
-	}{
-		{"valid scope exact", "app", "app.internal", false},
-		{"valid scope with deployment suffix", "app", "app-v2.internal", false},
-		{"valid: my-service with node suffix", "my-service", "my-service-node1.cluster.internal", false},
-		{"valid: auth-service exact", "auth-service", "auth-service.internal", false},
-		{"valid: auth-service with suffix", "auth-service", "auth-service-v2.cluster.local", false},
-		{"empty service name", "", "app.internal", true},
-		{"empty host", "app", "", true},
-		{"service name contains dot — blocked before hasServicePrefix", "api.internal", "api.internal.evil.com", true},
-		{"out of scope: different service", "app", "other.internal", true},
-		{"out of scope: no domain", "app", "app", true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := enforceServiceScope(tc.serviceName, tc.host)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("enforceServiceScope(%q, %q) error = %v, wantErr %v", tc.serviceName, tc.host, err, tc.wantErr)
 			}
 		})
 	}

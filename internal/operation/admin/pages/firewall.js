@@ -3,6 +3,7 @@
  * display global firewall mode, inspect settings, action definitions.
  */
 import { listen, notify, countdown, emit } from '../lib/oja.full.esm.js';
+import { escapeHTML as esc } from '../js/utils.js';
 
 export default async function({ find, on, onUnmount, ready, inject }) {
     const { api, store, oja } = inject('app');
@@ -61,18 +62,18 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             ? created.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
             : '—';
         const ip         = r.ip || '0.0.0.0';
-        const expiresAt  = (r.duration_sec && r.duration_sec > 0 && created)
-            ? created.getTime() + r.duration_sec * 1000
-            : null;
+        // The API sends Go's zero time ("0001-01-01…") for a ban that never expires.
+        const expires    = r.expires_at ? new Date(r.expires_at).getTime() : NaN;
+        const expiresAt  = expires > 0 ? expires : null;
         const expiryCell = expiresAt
             ? `<span class="fw-countdown" data-expires="${expiresAt}"></span>`
             : `<span style="color:var(--text-mute);font-size:11px;">Permanent</span>`;
         return `<tr>
-            <td class="mono">${ip}</td>
-            <td>${r.reason || '—'}</td>
-            <td class="hide-mobile mono" style="font-size:11px;">${r.host || '*'} / ${r.path || '*'}</td>
+            <td class="mono">${esc(ip)}</td>
+            <td>${esc(r.reason || '—')}</td>
+            <td class="hide-mobile mono" style="font-size:11px;">${esc(r.host || '*')} / ${esc(r.path || '*')}</td>
             <td class="hide-mobile" style="font-family:var(--font-mono);font-size:11px;">${dateStr}<br>${expiryCell}</td>
-            <td><button class="btn small error fw-unblock-btn" data-ip="${ip}" data-confirm="">Unblock</button></td>
+            <td><button class="btn small error fw-unblock-btn" data-ip="${esc(ip)}" data-confirm="">Unblock</button></td>
         </tr>`;
     }
 
@@ -83,16 +84,18 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             const expiresAt = +el.dataset.expires;
             if (!expiresAt) return;
             const handle = countdown.attach(el, expiresAt, {
+                // The result is set as text, so colour the element itself.
                 format: (ms) => {
-                    if (ms <= 0) return '<span style="color:var(--success)">expiring…</span>';
+                    el.style.color = ms <= 0 ? 'var(--success)' : ms < 60_000 ? 'var(--danger)' : 'var(--warning)';
+                    if (ms <= 0) return 'expiring…';
                     const h = Math.floor(ms / 3_600_000), m = Math.floor((ms % 3_600_000) / 60_000), s = Math.floor((ms % 60_000) / 1_000);
-                    if (h > 0) return `<span style="color:var(--warning)">${h}h ${m}m left</span>`;
-                    if (m > 0) return `<span style="color:var(--warning)">${m}m ${s}s left</span>`;
-                    return `<span style="color:var(--danger)">${s}s left</span>`;
+                    if (h > 0) return `${h}h ${m}m left`;
+                    if (m > 0) return `${m}m ${s}s left`;
+                    return `${s}s left`;
                 },
                 onExpire: () => setTimeout(refresh, 2000),
             });
-            _countdownHandles.set(expiresAt, handle);
+            _countdownHandles.set(el, handle);
         });
     }
 
@@ -138,7 +141,8 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             btn.disabled = true;
             btn.textContent = '…';
             try {
-                await api.deleteFirewallRule(ip);
+                const res = await api.deleteFirewallRule(ip);
+                if (res !== 'Unblocked') throw new Error(api.hostOpError(res, 'Failed to unblock'));
                 notify.show(`${ip} unblocked`, 'success');
                 refresh();
             } catch {

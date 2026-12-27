@@ -368,7 +368,7 @@ security {
       }
       static {
         action = "deny"
-        duration = "0"  # Permanent
+        duration = "0"  # Permanent; IPs listed in a static rule are blocked for as long as they are listed
       }
     }
 

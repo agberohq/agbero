@@ -10,20 +10,52 @@ import (
 	"testing"
 	"time"
 
-	"github.com/olekukonko/errors"
-
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/olekukonko/errors"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // testingTB is a common interface for testing.T and testing.B
 type testingTB interface {
-	Helper()
 	Fatalf(format string, args ...any)
+	Helper()
 	TempDir() string
+}
+
+func addCommit(t *testing.T, path string, content string) string {
+	t.Helper()
+	r, err := git.PlainOpen(path)
+	if err != nil {
+		t.Fatalf("failed to open repo: %v", err)
+	}
+	disableCommitSigning(t, r)
+	w, err := r.Worktree()
+	if err != nil {
+		t.Fatalf("failed to get worktree: %v", err)
+	}
+	err = os.WriteFile(filepath.Join(path, "index.html"), []byte(content), def.ConfigFilePerm)
+	if err != nil {
+		t.Fatalf("failed to write file: %v", err)
+	}
+	_, err = w.Add("index.html")
+	if err != nil {
+		t.Fatalf("failed to add file: %v", err)
+	}
+	commit, err := w.Commit("Update", &git.CommitOptions{
+		Author: &object.Signature{
+			Name:  "Test User",
+			Email: "test@example.com",
+			When:  time.Now(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to commit: %v", err)
+	}
+	return commit.String()
 }
 
 // disableCommitSigning pins commit.gpgSign off in a fixture repository.
@@ -75,98 +107,127 @@ func setupTestRepo(tb testingTB, path string) string {
 	return commit.String()
 }
 
-func addCommit(t *testing.T, path string, content string) string {
-	t.Helper()
-	r, err := git.PlainOpen(path)
-	if err != nil {
-		t.Fatalf("failed to open repo: %v", err)
+func TestCook_Cleanup(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	workDir := t.TempDir()
+	setupTestRepo(t, upstream)
+	logger := ll.New("test").Disable()
+	cfg := Config{
+		ID:       "test",
+		URL:      upstream,
+		Branch:   "master",
+		WorkDir:  workDir,
+		Logger:   logger,
+		KeepLast: 2,
 	}
-	disableCommitSigning(t, r)
-	w, err := r.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
+	c, _ := New(cfg)
+	// Deploy first commit
+	if err := c.Make(context.Background()); err != nil {
+		t.Fatalf("make 0 failed: %v", err)
 	}
-	err = os.WriteFile(filepath.Join(path, "index.html"), []byte(content), def.ConfigFilePerm)
-	if err != nil {
-		t.Fatalf("failed to write file: %v", err)
+	// Add and deploy 3 more commits
+	for i := 1; i <= 3; i++ {
+		addCommit(t, upstream, fmt.Sprintf("<h1>V%d</h1>", i+1))
+		if err := c.Make(context.Background()); err != nil {
+			t.Fatalf("make %d failed: %v", i, err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	_, err = w.Add("index.html")
-	if err != nil {
-		t.Fatalf("failed to add file: %v", err)
+	// Wait for background cleanup
+	time.Sleep(100 * time.Millisecond)
+	deps, _ := c.ListDeployments()
+	// With KeepLast=2, background cleanup keeps current + 2 = 3
+	if len(deps) < 3 {
+		t.Fatalf("expected at least 3 deployments, got %d", len(deps))
 	}
-	commit, err := w.Commit("Update", &git.CommitOptions{
-		Author: &object.Signature{
-			Name:  "Test User",
-			Email: "test@example.com",
-			When:  time.Now(),
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to commit: %v", err)
+	// Explicit cleanup keeping 2
+	if err := c.Cleanup(2); err != nil {
+		t.Fatalf("cleanup failed: %v", err)
 	}
-	return commit.String()
+	deps, _ = c.ListDeployments()
+	if len(deps) != 3 {
+		t.Errorf("expected 3 deployments after cleanup (current + 2), got %d", len(deps))
+	}
 }
 
-func TestNew(t *testing.T) {
+func TestCook_ConcurrentDeployments(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	workDir := t.TempDir()
+	setupTestRepo(t, upstream)
 	logger := ll.New("test").Disable()
-	t.Run("valid configuration", func(t *testing.T) {
-		cfg := Config{
-			ID:      "test-id",
-			URL:     "https://github.com/example/repo.git",
-			Branch:  "main",
-			WorkDir: t.TempDir(),
-			Logger:  logger,
-		}
-		c, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New failed: %v", err)
-		}
-		if c.config.ID != "test-id" {
-			t.Errorf("expected ID 'test-id', got '%s'", c.config.ID)
-		}
-	})
-	t.Run("missing ID", func(t *testing.T) {
-		cfg := Config{
-			ID:      "",
-			URL:     "https://example.com",
-			Branch:  "main",
-			WorkDir: t.TempDir(),
-			Logger:  logger,
-		}
-		_, err := New(cfg)
-		if err == nil {
-			t.Error("expected error for missing ID")
-		}
-	})
-	t.Run("missing URL is valid for push-only mode", func(t *testing.T) {
-		cfg := Config{
-			ID:      "test",
-			URL:     "", // push-only — no clone
-			WorkDir: t.TempDir(),
-			Logger:  logger,
-		}
-		c, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New with empty URL should succeed for push-only, got: %v", err)
-		}
-		// Make must fail — push-only entries must not clone.
-		if err := c.Make(context.Background()); !errors.Is(err, ErrRepositoryNotSet) {
-			t.Errorf("Make on push-only cook should return ErrRepositoryNotSet, got: %v", err)
-		}
-	})
-	t.Run("missing workDir", func(t *testing.T) {
-		cfg := Config{
-			ID:      "test",
-			URL:     "https://example.com",
-			Branch:  "main",
-			WorkDir: "",
-			Logger:  logger,
-		}
-		_, err := New(cfg)
-		if err != ErrWorkDirNotSet {
-			t.Errorf("expected ErrWorkDirNotSet, got %v", err)
-		}
-	})
+	cfg := Config{
+		ID:      "concurrent",
+		URL:     upstream,
+		Branch:  "master",
+		WorkDir: workDir,
+		Logger:  logger,
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	// Trigger multiple concurrent deployments
+	for i := range 5 {
+		wg.Add(1)
+		go func(iteration int) {
+			defer wg.Done()
+			// Small stagger to avoid exact same timing
+			time.Sleep(time.Duration(iteration) * 10 * time.Millisecond)
+			if err := c.Make(context.Background()); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	errCount := 0
+	for err := range errs {
+		errCount++
+		t.Logf("concurrent deployment error: %v", err)
+	}
+	// Some may fail due to concurrent git operations, but repo should remain consistent
+	currentPath := c.CurrentPath()
+	if currentPath == "" {
+		t.Error("current path is empty after concurrent deployments")
+	}
+	t.Logf("Final deployment path: %s", currentPath)
+}
+
+func TestCook_ListDeployments(t *testing.T) {
+	upstream := filepath.Join(t.TempDir(), "upstream")
+	workDir := t.TempDir()
+	setupTestRepo(t, upstream)
+	addCommit(t, upstream, "<h1>V2</h1>")
+	logger := ll.New("test").Disable()
+	cfg := Config{
+		ID:      "test",
+		URL:     upstream,
+		Branch:  "master",
+		WorkDir: workDir,
+		Logger:  logger,
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	// Deploy first time (gets V2)
+	if err := c.Make(context.Background()); err != nil {
+		t.Fatalf("first make failed: %v", err)
+	}
+	// Add V3 and deploy again
+	addCommit(t, upstream, "<h1>V3</h1>")
+	if err := c.Make(context.Background()); err != nil {
+		t.Fatalf("second make failed: %v", err)
+	}
+	deps, err := c.ListDeployments()
+	if err != nil {
+		t.Fatalf("ListDeployments failed: %v", err)
+	}
+	if len(deps) != 2 {
+		t.Errorf("expected 2 deployments, got %d", len(deps))
+	}
 }
 
 func TestCook_Make(t *testing.T) {
@@ -302,127 +363,66 @@ func TestCook_Rollback(t *testing.T) {
 	}
 }
 
-func TestCook_ListDeployments(t *testing.T) {
-	upstream := filepath.Join(t.TempDir(), "upstream")
-	workDir := t.TempDir()
-	setupTestRepo(t, upstream)
-	addCommit(t, upstream, "<h1>V2</h1>")
+func TestNew(t *testing.T) {
 	logger := ll.New("test").Disable()
-	cfg := Config{
-		ID:      "test",
-		URL:     upstream,
-		Branch:  "master",
-		WorkDir: workDir,
-		Logger:  logger,
-	}
-	c, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-	// Deploy first time (gets V2)
-	if err := c.Make(context.Background()); err != nil {
-		t.Fatalf("first make failed: %v", err)
-	}
-	// Add V3 and deploy again
-	addCommit(t, upstream, "<h1>V3</h1>")
-	if err := c.Make(context.Background()); err != nil {
-		t.Fatalf("second make failed: %v", err)
-	}
-	deps, err := c.ListDeployments()
-	if err != nil {
-		t.Fatalf("ListDeployments failed: %v", err)
-	}
-	if len(deps) != 2 {
-		t.Errorf("expected 2 deployments, got %d", len(deps))
-	}
-}
-
-func TestCook_ConcurrentDeployments(t *testing.T) {
-	upstream := filepath.Join(t.TempDir(), "upstream")
-	workDir := t.TempDir()
-	setupTestRepo(t, upstream)
-	logger := ll.New("test").Disable()
-	cfg := Config{
-		ID:      "concurrent",
-		URL:     upstream,
-		Branch:  "master",
-		WorkDir: workDir,
-		Logger:  logger,
-	}
-	c, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 10)
-	// Trigger multiple concurrent deployments
-	for i := range 5 {
-		wg.Add(1)
-		go func(iteration int) {
-			defer wg.Done()
-			// Small stagger to avoid exact same timing
-			time.Sleep(time.Duration(iteration) * 10 * time.Millisecond)
-			if err := c.Make(context.Background()); err != nil {
-				errs <- err
-			}
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	errCount := 0
-	for err := range errs {
-		errCount++
-		t.Logf("concurrent deployment error: %v", err)
-	}
-	// Some may fail due to concurrent git operations, but repo should remain consistent
-	currentPath := c.CurrentPath()
-	if currentPath == "" {
-		t.Error("current path is empty after concurrent deployments")
-	}
-	t.Logf("Final deployment path: %s", currentPath)
-}
-
-func TestCook_Cleanup(t *testing.T) {
-	upstream := filepath.Join(t.TempDir(), "upstream")
-	workDir := t.TempDir()
-	setupTestRepo(t, upstream)
-	logger := ll.New("test").Disable()
-	cfg := Config{
-		ID:       "test",
-		URL:      upstream,
-		Branch:   "master",
-		WorkDir:  workDir,
-		Logger:   logger,
-		KeepLast: 2,
-	}
-	c, _ := New(cfg)
-	// Deploy first commit
-	if err := c.Make(context.Background()); err != nil {
-		t.Fatalf("make 0 failed: %v", err)
-	}
-	// Add and deploy 3 more commits
-	for i := 1; i <= 3; i++ {
-		addCommit(t, upstream, fmt.Sprintf("<h1>V%d</h1>", i+1))
-		if err := c.Make(context.Background()); err != nil {
-			t.Fatalf("make %d failed: %v", i, err)
+	t.Run("valid configuration", func(t *testing.T) {
+		cfg := Config{
+			ID:      "test-id",
+			URL:     "https://github.com/example/repo.git",
+			Branch:  "main",
+			WorkDir: t.TempDir(),
+			Logger:  logger,
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	// Wait for background cleanup
-	time.Sleep(100 * time.Millisecond)
-	deps, _ := c.ListDeployments()
-	// With KeepLast=2, background cleanup keeps current + 2 = 3
-	if len(deps) < 3 {
-		t.Fatalf("expected at least 3 deployments, got %d", len(deps))
-	}
-	// Explicit cleanup keeping 2
-	if err := c.Cleanup(2); err != nil {
-		t.Fatalf("cleanup failed: %v", err)
-	}
-	deps, _ = c.ListDeployments()
-	if len(deps) != 3 {
-		t.Errorf("expected 3 deployments after cleanup (current + 2), got %d", len(deps))
-	}
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		if c.config.ID != "test-id" {
+			t.Errorf("expected ID 'test-id', got '%s'", c.config.ID)
+		}
+	})
+	t.Run("missing ID", func(t *testing.T) {
+		cfg := Config{
+			ID:      "",
+			URL:     "https://example.com",
+			Branch:  "main",
+			WorkDir: t.TempDir(),
+			Logger:  logger,
+		}
+		_, err := New(cfg)
+		if err == nil {
+			t.Error("expected error for missing ID")
+		}
+	})
+	t.Run("missing URL is valid for push-only mode", func(t *testing.T) {
+		cfg := Config{
+			ID:      "test",
+			URL:     "", // push-only — no clone
+			WorkDir: t.TempDir(),
+			Logger:  logger,
+		}
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New with empty URL should succeed for push-only, got: %v", err)
+		}
+		// Make must fail — push-only entries must not clone.
+		if err := c.Make(context.Background()); !errors.Is(err, ErrRepositoryNotSet) {
+			t.Errorf("Make on push-only cook should return ErrRepositoryNotSet, got: %v", err)
+		}
+	})
+	t.Run("missing workDir", func(t *testing.T) {
+		cfg := Config{
+			ID:      "test",
+			URL:     "https://example.com",
+			Branch:  "main",
+			WorkDir: "",
+			Logger:  logger,
+		}
+		_, err := New(cfg)
+		if err != ErrWorkDirNotSet {
+			t.Errorf("expected ErrWorkDirNotSet, got %v", err)
+		}
+	})
 }
 
 func BenchmarkCook_Make(b *testing.B) {

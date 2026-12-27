@@ -52,17 +52,17 @@ type AtomicPacked struct {
 	v atomic.Uint64
 }
 
+// CompareAndSwap attempts CAS, returns true if successful
+func (a *AtomicPacked) CompareAndSwap(old, new Packed) bool {
+	return a.v.CompareAndSwap(uint64(old), uint64(new))
+}
+
 func (a *AtomicPacked) Load() Packed {
 	return Packed(a.v.Load())
 }
 
 func (a *AtomicPacked) Store(p Packed) {
 	a.v.Store(uint64(p))
-}
-
-// CompareAndSwap attempts CAS, returns true if successful
-func (a *AtomicPacked) CompareAndSwap(old, new Packed) bool {
-	return a.v.CompareAndSwap(uint64(old), uint64(new))
 }
 
 // Update performs atomic read-modify-write using the provided function

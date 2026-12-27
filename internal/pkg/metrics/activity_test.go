@@ -7,10 +7,10 @@ import (
 
 const (
 	concurrentWorkers = 100
+	expectedMaxEWMA   = 200
+	expectedMinEWMA   = 100
 	requestsPerWorker = 1000
 	simulatedLatency  = 150
-	expectedMinEWMA   = 100
-	expectedMaxEWMA   = 200
 )
 
 // TestActivityConcurrentEWMA assaults the moving average calculator utilizing parallel goroutines.

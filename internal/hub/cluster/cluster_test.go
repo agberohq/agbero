@@ -5,8 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/pkg/security"
 )
 
 var (
@@ -29,15 +30,6 @@ func NewMockHandler() *MockHandler {
 	}
 }
 
-func (m *MockHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	if deleted {
-		m.Deleted[key] = true
-		delete(m.Changes, key)
-	} else {
-		m.Changes[key] = value
-	}
-}
-
 func (m *MockHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
 	m.Certs[domain] = true
 	return nil
@@ -48,6 +40,15 @@ func (m *MockHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
 		delete(m.Challenges, token)
 	} else {
 		m.Challenges[token] = keyAuth
+	}
+}
+
+func (m *MockHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	if deleted {
+		m.Deleted[key] = true
+		delete(m.Changes, key)
+	} else {
+		m.Changes[key] = value
 	}
 }
 

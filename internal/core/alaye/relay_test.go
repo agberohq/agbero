@@ -7,6 +7,16 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func validAgentConfig() Agent {
+	return Agent{
+		Name:   "default",
+		Relay:  "https://relay.example.com:8443",
+		Enroll: "enroll-token",
+		Local:  "http://127.0.0.1:8080",
+		Pool:   8,
+	}
+}
+
 func validRelayConfig() Relay {
 	return Relay{
 		Name: "agents",
@@ -21,46 +31,6 @@ func validRelayConfig() Relay {
 			AllowSubdomain: true,
 			AllowTCPPorts:  []string{"20000-20100"},
 		},
-	}
-}
-
-func validAgentConfig() Agent {
-	return Agent{
-		Name:   "default",
-		Relay:  "https://relay.example.com:8443",
-		Enroll: "enroll-token",
-		Local:  "http://127.0.0.1:8080",
-		Pool:   8,
-	}
-}
-
-func TestRelay_Validate(t *testing.T) {
-	r := validRelayConfig()
-	if err := r.Validate(); err != nil {
-		t.Fatalf("valid relay rejected: %v", err)
-	}
-	if r.Policy.MaxAgents != 100 || r.Policy.MaxStreams != 1000 {
-		t.Fatalf("policy defaults = %+v", r.Policy)
-	}
-
-	bad := validRelayConfig()
-	bad.Policy.AllowHTTP = false
-	bad.Policy.AllowSubdomain = false
-	bad.Policy.AllowTCPPorts = nil
-	if err := bad.Validate(); err == nil {
-		t.Fatal("relay without exposure modes accepted")
-	}
-
-	bad = validRelayConfig()
-	bad.Policy.AllowTCPPorts = []string{"nope"}
-	if err := bad.Validate(); err == nil {
-		t.Fatal("invalid tcp port range accepted")
-	}
-
-	bad = validRelayConfig()
-	bad.Policy.Namespace = "agent"
-	if err := bad.Validate(); err == nil {
-		t.Fatal("unimplemented namespace accepted")
 	}
 }
 
@@ -140,6 +110,54 @@ func TestHost_ValidateRelayAgentReferences(t *testing.T) {
 	}
 }
 
+func TestRedactHost_RelayAndAgentTokens(t *testing.T) {
+	h := &Host{
+		Domains: []string{"relay.example.com"},
+		Relays:  []Relay{validRelayConfig()},
+		Agents:  []Agent{validAgentConfig()},
+	}
+	red := RedactHost(h)
+	if red.Relays[0].Auth.Token != def.RedactedValue {
+		t.Fatalf("relay token was not redacted: %q", red.Relays[0].Auth.Token)
+	}
+	if red.Agents[0].Enroll != def.RedactedValue {
+		t.Fatalf("agent enroll token was not redacted: %q", red.Agents[0].Enroll)
+	}
+	if h.Agents[0].Enroll != "enroll-token" {
+		t.Fatal("redaction mutated the live host")
+	}
+}
+
+func TestRelay_Validate(t *testing.T) {
+	r := validRelayConfig()
+	if err := r.Validate(); err != nil {
+		t.Fatalf("valid relay rejected: %v", err)
+	}
+	if r.Policy.MaxAgents != 100 || r.Policy.MaxStreams != 1000 {
+		t.Fatalf("policy defaults = %+v", r.Policy)
+	}
+
+	bad := validRelayConfig()
+	bad.Policy.AllowHTTP = false
+	bad.Policy.AllowSubdomain = false
+	bad.Policy.AllowTCPPorts = nil
+	if err := bad.Validate(); err == nil {
+		t.Fatal("relay without exposure modes accepted")
+	}
+
+	bad = validRelayConfig()
+	bad.Policy.AllowTCPPorts = []string{"nope"}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("invalid tcp port range accepted")
+	}
+
+	bad = validRelayConfig()
+	bad.Policy.Namespace = "agent"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("unimplemented namespace accepted")
+	}
+}
+
 func TestValidateHostsAllowsCentralAgent(t *testing.T) {
 	agentHost := &Host{
 		Domains: []string{"central.example.com"},
@@ -161,23 +179,5 @@ func TestValidateHostsAllowsCentralAgent(t *testing.T) {
 		"site.example.com":    exposeHost,
 	}); err != nil {
 		t.Fatalf("central agent reference rejected: %v", err)
-	}
-}
-
-func TestRedactHost_RelayAndAgentTokens(t *testing.T) {
-	h := &Host{
-		Domains: []string{"relay.example.com"},
-		Relays:  []Relay{validRelayConfig()},
-		Agents:  []Agent{validAgentConfig()},
-	}
-	red := RedactHost(h)
-	if red.Relays[0].Auth.Token != def.RedactedValue {
-		t.Fatalf("relay token was not redacted: %q", red.Relays[0].Auth.Token)
-	}
-	if red.Agents[0].Enroll != def.RedactedValue {
-		t.Fatalf("agent enroll token was not redacted: %q", red.Agents[0].Enroll)
-	}
-	if h.Agents[0].Enroll != "enroll-token" {
-		t.Fatal("redaction mutated the live host")
 	}
 }

@@ -15,6 +15,10 @@ import (
 
 var proxyBufPool = zulu.NewBufferPool()
 
+var backendStatePool = sync.Pool{New: func() any { return &backendState{} }}
+
+var basicStatusWriterPool = sync.Pool{New: func() any { return &basicStatusWriter{} }}
+
 type backendCtxKey struct{}
 
 // backendState holds per-request failure state. Pooled to eliminate the
@@ -25,18 +29,9 @@ type backendState struct {
 	failed bool
 }
 
-var backendStatePool = sync.Pool{New: func() any { return &backendState{} }}
-
 type basicStatusWriter struct {
 	http.ResponseWriter
 	code atomic.Int32
-}
-
-var basicStatusWriterPool = sync.Pool{New: func() any { return &basicStatusWriter{} }}
-
-func (b *basicStatusWriter) WriteHeader(code int) {
-	b.code.Store(int32(code))
-	b.ResponseWriter.WriteHeader(code)
 }
 
 func (b *basicStatusWriter) Flush() {
@@ -52,6 +47,14 @@ func (b *basicStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, fmt.Errorf("hijacking not supported")
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (b *basicStatusWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
+func (b *basicStatusWriter) WriteHeader(code int) {
+	b.code.Store(int32(code))
+	b.ResponseWriter.WriteHeader(code)
+}
+
 // hedgeState closes a hedge race before the winning request returns. Without
 // this, a slow losing goroutine can write after the shared response writer has
 // been returned to its pool, producing a nil-pointer panic.
@@ -60,6 +63,26 @@ type hedgeState struct {
 	winner  int32
 	closed  bool
 	aborted bool
+}
+
+func (s *hedgeState) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
+func (s *hedgeState) isAborted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.aborted
+}
+
+func (s *hedgeState) markAborted(id int32) {
+	s.mu.Lock()
+	if s.winner == id {
+		s.aborted = true
+	}
+	s.mu.Unlock()
 }
 
 func (s *hedgeState) run(id int32, fn func()) bool {
@@ -78,30 +101,10 @@ func (s *hedgeState) run(id int32, fn func()) bool {
 	return true
 }
 
-func (s *hedgeState) close() {
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
-}
-
 func (s *hedgeState) winnerIs(id int32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.winner == id
-}
-
-func (s *hedgeState) markAborted(id int32) {
-	s.mu.Lock()
-	if s.winner == id {
-		s.aborted = true
-	}
-	s.mu.Unlock()
-}
-
-func (s *hedgeState) isAborted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.aborted
 }
 
 // hedgeWriter ensures only the fastest responding backend gets to write
@@ -113,6 +116,14 @@ type hedgeWriter struct {
 	header http.Header
 }
 
+func (h *hedgeWriter) Flush() {
+	h.state.run(h.id, func() {
+		if f, ok := h.ResponseWriter.(http.Flusher); ok {
+			f.Flush()
+		}
+	})
+}
+
 // Header returns a private header map. Both hedge attempts run
 // httputil.ReverseProxy concurrently; returning the shared underlying
 // http.Header would make them race while copying response headers.
@@ -121,36 +132,6 @@ func (h *hedgeWriter) Header() http.Header {
 		h.header = make(http.Header)
 	}
 	return h.header
-}
-
-func (h *hedgeWriter) WriteHeader(code int) {
-	h.state.run(h.id, func() {
-		dst := h.ResponseWriter.Header()
-		for k, vv := range h.header {
-			for _, v := range vv {
-				dst.Add(k, v)
-			}
-		}
-		h.ResponseWriter.WriteHeader(code)
-	})
-}
-
-func (h *hedgeWriter) Write(b []byte) (int, error) {
-	var n int
-	var err error
-	if !h.state.run(h.id, func() { n, err = h.ResponseWriter.Write(b) }) {
-		// Silently discard the loser's data so io.Copy doesn't error out
-		return len(b), nil
-	}
-	return n, err
-}
-
-func (h *hedgeWriter) Flush() {
-	h.state.run(h.id, func() {
-		if f, ok := h.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
-	})
 }
 
 func (h *hedgeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -170,6 +151,31 @@ func (h *hedgeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (h *hedgeWriter) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+func (h *hedgeWriter) Write(b []byte) (int, error) {
+	var n int
+	var err error
+	if !h.state.run(h.id, func() { n, err = h.ResponseWriter.Write(b) }) {
+		// Silently discard the loser's data so io.Copy doesn't error out
+		return len(b), nil
+	}
+	return n, err
+}
+
+func (h *hedgeWriter) WriteHeader(code int) {
+	h.state.run(h.id, func() {
+		dst := h.ResponseWriter.Header()
+		for k, vv := range h.header {
+			for _, v := range vv {
+				dst.Add(k, v)
+			}
+		}
+		h.ResponseWriter.WriteHeader(code)
+	})
+}
+
 // activityResponseWriter wraps the response writer solely to count bytes
 // flowing through a hijacked connection. Reads are client -> backend;
 // writes are backend -> client.
@@ -179,15 +185,6 @@ type activityResponseWriter struct {
 	start       time.Time
 	handshakeUs atomic.Int64
 }
-
-func (w *activityResponseWriter) WriteHeader(code int) {
-	if code == http.StatusSwitchingProtocols {
-		w.handshakeUs.CompareAndSwap(0, time.Since(w.start).Microseconds())
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *activityResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *activityResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	// ReverseProxy writes the 101 response to the hijacked bufio.Writer, so
@@ -203,6 +200,15 @@ func (w *activityResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, err
 	}
 	return &activityConn{Conn: conn, activity: w.activity}, brw, nil
+}
+
+func (w *activityResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *activityResponseWriter) WriteHeader(code int) {
+	if code == http.StatusSwitchingProtocols {
+		w.handshakeUs.CompareAndSwap(0, time.Since(w.start).Microseconds())
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 type activityConn struct {

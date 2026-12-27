@@ -9,11 +9,6 @@ import (
 	"github.com/olekukonko/ll"
 )
 
-func RevokeHandler(s *Shared, r chi.Router) {
-	rv := &Revoke{shared: s, logger: s.Logger.Namespace("api/revoke")}
-	r.Post("/auto/revoke", rv.revoke)
-}
-
 type Revoke struct {
 	shared *Shared
 	logger *ll.Logger
@@ -70,4 +65,9 @@ func (rv *Revoke) revoke(w http.ResponseWriter, r *http.Request) {
 		"status": "ok",
 		"jti":    req.JTI,
 	})
+}
+
+func RevokeHandler(s *Shared, r chi.Router) {
+	rv := &Revoke{shared: s, logger: s.Logger.Namespace("api/revoke")}
+	r.Post("/auto/revoke", rv.revoke)
 }

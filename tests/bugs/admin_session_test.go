@@ -7,6 +7,16 @@ import (
 	"testing"
 )
 
+func readAdminJS(t *testing.T, rel string) string {
+	t.Helper()
+	path := filepath.Join(adminRoot, rel)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(body)
+}
+
 // TestADMIN_SessionSurvivesReload guards the boot sequence of the admin UI.
 //
 // The vendored oja build ends the session on ANY 401 (`api:unauthorized` →
@@ -34,14 +44,4 @@ func TestADMIN_SessionSurvivesReload(t *testing.T) {
 	if !strings.Contains(api, "export async function refreshToken") {
 		t.Error("api.js does not export refreshToken() — POST /refresh is the only way to renew the admin JWT")
 	}
-}
-
-func readAdminJS(t *testing.T, rel string) string {
-	t.Helper()
-	path := filepath.Join(adminRoot, rel)
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	return string(body)
 }

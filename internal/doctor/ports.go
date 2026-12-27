@@ -16,6 +16,34 @@ type endpoint struct {
 	labels []string
 }
 
+func (r *Report) checkPort(ep *endpoint, timeout time.Duration) {
+	labels := strings.Join(ep.labels, ", ")
+	dialAddr := dialTarget(ep.addr)
+	if dialAddr == "" {
+		r.add("Ports", labels, Fail, "invalid listener address "+ep.addr, "fix the bind address")
+		return
+	}
+
+	conn, err := net.DialTimeout("tcp", dialAddr, timeout)
+	if err == nil {
+		_ = conn.Close()
+		r.add("Ports", labels, Pass, "accepting TCP on "+ep.addr, "")
+		return
+	}
+
+	ln, listenErr := net.Listen("tcp", ep.addr)
+	if listenErr == nil {
+		_ = ln.Close()
+		r.add("Ports", labels, Fail, "not listening on "+ep.addr+" (port is free)", "start agbero and check the bind address")
+		return
+	}
+	if strings.Contains(strings.ToLower(listenErr.Error()), "address already in use") {
+		r.add("Ports", labels, Warn, "port "+ep.addr+" is in use but the TCP probe failed", "check the process owner, firewall, and IPv4/IPv6 bind")
+		return
+	}
+	r.add("Ports", labels, Fail, "not listening on "+ep.addr+": "+listenErr.Error(), "check the bind address and privileges")
+}
+
 func (r *Report) checkPorts(g *alaye.Global, hosts map[string]*alaye.Host, opts Options) {
 	endpoints := make(map[string]*endpoint)
 
@@ -101,34 +129,6 @@ func (r *Report) checkPorts(g *alaye.Global, hosts map[string]*alaye.Host, opts 
 		r.add("Ports", "Gossip", Info,
 			fmt.Sprintf("UDP :%d configured; UDP gossip is not probed by doctor", g.Gossip.Port), "")
 	}
-}
-
-func (r *Report) checkPort(ep *endpoint, timeout time.Duration) {
-	labels := strings.Join(ep.labels, ", ")
-	dialAddr := dialTarget(ep.addr)
-	if dialAddr == "" {
-		r.add("Ports", labels, Fail, "invalid listener address "+ep.addr, "fix the bind address")
-		return
-	}
-
-	conn, err := net.DialTimeout("tcp", dialAddr, timeout)
-	if err == nil {
-		_ = conn.Close()
-		r.add("Ports", labels, Pass, "accepting TCP on "+ep.addr, "")
-		return
-	}
-
-	ln, listenErr := net.Listen("tcp", ep.addr)
-	if listenErr == nil {
-		_ = ln.Close()
-		r.add("Ports", labels, Fail, "not listening on "+ep.addr+" (port is free)", "start agbero and check the bind address")
-		return
-	}
-	if strings.Contains(strings.ToLower(listenErr.Error()), "address already in use") {
-		r.add("Ports", labels, Warn, "port "+ep.addr+" is in use but the TCP probe failed", "check the process owner, firewall, and IPv4/IPv6 bind")
-		return
-	}
-	r.add("Ports", labels, Fail, "not listening on "+ep.addr+": "+listenErr.Error(), "check the bind address and privileges")
 }
 
 // dialTarget converts a configured bind address into a loopback-friendly

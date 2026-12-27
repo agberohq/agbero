@@ -7,10 +7,11 @@ import (
 	"os"
 	"sync"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/olekukonko/ll"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 // Manager manages WASM module and instance pooling
@@ -92,6 +93,14 @@ func (m *Manager) Close(ctx context.Context) {
 	m.runtime.Close(ctx)
 }
 
+// CloseInstance returns the WASM instance to the pool
+func (m *Manager) CloseInstance(ctx context.Context, i *Instance) {
+	if i == nil || i.mod == nil {
+		return
+	}
+	m.pool.Put(i)
+}
+
 // GetInstance returns a pooled WASM instance
 func (m *Manager) GetInstance(ctx context.Context) (*Instance, error) {
 	obj := m.pool.Get()
@@ -113,12 +122,4 @@ func (m *Manager) GetInstance(ctx context.Context) (*Instance, error) {
 	}
 	inst := obj.(*Instance)
 	return inst, nil
-}
-
-// CloseInstance returns the WASM instance to the pool
-func (m *Manager) CloseInstance(ctx context.Context, i *Instance) {
-	if i == nil || i.mod == nil {
-		return
-	}
-	m.pool.Put(i)
 }

@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/go-redis/redis/v8"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 type RedisStore struct {
@@ -64,6 +65,29 @@ func NewRedisStore(cfg *Config) (*RedisStore, error) {
 	}, nil
 }
 
+func (s *RedisStore) Clear() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	iter := s.client.Scan(ctx, 0, s.prefix+"*", 0).Iterator()
+	for iter.Next(ctx) {
+		if err := s.client.Del(ctx, iter.Val()).Err(); err != nil {
+			return err
+		}
+	}
+	return iter.Err()
+}
+
+func (s *RedisStore) Close() error {
+	return s.client.Close()
+}
+
+func (s *RedisStore) Delete(key string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.client.Del(ctx, s.prefix+key)
+}
+
 func (s *RedisStore) Get(key string) (*Entry, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -79,6 +103,31 @@ func (s *RedisStore) Get(key string) (*Entry, bool) {
 	}
 
 	return e, true
+}
+
+// PurgeByTag removes all entries indexed under the given surrogate tag.
+// Uses the tag index maintained in Set to avoid a full SCAN.
+func (s *RedisStore) Purge(tag string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tagKey := s.tagIndexKey(tag)
+	keys, err := s.client.SMembers(ctx, tagKey).Result()
+	if err != nil {
+		return fmt.Errorf("stash: PurgeByTag scan tag index: %w", err)
+	}
+
+	if len(keys) == 0 {
+		return nil
+	}
+
+	pipe := s.client.Pipeline()
+	for _, k := range keys {
+		pipe.Del(ctx, s.prefix+k)
+	}
+	pipe.Del(ctx, tagKey)
+	_, err = pipe.Exec(ctx)
+	return err
 }
 
 func (s *RedisStore) Set(key string, entry *Entry, ttl time.Duration) {
@@ -130,56 +179,38 @@ func (s *RedisStore) SetWithPolicy(key string, entry *Entry, policy *alaye.TTLPo
 	s.Set(key, entry, ttl)
 }
 
-func (s *RedisStore) Delete(key string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	s.client.Del(ctx, s.prefix+key)
-}
+func (s *RedisStore) decode(data []byte) (*Entry, error) {
+	buf := bytes.NewBuffer(data)
+	dec := gob.NewDecoder(buf)
 
-func (s *RedisStore) Clear() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	iter := s.client.Scan(ctx, 0, s.prefix+"*", 0).Iterator()
-	for iter.Next(ctx) {
-		if err := s.client.Del(ctx, iter.Val()).Err(); err != nil {
-			return err
-		}
+	var e Entry
+	if err := dec.Decode(&e.Body); err != nil {
+		return nil, err
 	}
-	return iter.Err()
-}
-
-func (s *RedisStore) Close() error {
-	return s.client.Close()
-}
-
-// PurgeByTag removes all entries indexed under the given surrogate tag.
-// Uses the tag index maintained in Set to avoid a full SCAN.
-func (s *RedisStore) Purge(tag string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	tagKey := s.tagIndexKey(tag)
-	keys, err := s.client.SMembers(ctx, tagKey).Result()
-	if err != nil {
-		return fmt.Errorf("stash: PurgeByTag scan tag index: %w", err)
+	if err := dec.Decode(&e.Headers); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.Status); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.CreatedAt); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.TTL); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.VaryHeaders); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.ContentType); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&e.SurrogateTags); err != nil {
+		return nil, err
 	}
 
-	if len(keys) == 0 {
-		return nil
-	}
-
-	pipe := s.client.Pipeline()
-	for _, k := range keys {
-		pipe.Del(ctx, s.prefix+k)
-	}
-	pipe.Del(ctx, tagKey)
-	_, err = pipe.Exec(ctx)
-	return err
-}
-
-func (s *RedisStore) tagIndexKey(tag string) string {
-	return s.prefix + "tag:" + tag
+	e.StoredAt = time.Now()
+	return &e, nil
 }
 
 func (s *RedisStore) encode(e *Entry) ([]byte, error) {
@@ -214,36 +245,6 @@ func (s *RedisStore) encode(e *Entry) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (s *RedisStore) decode(data []byte) (*Entry, error) {
-	buf := bytes.NewBuffer(data)
-	dec := gob.NewDecoder(buf)
-
-	var e Entry
-	if err := dec.Decode(&e.Body); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.Headers); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.Status); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.CreatedAt); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.TTL); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.VaryHeaders); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.ContentType); err != nil {
-		return nil, err
-	}
-	if err := dec.Decode(&e.SurrogateTags); err != nil {
-		return nil, err
-	}
-
-	e.StoredAt = time.Now()
-	return &e, nil
+func (s *RedisStore) tagIndexKey(tag string) string {
+	return s.prefix + "tag:" + tag
 }

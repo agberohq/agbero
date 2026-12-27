@@ -217,10 +217,9 @@ function webSection(web) {
     if (web.root)            pairs.push(['Root',    `<code class="mono" style="font-size:11px;word-break:break-all;">${web.root}</code>`]);
     if (web.index?.length)   pairs.push(['Index',   web.index.map(i => `<code>${i}</code>`).join(' ')]);
 
-    // bool fields — check with === true
-    if (web.listing)         pairs.push(['Listing',     badge('Directory listing', 'success')]);
-    if (web.spa)             pairs.push(['SPA Mode',    badge('On', 'info')]);
-    if (web.no_cache)        pairs.push(['No-Cache',    badge('headers set', 'warning')]);
+    if (isOn(web.listing))   pairs.push(['Listing',     badge('Directory listing', 'success')]);
+    if (isOn(web.spa))       pairs.push(['SPA Mode',    badge('On', 'info')]);
+    if (isOn(web.no_cache))  pairs.push(['No-Cache',    badge('headers set', 'warning')]);
 
     // Markdown — Enabled type
     const md = web.markdown;

@@ -86,26 +86,6 @@ func TestPickWithSticky(t *testing.T) {
 	})
 }
 
-func TestStickyUpdate(t *testing.T) {
-	b1 := newMockBackend(1, true, 1)
-	b2 := newMockBackend(2, true, 1)
-	base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
-
-	extractor := func(r *http.Request) string { return "test-session" }
-	s := NewSticky(base, time.Hour, extractor)
-	defer s.Stop()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	s.Pick(req, nil)
-
-	b3 := newMockBackend(3, true, 1)
-	s.Update([]Backend{b3})
-
-	if s.cache.Len() != 0 {
-		t.Error("cache should be cleared after update")
-	}
-}
-
 func TestStickyConcurrency(t *testing.T) {
 	b1 := newMockBackend(1, true, 1)
 	b2 := newMockBackend(2, true, 1)
@@ -128,5 +108,25 @@ func TestStickyConcurrency(t *testing.T) {
 	}
 	for range 10 {
 		<-done
+	}
+}
+
+func TestStickyUpdate(t *testing.T) {
+	b1 := newMockBackend(1, true, 1)
+	b2 := newMockBackend(2, true, 1)
+	base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
+
+	extractor := func(r *http.Request) string { return "test-session" }
+	s := NewSticky(base, time.Hour, extractor)
+	defer s.Stop()
+
+	req := httptest.NewRequest("GET", "/", nil)
+	s.Pick(req, nil)
+
+	b3 := newMockBackend(3, true, 1)
+	s.Update([]Backend{b3})
+
+	if s.cache.Len() != 0 {
+		t.Error("cache should be cleared after update")
 	}
 }

@@ -23,29 +23,35 @@ import (
 
 // Labels shared by the check and doctor reports.
 const (
-	relayAppOrTunnel = "relay or local application"
-	stagePublic      = "public"
-	stageSession     = "session"
-	fmtServed        = "%s served HTTP %d in %s"
-	fmtBytes         = " (%d B)"
-	fmtDoctorHeader  = "%s — %s"
-	stageLocalTarget = "local target"
-	stageEnrollment  = "enrollment"
-	stageAuth        = "authentication"
-	stateLive        = "live"
-	stateUnknown     = "unknown"
+	actionRelayLog     = "relay access log for the same path and x-request-id"
+	actionRestartAgent = "restarting the agent rebuilds the route"
+	fmtBytes           = " (%d B)"
+	fmtDoctorHeader    = "%s — %s"
+	fmtServed          = "%s served HTTP %d in %s"
+	fmtTCPPort         = "tcp %d"
+	fmtUDPPort         = "udp %d"
+	relayAppOrTunnel   = "relay or local application"
+	stageAuth          = "authentication"
+	stageConfiguration = "configuration"
+	stageDNS           = "dns"
 
-	fmtTCPPort          = "tcp %d"
-	fmtUDPPort          = "udp %d"
-	stageConfiguration  = "configuration"
-	stageDNS            = "dns"
+	stageEnrollment     = "enrollment"
+	stageLocalTarget    = "local target"
 	stageProcesses      = "processes"
+	stagePublic         = "public"
+	stageSession        = "session"
 	stageTLS            = "tls"
+	stateLive           = "live"
+	stateUnknown        = "unknown"
 	wherePublicEndpoint = "public endpoint (DNS, TLS or reachability)"
 	whereStaleRoute     = "stale route (reconnect race)"
-	actionRestartAgent  = "restarting the agent rebuilds the route"
-	actionRelayLog      = "relay access log for the same path and x-request-id"
 )
+
+type probeAttempt struct {
+	N     int
+	Probe httpProbe
+	Wait  time.Duration
+}
 
 // ProbeOptions controls how the public leg is probed.
 type ProbeOptions struct {
@@ -287,38 +293,6 @@ func (r *Relay) checkServer(f *ui.Flow, hosts map[string]*alaye.Host, public *ur
 	return healthy
 }
 
-// localProbeURL mirrors the relay's rewrite: strip the expose prefix, then join
-// the remainder onto the expose's local path.
-func localProbeURL(base *url.URL, ex alaye.Expose, publicPath string) string {
-	u := *base
-	suffix := strings.TrimPrefix(publicPath, "/"+ex.ID)
-	localPath := ex.LocalPath
-	if localPath == "" {
-		localPath = "/"
-	}
-	u.Path = joinLocalPath(localPath, suffix)
-	u.RawQuery = ""
-	return u.String()
-}
-
-func joinLocalPath(base, suffix string) string {
-	if base == "" {
-		base = "/"
-	}
-	if suffix == "" {
-		suffix = "/"
-	}
-	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
-}
-
-func publicExposeURL(relayURL, path string) (string, error) {
-	u, err := url.Parse(relayURL)
-	if err != nil || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid relay URL")
-	}
-	return def.Https + def.ProtocolSeparator + u.Hostname() + path, nil
-}
-
 // httpProbe is one HTTP request made by the check.
 type httpProbe struct {
 	URL    string
@@ -327,6 +301,34 @@ type httpProbe struct {
 	Body   []byte
 	Took   time.Duration
 	Err    error
+}
+
+func (p httpProbe) bodyLine() string {
+	s := strings.Join(strings.Fields(string(p.Body)), " ")
+	if len(s) > 120 {
+		s = s[:120] + "…"
+	}
+	return s
+}
+
+// brief is the compact form used by the doctor, without the body text.
+func (p httpProbe) brief() string {
+	if p.Err != nil {
+		return "transport error: " + p.Err.Error()
+	}
+	s := fmt.Sprintf("HTTP %d in %s", p.Status, p.Took.Round(time.Millisecond))
+	if len(p.Body) > 0 {
+		s += fmt.Sprintf(fmtBytes, len(p.Body))
+	}
+	return s
+}
+
+func (p httpProbe) describe() string {
+	s := p.summary()
+	if len(p.Body) > 0 {
+		s += fmt.Sprintf(fmtBytes, len(p.Body))
+	}
+	return s
 }
 
 func (p httpProbe) ok() bool { return p.Err == nil && p.Status >= 200 && p.Status < 300 }
@@ -344,14 +346,6 @@ func (p httpProbe) requestID() string {
 	return p.Header.Get("X-Request-Id")
 }
 
-func (p httpProbe) bodyLine() string {
-	s := strings.Join(strings.Fields(string(p.Body)), " ")
-	if len(s) > 120 {
-		s = s[:120] + "…"
-	}
-	return s
-}
-
 func (p httpProbe) summary() string {
 	if p.Err != nil {
 		return "transport error: " + p.Err.Error()
@@ -361,153 +355,6 @@ func (p httpProbe) summary() string {
 		s += " " + strconv.Quote(b)
 	}
 	return s + " in " + p.Took.Round(time.Millisecond).String()
-}
-
-func (p httpProbe) describe() string {
-	s := p.summary()
-	if len(p.Body) > 0 {
-		s += fmt.Sprintf(fmtBytes, len(p.Body))
-	}
-	return s
-}
-
-// brief is the compact form used by the doctor, without the body text.
-func (p httpProbe) brief() string {
-	if p.Err != nil {
-		return "transport error: " + p.Err.Error()
-	}
-	s := fmt.Sprintf("HTTP %d in %s", p.Status, p.Took.Round(time.Millisecond))
-	if len(p.Body) > 0 {
-		s += fmt.Sprintf(fmtBytes, len(p.Body))
-	}
-	return s
-}
-
-func probeOnce(raw, host, sni string, insecure bool, timeout time.Duration) httpProbe {
-	start := time.Now()
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
-	if err != nil {
-		return httpProbe{URL: raw, Err: err}
-	}
-	if host != "" {
-		req.Host = host
-	}
-	req.Header.Set("User-Agent", "agbero-relay-check/1")
-	req.Header.Set("Cache-Control", "no-cache")
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			TLSClientConfig: &tls.Config{
-				ServerName:         sni,
-				InsecureSkipVerify: insecure,
-				MinVersion:         tls.VersionTLS12,
-			},
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return httpProbe{URL: raw, Took: time.Since(start), Err: err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, def.RelayCheckBodyBytes))
-	return httpProbe{URL: raw, Status: resp.StatusCode, Header: resp.Header.Clone(), Body: body, Took: time.Since(start)}
-}
-
-func retryable(p httpProbe) bool {
-	if p.Err != nil {
-		return true
-	}
-	switch p.Status {
-	case http.StatusNotFound, http.StatusTooManyRequests,
-		http.StatusInternalServerError, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	}
-	return false
-}
-
-type probeAttempt struct {
-	N     int
-	Probe httpProbe
-	Wait  time.Duration
-}
-
-// probeWithRetry retries transient outcomes with exponential backoff and keeps
-// the attempt history. A path that fails and then succeeds is flapping, which a
-// single request would silently report as either healthy or dead.
-func probeWithRetry(f *ui.Flow, label, raw, host string, insecure bool, opts ProbeOptions) (httpProbe, []probeAttempt) {
-	var history []probeAttempt
-	wait := opts.Wait
-	for n := 1; n <= opts.Attempts; n++ {
-		p := probeOnce(raw, host, "", insecure, opts.Timeout)
-		history = append(history, probeAttempt{N: n, Probe: p})
-		if p.ok() || !retryable(p) || n == opts.Attempts {
-			break
-		}
-		f.Infof("%s attempt %d/%d: %s — retrying in %s", label, n, opts.Attempts, p.summary(), wait)
-		time.Sleep(wait)
-		history[len(history)-1].Wait = wait
-		wait *= 2
-		if wait > def.RelayCheckMaxWait {
-			wait = def.RelayCheckMaxWait
-		}
-	}
-	return history[len(history)-1].Probe, history
-}
-
-func attemptHistory(history []probeAttempt) string {
-	parts := make([]string, 0, len(history))
-	for _, a := range history {
-		parts = append(parts, fmt.Sprintf("#%d %s", a.N, a.Probe.summary()))
-	}
-	return strings.Join(parts, "; ")
-}
-
-// attemptStatuses renders the attempt chain, e.g. "502 → 502 → 200".
-func attemptStatuses(history []probeAttempt) string {
-	parts := make([]string, 0, len(history))
-	for _, a := range history {
-		if a.Probe.Err != nil {
-			parts = append(parts, "error")
-			continue
-		}
-		parts = append(parts, strconv.Itoa(a.Probe.Status))
-	}
-	return strings.Join(parts, " → ")
-}
-
-// attemptWindow is the wall time covered by the probe attempts, including the
-// backoff waits, so a verdict can state how long it watched the path.
-func attemptWindow(history []probeAttempt) time.Duration {
-	var total time.Duration
-	for _, a := range history {
-		total += a.Probe.Took + a.Wait
-	}
-	return total
-}
-
-func attemptsNote(history []probeAttempt) string {
-	if len(history) <= 1 {
-		return "1 attempt"
-	}
-	return fmt.Sprintf("%d attempts over %s", len(history), attemptWindow(history).Round(100*time.Millisecond))
-}
-
-func flapped(history []probeAttempt) bool {
-	if len(history) < 2 {
-		return false
-	}
-	if !history[len(history)-1].Probe.ok() {
-		return false
-	}
-	for _, a := range history[:len(history)-1] {
-		if !a.Probe.ok() {
-			return true
-		}
-	}
-	return false
 }
 
 type verdict struct {
@@ -537,6 +384,66 @@ func (v verdict) print(f *ui.Flow) {
 	if v.Flap {
 		f.Warn("the path failed and then recovered — treat this as flapping, not a clean pass")
 	}
+}
+
+func age(t time.Time) string {
+	if t.IsZero() {
+		return stateUnknown
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return d.Round(time.Second).String()
+	case d < time.Hour:
+		return d.Round(time.Minute).String()
+	case d < 24*time.Hour:
+		return d.Round(time.Hour).String()
+	default:
+		return d.Round(24 * time.Hour).String()
+	}
+}
+
+func attemptHistory(history []probeAttempt) string {
+	parts := make([]string, 0, len(history))
+	for _, a := range history {
+		parts = append(parts, fmt.Sprintf("#%d %s", a.N, a.Probe.summary()))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func attemptsNote(history []probeAttempt) string {
+	if len(history) <= 1 {
+		return "1 attempt"
+	}
+	return fmt.Sprintf("%d attempts over %s", len(history), attemptWindow(history).Round(100*time.Millisecond))
+}
+
+// attemptStatuses renders the attempt chain, e.g. "502 → 502 → 200".
+func attemptStatuses(history []probeAttempt) string {
+	parts := make([]string, 0, len(history))
+	for _, a := range history {
+		if a.Probe.Err != nil {
+			parts = append(parts, "error")
+			continue
+		}
+		parts = append(parts, strconv.Itoa(a.Probe.Status))
+	}
+	return strings.Join(parts, " → ")
+}
+
+// attemptWindow is the wall time covered by the probe attempts, including the
+// backoff waits, so a verdict can state how long it watched the path.
+func attemptWindow(history []probeAttempt) time.Duration {
+	var total time.Duration
+	for _, a := range history {
+		total += a.Probe.Took + a.Wait
+	}
+	return total
+}
+
+func checkSecret(r *Relay, f *ui.Flow, label, raw string, global *alaye.Global) bool {
+	_, ok := resolveSecret(r, f, label, raw, global)
+	return ok
 }
 
 func diagnoseClient(local, public httpProbe, history []probeAttempt, exposeID, localTarget string) verdict {
@@ -763,6 +670,28 @@ func fetchRelaySnapshot(global *alaye.Global, token string) ([]relayhub.ServerSn
 	return payload.Servers, nil
 }
 
+func findHost(hosts map[string]*alaye.Host, name string) *alaye.Host {
+	for domain, h := range hosts {
+		if strings.EqualFold(domain, name) {
+			return h
+		}
+	}
+	return nil
+}
+
+func findHostByExpose(hosts map[string]*alaye.Host, id string) *alaye.Host {
+	for _, h := range hosts {
+		for _, route := range h.Routes {
+			for _, ex := range route.Exposes {
+				if ex.ID == id {
+					return h
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func findRelaySnapshot(servers []relayhub.ServerSnapshot, host string) *relayhub.ServerSnapshot {
 	for i := range servers {
 		if strings.EqualFold(servers[i].Domain, host) {
@@ -773,6 +702,45 @@ func findRelaySnapshot(servers []relayhub.ServerSnapshot, host string) *relayhub
 		return &servers[0]
 	}
 	return nil
+}
+
+func flapped(history []probeAttempt) bool {
+	if len(history) < 2 {
+		return false
+	}
+	if !history[len(history)-1].Probe.ok() {
+		return false
+	}
+	for _, a := range history[:len(history)-1] {
+		if !a.Probe.ok() {
+			return true
+		}
+	}
+	return false
+}
+
+func joinLocalPath(base, suffix string) string {
+	if base == "" {
+		base = "/"
+	}
+	if suffix == "" {
+		suffix = "/"
+	}
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
+}
+
+// localProbeURL mirrors the relay's rewrite: strip the expose prefix, then join
+// the remainder onto the expose's local path.
+func localProbeURL(base *url.URL, ex alaye.Expose, publicPath string) string {
+	u := *base
+	suffix := strings.TrimPrefix(publicPath, "/"+ex.ID)
+	localPath := ex.LocalPath
+	if localPath == "" {
+		localPath = "/"
+	}
+	u.Path = joinLocalPath(localPath, suffix)
+	u.RawQuery = ""
+	return u.String()
 }
 
 func printRelayState(f *ui.Flow, live *relayhub.ServerSnapshot) {
@@ -808,56 +776,67 @@ func printRelayState(f *ui.Flow, live *relayhub.ServerSnapshot) {
 	}
 }
 
-func routeForPath(live *relayhub.ServerSnapshot, path string) *relayhub.RouteSnapshot {
-	if live == nil {
-		return nil
+func probeOnce(raw, host, sni string, insecure bool, timeout time.Duration) httpProbe {
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil {
+		return httpProbe{URL: raw, Err: err}
 	}
-	best := -1
-	for i := range live.Routes {
-		key := live.Routes[i].Key
-		if strings.HasPrefix(key, "sub:") || strings.Contains(key, ":") {
-			continue
-		}
-		if path == key || strings.HasPrefix(path, key+"/") {
-			if best < 0 || len(key) > len(live.Routes[best].Key) {
-				best = i
-			}
-		}
+	if host != "" {
+		req.Host = host
 	}
-	if best < 0 {
-		return nil
+	req.Header.Set("User-Agent", "agbero-relay-check/1")
+	req.Header.Set("Cache-Control", "no-cache")
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: insecure,
+				MinVersion:         tls.VersionTLS12,
+			},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &live.Routes[best]
+	resp, err := client.Do(req)
+	if err != nil {
+		return httpProbe{URL: raw, Took: time.Since(start), Err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, def.RelayCheckBodyBytes))
+	return httpProbe{URL: raw, Status: resp.StatusCode, Header: resp.Header.Clone(), Body: body, Took: time.Since(start)}
 }
 
-func age(t time.Time) string {
-	if t.IsZero() {
-		return stateUnknown
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return d.Round(time.Second).String()
-	case d < time.Hour:
-		return d.Round(time.Minute).String()
-	case d < 24*time.Hour:
-		return d.Round(time.Hour).String()
-	default:
-		return d.Round(24 * time.Hour).String()
-	}
-}
-
-func findHostByExpose(hosts map[string]*alaye.Host, id string) *alaye.Host {
-	for _, h := range hosts {
-		for _, route := range h.Routes {
-			for _, ex := range route.Exposes {
-				if ex.ID == id {
-					return h
-				}
-			}
+// probeWithRetry retries transient outcomes with exponential backoff and keeps
+// the attempt history. A path that fails and then succeeds is flapping, which a
+// single request would silently report as either healthy or dead.
+func probeWithRetry(f *ui.Flow, label, raw, host string, insecure bool, opts ProbeOptions) (httpProbe, []probeAttempt) {
+	var history []probeAttempt
+	wait := opts.Wait
+	for n := 1; n <= opts.Attempts; n++ {
+		p := probeOnce(raw, host, "", insecure, opts.Timeout)
+		history = append(history, probeAttempt{N: n, Probe: p})
+		if p.ok() || !retryable(p) || n == opts.Attempts {
+			break
+		}
+		f.Infof("%s attempt %d/%d: %s — retrying in %s", label, n, opts.Attempts, p.summary(), wait)
+		time.Sleep(wait)
+		history[len(history)-1].Wait = wait
+		wait *= 2
+		if wait > def.RelayCheckMaxWait {
+			wait = def.RelayCheckMaxWait
 		}
 	}
-	return nil
+	return history[len(history)-1].Probe, history
+}
+
+func publicExposeURL(relayURL, path string) (string, error) {
+	u, err := url.Parse(relayURL)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid relay URL")
+	}
+	return def.Https + def.ProtocolSeparator + u.Hostname() + path, nil
 }
 
 func resolveSecret(r *Relay, f *ui.Flow, label, raw string, global *alaye.Global) (string, bool) {
@@ -882,16 +861,37 @@ func resolveSecret(r *Relay, f *ui.Flow, label, raw string, global *alaye.Global
 	return value, true
 }
 
-func checkSecret(r *Relay, f *ui.Flow, label, raw string, global *alaye.Global) bool {
-	_, ok := resolveSecret(r, f, label, raw, global)
-	return ok
+func retryable(p httpProbe) bool {
+	if p.Err != nil {
+		return true
+	}
+	switch p.Status {
+	case http.StatusNotFound, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
-func findHost(hosts map[string]*alaye.Host, name string) *alaye.Host {
-	for domain, h := range hosts {
-		if strings.EqualFold(domain, name) {
-			return h
+func routeForPath(live *relayhub.ServerSnapshot, path string) *relayhub.RouteSnapshot {
+	if live == nil {
+		return nil
+	}
+	best := -1
+	for i := range live.Routes {
+		key := live.Routes[i].Key
+		if strings.HasPrefix(key, "sub:") || strings.Contains(key, ":") {
+			continue
+		}
+		if path == key || strings.HasPrefix(path, key+"/") {
+			if best < 0 || len(key) > len(live.Routes[best].Key) {
+				best = i
+			}
 		}
 	}
-	return nil
+	if best < 0 {
+		return nil
+	}
+	return &live.Routes[best]
 }

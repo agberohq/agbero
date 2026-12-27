@@ -10,6 +10,52 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func TestHeaders_Disabled(t *testing.T) {
+	// Test that explicitly disabled headers don't apply
+	cfg := &alaye.Headers{
+		Request: alaye.Header{
+			Enabled: expect.Inactive, // Explicitly disabled
+			Set:     map[string]string{"X-Test": "should-not-appear"},
+		},
+		Response: alaye.Header{
+			Enabled: expect.Inactive, // Explicitly disabled
+			Set:     map[string]string{"X-Resp": "should-not-appear"},
+		},
+	}
+
+	handler := Headers(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test") != "" {
+			t.Error("Disabled request header was applied")
+		}
+		w.Header().Set("X-Check", "value")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+	if w.Header().Get("X-Resp") != "" {
+		t.Error("Disabled response header was applied")
+	}
+}
+
+func TestHeaders_NoOps(t *testing.T) {
+	cfg := &alaye.Headers{} // Empty - both Request and Response are disabled by default
+
+	handler := Headers(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Error("Handler affected by empty config")
+	}
+}
+
 func TestHeaders_RequestMods(t *testing.T) {
 	cfg := &alaye.Headers{
 		Request: alaye.Header{
@@ -89,51 +135,5 @@ func TestHeaders_ResponseMods(t *testing.T) {
 
 	if w.Header().Get("Content-Type") != "" {
 		t.Error("Response remove not applied")
-	}
-}
-
-func TestHeaders_NoOps(t *testing.T) {
-	cfg := &alaye.Headers{} // Empty - both Request and Response are disabled by default
-
-	handler := Headers(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Error("Handler affected by empty config")
-	}
-}
-
-func TestHeaders_Disabled(t *testing.T) {
-	// Test that explicitly disabled headers don't apply
-	cfg := &alaye.Headers{
-		Request: alaye.Header{
-			Enabled: expect.Inactive, // Explicitly disabled
-			Set:     map[string]string{"X-Test": "should-not-appear"},
-		},
-		Response: alaye.Header{
-			Enabled: expect.Inactive, // Explicitly disabled
-			Set:     map[string]string{"X-Resp": "should-not-appear"},
-		},
-	}
-
-	handler := Headers(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Test") != "" {
-			t.Error("Disabled request header was applied")
-		}
-		w.Header().Set("X-Check", "value")
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-	if w.Header().Get("X-Resp") != "" {
-		t.Error("Disabled response header was applied")
 	}
 }

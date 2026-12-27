@@ -1,8 +1,9 @@
 package resource
 
 import (
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/olekukonko/jack"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 type Patience struct {

@@ -7,6 +7,7 @@
         <span id="wzDomainStatus" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:11px;"></span>
     </div>
     <div class="wz-hint">No protocol prefix — e.g. <code>app.example.com</code> or <code>localhost</code></div>
+    <div class="wz-hint" id="wzExtraDomains" style="display:none;"></div>
 </div>
 
 <div class="wz-field-group">
@@ -18,11 +19,11 @@
 </div>
 
 <!-- TLS section — shown/collapsed based on domain type -->
-<div class="wz-field-group wz-collapsible wz-collapsed" id="wzTLSSection">
+<div class="wz-field-group" id="wzTLSSection">
     <label class="wz-label">TLS / HTTPS</label>
     <div class="wz-radio-group" id="wzTLSModeGroup">
         <label class="wz-radio"><input type="radio" name="tls_mode" value="auto" checked>
-            <span>Auto — Let's Encrypt (recommended)</span></label>
+            <span id="wzTLSAutoLabel">Auto — Let's Encrypt (recommended)</span></label>
         <label class="wz-radio"><input type="radio" name="tls_mode" value="local">
             <span>Local certificate (provide cert + key paths)</span></label>
         <label class="wz-radio"><input type="radio" name="tls_mode" value="custom_ca">
@@ -30,13 +31,13 @@
         <label class="wz-radio"><input type="radio" name="tls_mode" value="none">
             <span>None — HTTP only</span></label>
     </div>
-    <div class="wz-hint">Local/dev domains (*.localhost, .local, IPs) use no TLS block — global config applies.</div>
+    <div class="wz-hint" id="wzTLSLocalHint" style="display:none;">Let's Encrypt cannot issue certificates for local names and IP addresses.</div>
 
     <!-- Let's Encrypt options -->
     <div id="wzLEFields" style="margin-top:10px;">
-        <label class="wz-label">Email <span style="color:var(--danger)">*</span></label>
+        <label class="wz-label">Email</label>
         <input type="email" id="wzLEEmail" class="wz-input" placeholder="admin@example.com">
-        <div class="wz-hint">Required by Let's Encrypt for cert expiry notifications.</div>
+        <div class="wz-hint">Leave blank to use the account from the global <code>letsencrypt</code> block.</div>
         <label class="wz-check" style="margin-top:8px;">
             <input type="checkbox" id="wzLEStaging"> Use LE staging server (for testing — cert not trusted by browsers)
         </label>

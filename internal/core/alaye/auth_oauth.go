@@ -3,8 +3,9 @@ package alaye
 import (
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 type OAuth struct {
@@ -20,6 +21,20 @@ type OAuth struct {
 	CookieSecret expect.Value  `hcl:"cookie_secret,attr" json:"cookie_secret"`
 	EmailDomains []string      `hcl:"email_domains,attr" json:"email_domains"`
 	SessionTTL   time.Duration `hcl:"session_ttl,attr" json:"session_ttl"`
+}
+
+func (o OAuth) IsZero() bool {
+	return o.Enabled.IsZero() &&
+		o.Provider == "" &&
+		o.ClientID == "" &&
+		o.ClientSecret == "" &&
+		o.RedirectURL == "" &&
+		o.AuthURL == "" &&
+		o.TokenURL == "" &&
+		o.UserApiURL == "" &&
+		len(o.Scopes) == 0 &&
+		o.CookieSecret == "" &&
+		len(o.EmailDomains) == 0
 }
 
 // Validate checks required OAuth fields when enabled.
@@ -44,18 +59,4 @@ func (o *OAuth) Validate() error {
 		return errors.New("cookie_secret must be at least 16 characters")
 	}
 	return nil
-}
-
-func (o OAuth) IsZero() bool {
-	return o.Enabled.IsZero() &&
-		o.Provider == "" &&
-		o.ClientID == "" &&
-		o.ClientSecret == "" &&
-		o.RedirectURL == "" &&
-		o.AuthURL == "" &&
-		o.TokenURL == "" &&
-		o.UserApiURL == "" &&
-		len(o.Scopes) == 0 &&
-		o.CookieSecret == "" &&
-		len(o.EmailDomains) == 0
 }

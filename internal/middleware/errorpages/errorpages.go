@@ -9,8 +9,9 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 // Pre-allocated status strings to avoid strconv.Itoa allocations
@@ -35,25 +36,6 @@ type Config struct {
 	EnableCache bool // Cache error pages in memory to avoid disk I/O
 }
 
-func New(cfg Config) func(http.Handler) http.Handler {
-	var cache *mappo.Sharded[string, *fileCacheEntry]
-	if cfg.EnableCache {
-		cache = mappo.NewSharded[string, *fileCacheEntry]()
-	}
-
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ew := &errorWriter{
-				ResponseWriter: w,
-				cfg:            cfg,
-				req:            r,
-				cache:          cache,
-			}
-			next.ServeHTTP(ew, r)
-		})
-	}
-}
-
 type errorWriter struct {
 	http.ResponseWriter
 	cfg         Config
@@ -62,6 +44,32 @@ type errorWriter struct {
 	wroteHeader bool
 	code        int
 	intercepted bool // true if we served a custom error page
+}
+
+func (w *errorWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *errorWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("hijack not supported")
+}
+
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (w *errorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *errorWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.intercepted {
+		return len(b), nil // Discard original body if we served custom page
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 func (w *errorWriter) WriteHeader(code int) {
@@ -80,36 +88,6 @@ func (w *errorWriter) WriteHeader(code int) {
 
 	w.ResponseWriter.WriteHeader(code)
 	w.wroteHeader = true
-}
-
-func (w *errorWriter) Write(b []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.intercepted {
-		return len(b), nil // Discard original body if we served custom page
-	}
-	return w.ResponseWriter.Write(b)
-}
-
-func (w *errorWriter) tryServeErrorPage(code int) bool {
-	codeStr := statusStrings[code]
-
-	path := w.findErrorPagePath(codeStr)
-	if path == "" {
-		return false
-	}
-
-	content, ok := w.loadErrorPage(path)
-	if !ok {
-		return false
-	}
-
-	w.ResponseWriter.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(len(content)))
-	w.ResponseWriter.WriteHeader(code)
-	w.ResponseWriter.Write(content)
-	return true
 }
 
 func (w *errorWriter) findErrorPagePath(codeStr string) string {
@@ -180,15 +158,41 @@ func (w *errorWriter) readFile(path string) ([]byte, bool) {
 	return buf.Bytes(), true
 }
 
-func (w *errorWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+func (w *errorWriter) tryServeErrorPage(code int) bool {
+	codeStr := statusStrings[code]
+
+	path := w.findErrorPagePath(codeStr)
+	if path == "" {
+		return false
 	}
+
+	content, ok := w.loadErrorPage(path)
+	if !ok {
+		return false
+	}
+
+	w.ResponseWriter.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(len(content)))
+	w.ResponseWriter.WriteHeader(code)
+	w.ResponseWriter.Write(content)
+	return true
 }
 
-func (w *errorWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
+func New(cfg Config) func(http.Handler) http.Handler {
+	var cache *mappo.Sharded[string, *fileCacheEntry]
+	if cfg.EnableCache {
+		cache = mappo.NewSharded[string, *fileCacheEntry]()
 	}
-	return nil, nil, fmt.Errorf("hijack not supported")
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ew := &errorWriter{
+				ResponseWriter: w,
+				cfg:            cfg,
+				req:            r,
+				cache:          cache,
+			}
+			next.ServeHTTP(ew, r)
+		})
+	}
 }

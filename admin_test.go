@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agberohq/keeper"
 	"github.com/olekukonko/errors"
+	"github.com/olekukonko/jack"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -21,14 +24,28 @@ import (
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/operation/api"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/agberohq/keeper"
-	"github.com/olekukonko/jack"
-	"golang.org/x/crypto/bcrypt"
 )
 
 var (
 	passphrase = []byte("test-passphrase")
 )
+
+func getToken(t *testing.T, port int) string {
+	t.Helper()
+	body := `{"username":"admin","password":"correct-password"}`
+	resp := makeRequest(t, port, http.MethodPost, "/login", []byte(body), "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		t.Fatalf("Login failed to get token: wanted status 200, got %d. Body: %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	var result map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("Failed to decode login response: %v", err)
+	}
+	return result["token"]
+}
 
 func initKeeperForTest(t *testing.T, dataDir expect.Folder) {
 	t.Helper()
@@ -90,6 +107,27 @@ func initKeeperForTest(t *testing.T, dataDir expect.Folder) {
 	}
 
 	store.Close()
+}
+
+func makeRequest(t *testing.T, port int, method, path string, body []byte, token string) *http.Response {
+	t.Helper()
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Failed to make request: %v", err)
+	}
+	return resp
 }
 
 func newTestAdminServer(t *testing.T) (*Server, *http.Server, int, func()) {
@@ -342,42 +380,37 @@ func newTestAdminServerWithTOTP(t *testing.T) (*Server, int, func()) {
 	return s, adminPort, cleanup
 }
 
-func makeRequest(t *testing.T, port int, method, path string, body []byte, token string) *http.Response {
-	t.Helper()
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to make request: %v", err)
-	}
-	return resp
+func TestAdminCertsAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/certs"
+
+	t.Run("GET /api/v1/certs - list certificates", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusInternalServerError {
+			t.Log("TLS manager not fully initialized - test environment limitation")
+		} else if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
 }
 
-func getToken(t *testing.T, port int) string {
-	t.Helper()
-	body := `{"username":"admin","password":"correct-password"}`
-	resp := makeRequest(t, port, http.MethodPost, "/login", []byte(body), "")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		t.Fatalf("Login failed to get token: wanted status 200, got %d. Body: %s", resp.StatusCode, string(bodyBytes))
-	}
+func TestAdminClusterAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/cluster"
 
-	var result map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		t.Fatalf("Failed to decode login response: %v", err)
-	}
-	return result["token"]
+	t.Run("POST /api/v1/cluster - cluster disabled", func(t *testing.T) {
+		payload := `{"host":"example.com","path":"/api"}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusNotFound {
+			t.Errorf("expected 503 or 404, got %d", resp.StatusCode)
+		}
+	})
 }
 
 func TestAdminCoreEndpoints(t *testing.T) {
@@ -476,21 +509,181 @@ func TestAdminCoreEndpoints(t *testing.T) {
 	})
 }
 
-func TestAdminTwoTokenFlow(t *testing.T) {
+func TestAdminFirewallAPI(t *testing.T) {
 	_, _, port, cleanup := newTestAdminServer(t)
 	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/firewall"
 
-	t.Run("POST /refresh - requires valid full token", func(t *testing.T) {
-		token := getToken(t, port)
-		resp := makeRequest(t, port, http.MethodPost, "/refresh", nil, token)
+	t.Run("GET /api/v1/firewall - list blocked IPs", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("POST /api/v1/firewall - block IP (firewall disabled)", func(t *testing.T) {
+		payload := `{"ip":"192.168.1.100","reason":"test block","duration_sec":3600}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented {
+		}
+	})
+}
+
+func TestAdminHostAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/discovery"
+
+	t.Run("GET /api/v1/discovery - requires auth", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath, nil, "")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("POST /api/v1/discovery - create host", func(t *testing.T) {
+		payload := `{
+				"domain": "test.example.com",
+				"config": {
+					"domains": ["test.example.com"],
+					"routes":[{
+						"path": "/",
+						"backends": {
+							"servers":[{"address": "http://127.0.0.1:8080"}]
+						}
+					}]
+				}
+			}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("GET /api/v1/discovery - list hosts", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("GET /api/v1/discovery/test.example.com - get host", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath+"/test.example.com", nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("DELETE /api/v1/discovery/test.example.com - delete host", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodDelete, basePath+"/test.example.com", nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+	})
+}
+
+func TestAdminKeeperAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/keeper"
+
+	t.Run("GET /api/v1/keeper/secrets - keeper not configured", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodGet, basePath+"/secrets", nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+		}
+	})
+}
+
+func TestAdminSecretsAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/secrets"
+
+	t.Run("POST /api/v1/secrets - hash password", func(t *testing.T) {
+		payload := `{"action":"hash","password":"testpass"}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("expected 200, got %d", resp.StatusCode)
 		}
 		var result map[string]string
 		json.NewDecoder(resp.Body).Decode(&result)
-		if result["token"] == "" {
-			t.Error("new token missing from refresh response")
+		if result["hash"] == "" {
+			t.Error("hash missing")
+		}
+	})
+
+	t.Run("POST /api/v1/secrets - generate password", func(t *testing.T) {
+		payload := `{"action":"password","length":16}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+		var result map[string]string
+		json.NewDecoder(resp.Body).Decode(&result)
+		if result["password"] == "" || result["hash"] == "" {
+			t.Error("password or hash missing")
+		}
+	})
+
+	t.Run("POST /api/v1/secrets - generate key", func(t *testing.T) {
+		payload := `{"action":"key","length":32}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+		var result map[string]string
+		json.NewDecoder(resp.Body).Decode(&result)
+		if result["key"] == "" {
+			t.Error("key missing")
+		}
+	})
+
+	t.Run("POST /api/v1/secrets - unknown action", func(t *testing.T) {
+		payload := `{"action":"unknown"}`
+		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d", resp.StatusCode)
+		}
+	})
+}
+
+func TestAdminTOTPAPI(t *testing.T) {
+	_, _, port, cleanup := newTestAdminServer(t)
+	defer cleanup()
+	validToken := getToken(t, port)
+	basePath := "/api/v1/totp"
+
+	t.Run("POST /api/v1/totp/setup - requires auth", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodPost, basePath+"/setup", nil, "")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d", resp.StatusCode)
+		}
+	})
+
+	// Setup works while TOTP is off, so that it can be switched on without locking
+	// anyone out. This user already has a secret, which takes a code to replace.
+	t.Run("POST /api/v1/totp/setup - already configured (TOTP disabled)", func(t *testing.T) {
+		resp := makeRequest(t, port, http.MethodPost, basePath+"/setup", nil, validToken)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("expected 409, got %d", resp.StatusCode)
 		}
 	})
 }
@@ -609,119 +802,21 @@ func TestAdminTOTPChallengeFlow(t *testing.T) {
 	})
 }
 
-func TestAdminHostAPI(t *testing.T) {
+func TestAdminTwoTokenFlow(t *testing.T) {
 	_, _, port, cleanup := newTestAdminServer(t)
 	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/discovery"
 
-	t.Run("GET /api/v1/discovery - requires auth", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath, nil, "")
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("expected 401, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("POST /api/v1/discovery - create host", func(t *testing.T) {
-		payload := `{
-				"domain": "test.example.com",
-				"config": {
-					"domains": ["test.example.com"],
-					"routes":[{
-						"path": "/",
-						"backends": {
-							"servers":[{"address": "http://127.0.0.1:8080"}]
-						}
-					}]
-				}
-			}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("GET /api/v1/discovery - list hosts", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("GET /api/v1/discovery/test.example.com - get host", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath+"/test.example.com", nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("DELETE /api/v1/discovery/test.example.com - delete host", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodDelete, basePath+"/test.example.com", nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-}
-
-func TestAdminSecretsAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/secrets"
-
-	t.Run("POST /api/v1/secrets - hash password", func(t *testing.T) {
-		payload := `{"action":"hash","password":"testpass"}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
+	t.Run("POST /refresh - requires valid full token", func(t *testing.T) {
+		token := getToken(t, port)
+		resp := makeRequest(t, port, http.MethodPost, "/refresh", nil, token)
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("expected 200, got %d", resp.StatusCode)
 		}
 		var result map[string]string
 		json.NewDecoder(resp.Body).Decode(&result)
-		if result["hash"] == "" {
-			t.Error("hash missing")
-		}
-	})
-
-	t.Run("POST /api/v1/secrets - generate password", func(t *testing.T) {
-		payload := `{"action":"password","length":16}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-		var result map[string]string
-		json.NewDecoder(resp.Body).Decode(&result)
-		if result["password"] == "" || result["hash"] == "" {
-			t.Error("password or hash missing")
-		}
-	})
-
-	t.Run("POST /api/v1/secrets - generate key", func(t *testing.T) {
-		payload := `{"action":"key","length":32}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-		var result map[string]string
-		json.NewDecoder(resp.Body).Decode(&result)
-		if result["key"] == "" {
-			t.Error("key missing")
-		}
-	})
-
-	t.Run("POST /api/v1/secrets - unknown action", func(t *testing.T) {
-		payload := `{"action":"unknown"}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("expected 400, got %d", resp.StatusCode)
+		if result["token"] == "" {
+			t.Error("new token missing from refresh response")
 		}
 	})
 }
@@ -775,99 +870,6 @@ func TestAdminUIEndpoints(t *testing.T) {
 		resp := makeRequest(t, port, http.MethodGet, "/config", nil, validToken)
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-}
-
-func TestAdminTOTPAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/totp"
-
-	t.Run("POST /api/v1/totp/setup - requires auth", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodPost, basePath+"/setup", nil, "")
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("expected 401, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("POST /api/v1/totp/setup - with auth (TOTP disabled)", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodPost, basePath+"/setup", nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusNotImplemented && resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("expected 501 or 401 (TOTP disabled), got %d", resp.StatusCode)
-		}
-	})
-}
-
-func TestAdminClusterAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/cluster"
-
-	t.Run("POST /api/v1/cluster - cluster disabled", func(t *testing.T) {
-		payload := `{"host":"example.com","path":"/api"}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusNotFound {
-			t.Errorf("expected 503 or 404, got %d", resp.StatusCode)
-		}
-	})
-}
-
-func TestAdminKeeperAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/keeper"
-
-	t.Run("GET /api/v1/keeper/secrets - keeper not configured", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath+"/secrets", nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusServiceUnavailable {
-		}
-	})
-}
-
-func TestAdminFirewallAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/firewall"
-
-	t.Run("GET /api/v1/firewall - list blocked IPs", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("expected 200, got %d", resp.StatusCode)
-		}
-	})
-
-	t.Run("POST /api/v1/firewall - block IP (firewall disabled)", func(t *testing.T) {
-		payload := `{"ip":"192.168.1.100","reason":"test block","duration_sec":3600}`
-		resp := makeRequest(t, port, http.MethodPost, basePath, []byte(payload), validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusNotImplemented {
-		}
-	})
-}
-
-func TestAdminCertsAPI(t *testing.T) {
-	_, _, port, cleanup := newTestAdminServer(t)
-	defer cleanup()
-	validToken := getToken(t, port)
-	basePath := "/api/v1/certs"
-
-	t.Run("GET /api/v1/certs - list certificates", func(t *testing.T) {
-		resp := makeRequest(t, port, http.MethodGet, basePath, nil, validToken)
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusInternalServerError {
-			t.Log("TLS manager not fully initialized - test environment limitation")
-		} else if resp.StatusCode != http.StatusOK {
 			t.Errorf("expected 200, got %d", resp.StatusCode)
 		}
 	})

@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
 )
 
 // mockHandler records cluster changes so tests can assert on gossip state
@@ -23,14 +24,6 @@ type mockHandler struct {
 	kv         map[string][]byte
 	certs      map[string]bool
 	challenges map[string]string
-}
-
-func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	if deleted {
-		delete(m.kv, key)
-	} else {
-		m.kv[key] = value
-	}
 }
 
 func (m *mockHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
@@ -49,6 +42,14 @@ func (m *mockHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
 		delete(m.challenges, token)
 	} else {
 		m.challenges[token] = keyAuth
+	}
+}
+
+func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	if deleted {
+		delete(m.kv, key)
+	} else {
+		m.kv[key] = value
 	}
 }
 
@@ -138,5 +139,31 @@ func TestRouteAPI(t *testing.T) {
 
 	if _, ok := handler.kv[expectedKey]; ok {
 		t.Error("route should have been deleted from cluster state")
+	}
+}
+
+func TestRouteAPI_WithoutCluster(t *testing.T) {
+	r := chi.NewRouter()
+	RouterHandler(&Shared{Logger: ll.New("test").Disable()}, r)
+	body := `{"host":"a.example.com","route":{"path":"/"}}`
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/route", bytes.NewBufferString(body)),
+		httptest.NewRequest(http.MethodDelete, "/route?host=a.example.com&path=/", nil),
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s got %d, want 503", req.Method, w.Code)
+		}
+	}
+}
+
+func TestRoutePayload_ValidateNormalises(t *testing.T) {
+	p := routePayload{Host: "api.example.com"}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Route.Path != "/" {
+		t.Errorf("path = %q, want /", p.Route.Path)
 	}
 }

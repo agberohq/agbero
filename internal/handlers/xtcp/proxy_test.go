@@ -18,97 +18,16 @@ import (
 )
 
 const (
-	tcpReadyTimeout     = 800 * time.Millisecond
+	defaultBufferSize   = 256
+	idleTimeoutDuration = 5 * time.Second
+	smallBufferSize     = 64
 	tcpDialTimeout      = 1 * time.Second
-	tcpReadDeadline     = 2 * time.Second
-	tcpShortReadTimeout = 500 * time.Millisecond
 	tcpPollInterval     = 10 * time.Millisecond
 	tcpPollTimeout      = 150 * time.Millisecond
-	idleTimeoutDuration = 5 * time.Second
-	defaultBufferSize   = 256
-	smallBufferSize     = 64
+	tcpReadDeadline     = 2 * time.Second
+	tcpReadyTimeout     = 800 * time.Millisecond
+	tcpShortReadTimeout = 500 * time.Millisecond
 )
-
-// Waits for a TCP listener to become available at the specified address
-// Polls the address repeatedly until successful or the timeout is reached
-func waitTCPReady(t *testing.T, addr string, d time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, tcpPollTimeout)
-		if err == nil {
-			_ = c.Close()
-			return
-		}
-		time.Sleep(tcpPollInterval)
-	}
-	t.Fatalf("listener not ready: %s", addr)
-}
-
-// Starts a simple TCP server that writes a specific ID upon connection
-// Returns the address of the server and a function to stop it
-func startIDServer(t *testing.T, id string) (addr string, stop func()) {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start ID server: %v", err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer l.Close()
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				_, _ = conn.Write([]byte(id))
-			}(c)
-		}
-	}()
-	return l.Addr().String(), func() {
-		_ = l.Close()
-		<-done
-	}
-}
-
-// Starts a TCP server that reads data until EOF before responding
-// Simulates a backend that waits for the client to close its write half
-func startHalfCloseServer(t *testing.T) (addr string, stop func()) {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start half-close server: %v", err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer l.Close()
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				buf := make([]byte, smallBufferSize)
-				for {
-					_, rerr := conn.Read(buf)
-					if rerr != nil {
-						break
-					}
-				}
-				_, _ = conn.Write([]byte("OK"))
-			}(c)
-		}
-	}()
-	return l.Addr().String(), func() {
-		_ = l.Close()
-		<-done
-	}
-}
 
 // Assigns an available free port on the local machine
 // Closes the listener immediately to make the port available for tests
@@ -184,53 +103,148 @@ func readOne(t *testing.T, c net.Conn) string {
 	return string(buf[:n])
 }
 
-// Verifies that SNI routing matches exact domains, wildcard domains, and default routes
-// Ensures the correct backend receives the connection based on the SNI provided
-func TestProxy_SNIRouting_Exact_Wildcard_Default(t *testing.T) {
-	sA, stopA := startIDServer(t, "BackendA")
-	defer stopA()
-	sW, stopW := startIDServer(t, "BackendW")
-	defer stopW()
-	sD, stopD := startIDServer(t, "BackendD")
-	defer stopD()
+// Starts a TCP server that reads data until EOF before responding
+// Simulates a backend that waits for the client to close its write half
+func startHalfCloseServer(t *testing.T) (addr string, stop func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start half-close server: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer l.Close()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, smallBufferSize)
+				for {
+					_, rerr := conn.Read(buf)
+					if rerr != nil {
+						break
+					}
+				}
+				_, _ = conn.Write([]byte("OK"))
+			}(c)
+		}
+	}()
+	return l.Addr().String(), func() {
+		_ = l.Close()
+		<-done
+	}
+}
+
+// Starts a simple TCP server that writes a specific ID upon connection
+// Returns the address of the server and a function to stop it
+func startIDServer(t *testing.T, id string) (addr string, stop func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start ID server: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer l.Close()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte(id))
+			}(c)
+		}
+	}()
+	return l.Addr().String(), func() {
+		_ = l.Close()
+		<-done
+	}
+}
+
+// Waits for a TCP listener to become available at the specified address
+// Polls the address repeatedly until successful or the timeout is reached
+func waitTCPReady(t *testing.T, addr string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, tcpPollTimeout)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(tcpPollInterval)
+	}
+	t.Fatalf("listener not ready: %s", addr)
+}
+
+func TestGracefulStopCtxBoundedWhenAdmittedWorkIsStuck(t *testing.T) {
+	p := NewProxy(resource.New(), "127.0.0.1:0")
+	if !p.life.Admit() {
+		t.Fatal("Admit failed")
+	}
+	defer p.life.Release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := p.GracefulStopCtx(ctx)
+	if !errors.Is(err, lifecycle.ErrDrainTimeout) {
+		t.Fatalf("GracefulStopCtx = %v, want ErrDrainTimeout", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("GracefulStopCtx exceeded bound: %v", time.Since(start))
+	}
+}
+
+// Ensures that an idle proxy accurately reports zero active backends
+// Avoids incorrect connection tracking metrics
+func TestProxy_BackendCount(t *testing.T) {
 	proxyAddr := getFreePort(t)
 	p := NewProxy(resource.New(), proxyAddr)
-	p.AddRoute("a.com", alaye.Proxy{
-		Backends: []alaye.Server{alaye.NewServer(sA)},
-	})
-	p.AddRoute("*.w.com", alaye.Proxy{
-		Backends: []alaye.Server{alaye.NewServer(sW)},
-	})
-	p.AddRoute("*", alaye.Proxy{
-		Backends: []alaye.Server{alaye.NewServer(sD)},
-	})
+	count := p.BackendCount()
+	if count != 0 {
+		t.Errorf("expected 0 backends, got %d", count)
+	}
+}
+
+func TestProxy_CountsTunnelBytes(t *testing.T) {
+	addr, stop := startIDServer(t, "metric-backend")
+	defer stop()
+	proxyAddr := getFreePort(t)
+	p := NewProxy(resource.New(), proxyAddr)
+	p.AddRoute("*", alaye.Proxy{Backends: []alaye.Server{alaye.NewServer(addr)}})
+	route := p.def
+	if route == nil || len(route.selector.Backends()) == 0 {
+		t.Fatal("route not built")
+	}
+	be := route.selector.Backends()[0].(*Backend)
+
 	if err := p.Start(); err != nil {
-		t.Fatalf("failed to start: %v", err)
+		t.Fatal(err)
 	}
 	defer p.Stop()
 	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
-	tests := []struct {
-		name string
-		sni  string
-		want string
-	}{
-		{"Exact Match", "a.com", "BackendA"},
-		{"Wildcard Match", "x.w.com", "BackendW"},
-		{"Default Route", "other.com", "BackendD"},
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
-			if err != nil {
-				t.Fatalf("dial failed: %v", err)
-			}
-			defer conn.Close()
-			_, _ = conn.Write(makeSNIClientHello(tt.sni))
-			got := readOne(t, conn)
-			if !bytes.Contains([]byte(got), []byte(tt.want)) {
-				t.Fatalf("got %q, want containing %q", got, tt.want)
-			}
-		})
+	_ = readOne(t, conn)
+	_ = conn.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for be.Activity.BytesOut.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if be.Activity.BytesOut.Load() == 0 {
+		t.Fatal("TCP tunnel bytes were not counted")
 	}
 }
 
@@ -324,6 +338,144 @@ func TestProxy_HalfClose_PropagatesEOF(t *testing.T) {
 	}
 }
 
+// Tests that connections are appropriately rejected when no valid route exists
+// Secures proxy by ensuring unmapped traffic does not hang the handler
+func TestProxy_NoRoute_NoDefault(t *testing.T) {
+	proxyAddr := getFreePort(t)
+	p := NewProxy(resource.New(), proxyAddr)
+	if err := p.Start(); err != nil {
+		t.Fatalf("failed to start: %v", err)
+	}
+	defer p.Stop()
+	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
+	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write(makeSNIClientHello("test.com"))
+	buf := make([]byte, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(tcpShortReadTimeout))
+	_, err = conn.Read(buf)
+	if err == nil {
+		t.Error("expected connection to be closed with no route")
+	}
+}
+
+// Validates that PROXY protocol headers are prepended to connections seamlessly
+// Enables testing backend reception of correct client IP identities over TCP
+func TestProxy_ProxyProtocol(t *testing.T) {
+	s1, stop1 := startIDServer(t, "Backend1")
+	defer stop1()
+	proxyAddr := getFreePort(t)
+	p := NewProxy(resource.New(), proxyAddr)
+	p.AddRoute("*", alaye.Proxy{
+		Backends:      []alaye.Server{alaye.NewServer(s1)},
+		ProxyProtocol: true,
+	})
+	if err := p.Start(); err != nil {
+		t.Fatalf("failed to start: %v", err)
+	}
+	defer p.Stop()
+	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
+	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	got := readOne(t, conn)
+	if !bytes.Contains([]byte(got), []byte("Backend1")) {
+		t.Fatalf("got %q, want containing %q", got, "Backend1")
+	}
+}
+
+// Verifies that SNI routing matches exact domains, wildcard domains, and default routes
+// Ensures the correct backend receives the connection based on the SNI provided
+func TestProxy_SNIRouting_Exact_Wildcard_Default(t *testing.T) {
+	sA, stopA := startIDServer(t, "BackendA")
+	defer stopA()
+	sW, stopW := startIDServer(t, "BackendW")
+	defer stopW()
+	sD, stopD := startIDServer(t, "BackendD")
+	defer stopD()
+	proxyAddr := getFreePort(t)
+	p := NewProxy(resource.New(), proxyAddr)
+	p.AddRoute("a.com", alaye.Proxy{
+		Backends: []alaye.Server{alaye.NewServer(sA)},
+	})
+	p.AddRoute("*.w.com", alaye.Proxy{
+		Backends: []alaye.Server{alaye.NewServer(sW)},
+	})
+	p.AddRoute("*", alaye.Proxy{
+		Backends: []alaye.Server{alaye.NewServer(sD)},
+	})
+	if err := p.Start(); err != nil {
+		t.Fatalf("failed to start: %v", err)
+	}
+	defer p.Stop()
+	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
+	tests := []struct {
+		name string
+		sni  string
+		want string
+	}{
+		{"Exact Match", "a.com", "BackendA"},
+		{"Wildcard Match", "x.w.com", "BackendW"},
+		{"Default Route", "other.com", "BackendD"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
+			if err != nil {
+				t.Fatalf("dial failed: %v", err)
+			}
+			defer conn.Close()
+			_, _ = conn.Write(makeSNIClientHello(tt.sni))
+			got := readOne(t, conn)
+			if !bytes.Contains([]byte(got), []byte(tt.want)) {
+				t.Fatalf("got %q, want containing %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProxy_Stop_ClosesConnections(t *testing.T) {
+	s1, stop1 := startIDServer(t, "Backend1")
+	defer stop1()
+	proxyAddr := getFreePort(t)
+	p := NewProxy(resource.New(), proxyAddr)
+	p.AddRoute("*", alaye.Proxy{
+		Backends: []alaye.Server{alaye.NewServer(s1)},
+	})
+	if err := p.Start(); err != nil {
+		t.Fatalf("failed to start: %v", err)
+	}
+	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
+	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(def.BackendRetryCount * time.Second))
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("failed to establish connection through proxy: %v", err)
+	}
+	if !bytes.Contains(buf[:n], []byte("Backend1")) {
+		t.Fatalf("unexpected initial data: %s", string(buf[:n]))
+	}
+
+	p.Stop()
+
+	_ = conn.SetReadDeadline(time.Now().Add(def.BackendRetryCount * time.Second))
+	_, err = conn.Read(buf)
+	if err == nil {
+		t.Error("expected connection to be closed or timeout after proxy stop")
+	}
+}
+
 // Verifies that updating proxy routes replaces the old routing rules successfully
 // Guarantees zero-downtime routing behavior when configuration maps are swapped
 func TestProxy_UpdateRoutes(t *testing.T) {
@@ -365,78 +517,6 @@ func TestProxy_UpdateRoutes(t *testing.T) {
 	}
 }
 
-func TestProxy_Stop_ClosesConnections(t *testing.T) {
-	s1, stop1 := startIDServer(t, "Backend1")
-	defer stop1()
-	proxyAddr := getFreePort(t)
-	p := NewProxy(resource.New(), proxyAddr)
-	p.AddRoute("*", alaye.Proxy{
-		Backends: []alaye.Server{alaye.NewServer(s1)},
-	})
-	if err := p.Start(); err != nil {
-		t.Fatalf("failed to start: %v", err)
-	}
-	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
-	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
-	defer conn.Close()
-
-	_ = conn.SetReadDeadline(time.Now().Add(def.BackendRetryCount * time.Second))
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("failed to establish connection through proxy: %v", err)
-	}
-	if !bytes.Contains(buf[:n], []byte("Backend1")) {
-		t.Fatalf("unexpected initial data: %s", string(buf[:n]))
-	}
-
-	p.Stop()
-
-	_ = conn.SetReadDeadline(time.Now().Add(def.BackendRetryCount * time.Second))
-	_, err = conn.Read(buf)
-	if err == nil {
-		t.Error("expected connection to be closed or timeout after proxy stop")
-	}
-}
-
-// Ensures that an idle proxy accurately reports zero active backends
-// Avoids incorrect connection tracking metrics
-func TestProxy_BackendCount(t *testing.T) {
-	proxyAddr := getFreePort(t)
-	p := NewProxy(resource.New(), proxyAddr)
-	count := p.BackendCount()
-	if count != 0 {
-		t.Errorf("expected 0 backends, got %d", count)
-	}
-}
-
-// Tests that connections are appropriately rejected when no valid route exists
-// Secures proxy by ensuring unmapped traffic does not hang the handler
-func TestProxy_NoRoute_NoDefault(t *testing.T) {
-	proxyAddr := getFreePort(t)
-	p := NewProxy(resource.New(), proxyAddr)
-	if err := p.Start(); err != nil {
-		t.Fatalf("failed to start: %v", err)
-	}
-	defer p.Stop()
-	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
-	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
-	defer conn.Close()
-	_, _ = conn.Write(makeSNIClientHello("test.com"))
-	buf := make([]byte, 1)
-	_ = conn.SetReadDeadline(time.Now().Add(tcpShortReadTimeout))
-	_, err = conn.Read(buf)
-	if err == nil {
-		t.Error("expected connection to be closed with no route")
-	}
-}
-
 // Tests SNI extraction correctly maps wildcard domains to the assigned backend
 // Asserts that unrelated subdomains are properly disregarded
 func TestProxy_WildcardSubdomain(t *testing.T) {
@@ -475,85 +555,5 @@ func TestProxy_WildcardSubdomain(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Validates that PROXY protocol headers are prepended to connections seamlessly
-// Enables testing backend reception of correct client IP identities over TCP
-func TestProxy_ProxyProtocol(t *testing.T) {
-	s1, stop1 := startIDServer(t, "Backend1")
-	defer stop1()
-	proxyAddr := getFreePort(t)
-	p := NewProxy(resource.New(), proxyAddr)
-	p.AddRoute("*", alaye.Proxy{
-		Backends:      []alaye.Server{alaye.NewServer(s1)},
-		ProxyProtocol: true,
-	})
-	if err := p.Start(); err != nil {
-		t.Fatalf("failed to start: %v", err)
-	}
-	defer p.Stop()
-	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
-	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
-	defer conn.Close()
-	got := readOne(t, conn)
-	if !bytes.Contains([]byte(got), []byte("Backend1")) {
-		t.Fatalf("got %q, want containing %q", got, "Backend1")
-	}
-}
-
-func TestGracefulStopCtxBoundedWhenAdmittedWorkIsStuck(t *testing.T) {
-	p := NewProxy(resource.New(), "127.0.0.1:0")
-	if !p.life.Admit() {
-		t.Fatal("Admit failed")
-	}
-	defer p.life.Release()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := p.GracefulStopCtx(ctx)
-	if !errors.Is(err, lifecycle.ErrDrainTimeout) {
-		t.Fatalf("GracefulStopCtx = %v, want ErrDrainTimeout", err)
-	}
-	if time.Since(start) > time.Second {
-		t.Fatalf("GracefulStopCtx exceeded bound: %v", time.Since(start))
-	}
-}
-
-func TestProxy_CountsTunnelBytes(t *testing.T) {
-	addr, stop := startIDServer(t, "metric-backend")
-	defer stop()
-	proxyAddr := getFreePort(t)
-	p := NewProxy(resource.New(), proxyAddr)
-	p.AddRoute("*", alaye.Proxy{Backends: []alaye.Server{alaye.NewServer(addr)}})
-	route := p.def
-	if route == nil || len(route.selector.Backends()) == 0 {
-		t.Fatal("route not built")
-	}
-	be := route.selector.Backends()[0].(*Backend)
-
-	if err := p.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer p.Stop()
-	waitTCPReady(t, proxyAddr, tcpReadyTimeout)
-
-	conn, err := net.DialTimeout("tcp", proxyAddr, tcpDialTimeout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = readOne(t, conn)
-	_ = conn.Close()
-
-	deadline := time.Now().Add(time.Second)
-	for be.Activity.BytesOut.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if be.Activity.BytesOut.Load() == 0 {
-		t.Fatal("TCP tunnel bytes were not counted")
 	}
 }

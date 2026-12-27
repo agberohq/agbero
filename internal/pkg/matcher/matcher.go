@@ -8,10 +8,11 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/errors"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // Result returned from Find
@@ -31,6 +32,57 @@ type Node struct {
 
 	hasCatchAll bool
 	hasParams   bool
+}
+
+func (n *Node) findChild(seg string, k def.Kind) *Node {
+	for _, c := range n.children {
+		if c.kind == k && c.prefix == seg {
+			return c
+		}
+	}
+	return nil
+}
+
+func (n *Node) match(path string) (bool, int, map[string]string) {
+	if path == def.Empty || path[0] != def.SlashByte {
+		return false, 0, nil
+	}
+
+	switch n.kind {
+	case def.KindLiteral:
+		if !strings.HasPrefix(path, n.prefix) {
+			return false, 0, nil
+		}
+		consumed := len(n.prefix)
+		if len(path) == consumed || path[consumed] == def.SlashByte {
+			return true, consumed, nil
+		}
+		return false, 0, nil
+	case def.KindTemplate, def.KindRegex:
+		end := len(path)
+		if idx := strings.IndexByte(path[1:], def.SlashByte); idx >= 0 {
+			end = 1 + idx
+		}
+		value := path[1:end]
+		if value == def.Empty {
+			return false, 0, nil
+		}
+		if n.re != nil && !n.re.MatchString(value) {
+			return false, 0, nil
+		}
+		consumed := end
+		if n.kind == def.KindTemplate {
+			return true, consumed, map[string]string{n.paramKey: value}
+		}
+		return true, consumed, nil
+	case def.KindCatchAll:
+		rest := path
+		if strings.HasPrefix(rest, def.Slash) {
+			rest = rest[1:]
+		}
+		return true, len(path), map[string]string{def.TemplateWildcardKey: rest}
+	}
+	return false, 0, nil
 }
 
 // Tree — per-host route tree
@@ -59,28 +111,24 @@ func NewTree() *Tree {
 	return t
 }
 
-// Insert adds a pattern → route mapping
-func (t *Tree) Insert(pattern string, route *alaye.Route) error {
+// Bulk inserts multiple routes
+func (t *Tree) Bulk(routes map[string]*alaye.Route) []error {
+	var errs []error
+	for pattern, route := range routes {
+		if err := t.Insert(pattern, route); err != nil {
+			errs = append(errs, errors.Newf("pattern %q: %w", pattern, err))
+		}
+	}
+	return errs
+}
+
+// ClearCache clears all cached results
+func (t *Tree) ClearCache() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if pattern == def.SlashStar {
-		pattern = def.Slash
-	}
-
-	if err := t.validatePattern(pattern); err != nil {
-		return errors.Newf("invalid route pattern %q: %w", pattern, err)
-	}
-
-	pattern = cleanPattern(pattern)
-
-	t.clearCacheForPattern(pattern)
-
-	if t.isFastPath(pattern) {
-		t.fastPaths.Set(pattern, &Node{prefix: pattern, kind: def.KindLiteral, route: route})
-	}
-
-	return t.insertRecursive(t.root.Load(), pattern, route)
+	t.cache.Clear()
+	t.fastPaths.Clear()
 }
 
 // Find returns the best match for a path
@@ -115,40 +163,6 @@ func (t *Tree) Find(path string) Result {
 	return result
 }
 
-// ClearCache clears all cached results
-func (t *Tree) ClearCache() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.cache.Clear()
-	t.fastPaths.Clear()
-}
-
-// Stats returns tree statistics
-func (t *Tree) Stats() map[string]any {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-
-	stats := make(map[string]any)
-	root := t.root.Load()
-	stats["fast_paths"] = t.fastPaths.Len()
-	stats["cache_size"] = t.cache.Len()
-	stats["node_count"] = t.countNodes(root)
-	stats["route_count"] = t.countRoutes(root)
-	return stats
-}
-
-// Bulk inserts multiple routes
-func (t *Tree) Bulk(routes map[string]*alaye.Route) []error {
-	var errs []error
-	for pattern, route := range routes {
-		if err := t.Insert(pattern, route); err != nil {
-			errs = append(errs, errors.Newf("pattern %q: %w", pattern, err))
-		}
-	}
-	return errs
-}
-
 // GetPatterns returns all registered patterns
 func (t *Tree) GetPatterns() []string {
 	t.mu.RLock()
@@ -157,6 +171,30 @@ func (t *Tree) GetPatterns() []string {
 	var patterns []string
 	t.collectPatterns(t.root.Load(), def.Empty, &patterns)
 	return patterns
+}
+
+// Insert adds a pattern → route mapping
+func (t *Tree) Insert(pattern string, route *alaye.Route) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if pattern == def.SlashStar {
+		pattern = def.Slash
+	}
+
+	if err := t.validatePattern(pattern); err != nil {
+		return errors.Newf("invalid route pattern %q: %w", pattern, err)
+	}
+
+	pattern = cleanPattern(pattern)
+
+	t.clearCacheForPattern(pattern)
+
+	if t.isFastPath(pattern) {
+		t.fastPaths.Set(pattern, &Node{prefix: pattern, kind: def.KindLiteral, route: route})
+	}
+
+	return t.insertRecursive(t.root.Load(), pattern, route)
 }
 
 // Rebuild clears and rebuilds the tree
@@ -174,6 +212,165 @@ func (t *Tree) Rebuild(routes []alaye.Route) {
 		r := &routes[i]
 		_ = t.insertLocked(r.Path, r)
 	}
+}
+
+// Stats returns tree statistics
+func (t *Tree) Stats() map[string]any {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	stats := make(map[string]any)
+	root := t.root.Load()
+	stats["fast_paths"] = t.fastPaths.Len()
+	stats["cache_size"] = t.cache.Len()
+	stats["node_count"] = t.countNodes(root)
+	stats["route_count"] = t.countRoutes(root)
+	return stats
+}
+
+func (t *Tree) clearCacheForPattern(pattern string) {
+	t.fastPaths.Delete(pattern)
+	t.cache.Clear()
+}
+
+func (t *Tree) collectPatterns(n *Node, current string, patterns *[]string) {
+	if n.route != nil {
+		*patterns = append(*patterns, current)
+	}
+	for _, c := range n.children {
+		t.collectPatterns(c, current+c.prefix, patterns)
+	}
+}
+
+func (t *Tree) countNodes(n *Node) int {
+	count := 1
+	for _, c := range n.children {
+		count += t.countNodes(c)
+	}
+	return count
+}
+
+func (t *Tree) countRoutes(n *Node) int {
+	count := 0
+	if n.route != nil {
+		count++
+	}
+	for _, c := range n.children {
+		count += t.countRoutes(c)
+	}
+	return count
+}
+
+func (t *Tree) createNode(seg string, k def.Kind) (*Node, error) {
+	n := &Node{prefix: seg, kind: k}
+	switch k {
+	case def.KindRegex:
+		expr := strings.TrimPrefix(seg, def.Slash+def.RegexPrefix)
+		if expr == def.Empty {
+			return nil, errors.Newf("%w: %q", def.ErrEmptyRegexPatternSegment, seg)
+		}
+		expr = ensureAnchors(expr)
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return nil, errors.Newf("invalid regex %q: %w", expr, err)
+		}
+		n.re = re
+	case def.KindTemplate:
+		content := strings.TrimPrefix(seg, def.Slash+def.TemplateOpen)
+		content = strings.TrimSuffix(content, def.TemplateClose)
+		if content == def.Empty {
+			return nil, errors.Newf("%w in segment %q", def.ErrEmptyTemplateParam, seg)
+		}
+		parts := strings.SplitN(content, def.TemplateSep, 2)
+		n.paramKey = parts[0]
+		if n.paramKey == def.Empty {
+			return nil, errors.Newf("%w in template %q", def.ErrEmptyParamName, seg)
+		}
+		if len(parts) == 2 && parts[1] != def.Empty {
+			re, err := regexp.Compile(ensureAnchors(parts[1]))
+			if err != nil {
+				return nil, errors.Newf("invalid regex in template %q: %w", seg, err)
+			}
+			n.re = re
+		}
+	case def.KindCatchAll:
+		n.prefix = def.SlashStar
+		n.hasCatchAll = true
+	}
+	return n, nil
+}
+
+func (t *Tree) extractParamNames(pattern string) []string {
+	var names []string
+	start := -1
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case def.TemplateOpen[0]:
+			start = i + 1
+		case def.TemplateClose[0]:
+			if start != -1 {
+				param := pattern[start:i]
+				if idx := strings.Index(param, def.TemplateSep); idx >= 0 {
+					param = param[:idx]
+				}
+				if param != def.Empty {
+					names = append(names, param)
+				}
+				start = -1
+			}
+		}
+	}
+	return names
+}
+
+func (t *Tree) findWithBacktrack(node *Node, remaining string, params map[string]string) Result {
+	best := Result{Route: node.route, Params: params}
+	if remaining == def.Empty {
+		return best
+	}
+
+	for _, child := range node.children {
+		ok, consumed, captured := child.match(remaining)
+		if !ok {
+			continue
+		}
+
+		var nextParams map[string]string
+		if len(captured) > 0 {
+			if params == nil {
+				nextParams = captured
+			} else {
+				nextParams = make(map[string]string, len(params)+len(captured))
+				maps.Copy(nextParams, params)
+				maps.Copy(nextParams, captured)
+			}
+		} else {
+			nextParams = params
+		}
+
+		result := t.findWithBacktrack(child, remaining[consumed:], nextParams)
+		if result.Route != nil {
+			return result
+		}
+	}
+
+	if node.hasCatchAll {
+		for _, child := range node.children {
+			if child.kind == def.KindCatchAll && child.route != nil {
+				var out map[string]string
+				if params == nil {
+					out = map[string]string{def.TemplateWildcardKey: remaining}
+				} else {
+					out = make(map[string]string, len(params)+1)
+					maps.Copy(out, params)
+					out[def.TemplateWildcardKey] = remaining
+				}
+				return Result{Route: child.route, Params: out}
+			}
+		}
+	}
+
+	return best
 }
 
 // Internal Helpers
@@ -236,177 +433,10 @@ func (t *Tree) insertRecursive(parent *Node, path string, route *alaye.Route) er
 	return t.insertRecursive(child, rest, route)
 }
 
-func (t *Tree) findWithBacktrack(node *Node, remaining string, params map[string]string) Result {
-	best := Result{Route: node.route, Params: params}
-	if remaining == def.Empty {
-		return best
-	}
-
-	for _, child := range node.children {
-		ok, consumed, captured := child.match(remaining)
-		if !ok {
-			continue
-		}
-
-		var nextParams map[string]string
-		if len(captured) > 0 {
-			if params == nil {
-				nextParams = captured
-			} else {
-				nextParams = make(map[string]string, len(params)+len(captured))
-				maps.Copy(nextParams, params)
-				maps.Copy(nextParams, captured)
-			}
-		} else {
-			nextParams = params
-		}
-
-		result := t.findWithBacktrack(child, remaining[consumed:], nextParams)
-		if result.Route != nil {
-			return result
-		}
-	}
-
-	if node.hasCatchAll {
-		for _, child := range node.children {
-			if child.kind == def.KindCatchAll && child.route != nil {
-				var out map[string]string
-				if params == nil {
-					out = map[string]string{def.TemplateWildcardKey: remaining}
-				} else {
-					out = make(map[string]string, len(params)+1)
-					maps.Copy(out, params)
-					out[def.TemplateWildcardKey] = remaining
-				}
-				return Result{Route: child.route, Params: out}
-			}
-		}
-	}
-
-	return best
-}
-
-func (t *Tree) clearCacheForPattern(pattern string) {
-	t.fastPaths.Delete(pattern)
-	t.cache.Clear()
-}
-
-func (t *Tree) createNode(seg string, k def.Kind) (*Node, error) {
-	n := &Node{prefix: seg, kind: k}
-	switch k {
-	case def.KindRegex:
-		expr := strings.TrimPrefix(seg, def.Slash+def.RegexPrefix)
-		if expr == def.Empty {
-			return nil, errors.Newf("%w: %q", def.ErrEmptyRegexPatternSegment, seg)
-		}
-		expr = ensureAnchors(expr)
-		re, err := regexp.Compile(expr)
-		if err != nil {
-			return nil, errors.Newf("invalid regex %q: %w", expr, err)
-		}
-		n.re = re
-	case def.KindTemplate:
-		content := strings.TrimPrefix(seg, def.Slash+def.TemplateOpen)
-		content = strings.TrimSuffix(content, def.TemplateClose)
-		if content == def.Empty {
-			return nil, errors.Newf("%w in segment %q", def.ErrEmptyTemplateParam, seg)
-		}
-		parts := strings.SplitN(content, def.TemplateSep, 2)
-		n.paramKey = parts[0]
-		if n.paramKey == def.Empty {
-			return nil, errors.Newf("%w in template %q", def.ErrEmptyParamName, seg)
-		}
-		if len(parts) == 2 && parts[1] != def.Empty {
-			re, err := regexp.Compile(ensureAnchors(parts[1]))
-			if err != nil {
-				return nil, errors.Newf("invalid regex in template %q: %w", seg, err)
-			}
-			n.re = re
-		}
-	case def.KindCatchAll:
-		n.prefix = def.SlashStar
-		n.hasCatchAll = true
-	}
-	return n, nil
-}
-
-func (n *Node) match(path string) (bool, int, map[string]string) {
-	if path == def.Empty || path[0] != def.SlashByte {
-		return false, 0, nil
-	}
-
-	switch n.kind {
-	case def.KindLiteral:
-		if !strings.HasPrefix(path, n.prefix) {
-			return false, 0, nil
-		}
-		consumed := len(n.prefix)
-		if len(path) == consumed || path[consumed] == def.SlashByte {
-			return true, consumed, nil
-		}
-		return false, 0, nil
-	case def.KindTemplate, def.KindRegex:
-		end := len(path)
-		if idx := strings.IndexByte(path[1:], def.SlashByte); idx >= 0 {
-			end = 1 + idx
-		}
-		value := path[1:end]
-		if value == def.Empty {
-			return false, 0, nil
-		}
-		if n.re != nil && !n.re.MatchString(value) {
-			return false, 0, nil
-		}
-		consumed := end
-		if n.kind == def.KindTemplate {
-			return true, consumed, map[string]string{n.paramKey: value}
-		}
-		return true, consumed, nil
-	case def.KindCatchAll:
-		rest := path
-		if strings.HasPrefix(rest, def.Slash) {
-			rest = rest[1:]
-		}
-		return true, len(path), map[string]string{def.TemplateWildcardKey: rest}
-	}
-	return false, 0, nil
-}
-
-func (n *Node) findChild(seg string, k def.Kind) *Node {
-	for _, c := range n.children {
-		if c.kind == k && c.prefix == seg {
-			return c
-		}
-	}
-	return nil
-}
-
-func (t *Tree) countNodes(n *Node) int {
-	count := 1
-	for _, c := range n.children {
-		count += t.countNodes(c)
-	}
-	return count
-}
-
-func (t *Tree) countRoutes(n *Node) int {
-	count := 0
-	if n.route != nil {
-		count++
-	}
-	for _, c := range n.children {
-		count += t.countRoutes(c)
-	}
-	return count
-}
-
-func (t *Tree) collectPatterns(n *Node, current string, patterns *[]string) {
-	if n.route != nil {
-		*patterns = append(*patterns, current)
-	}
-	for _, c := range n.children {
-		t.collectPatterns(c, current+c.prefix, patterns)
-	}
+func (t *Tree) isFastPath(pattern string) bool {
+	return !strings.Contains(pattern, def.TemplateOpen) &&
+		!strings.Contains(pattern, def.RegexPrefix) &&
+		!strings.Contains(pattern, def.Star)
 }
 
 func (t *Tree) parseSegment(path string) (seg, rest string, k def.Kind, err error) {
@@ -436,19 +466,6 @@ func (t *Tree) parseSegment(path string) (seg, rest string, k def.Kind, err erro
 	return
 }
 
-func (t *Tree) validatePattern(pattern string) error {
-	if pattern == def.Empty {
-		return def.ErrEmptyPattern
-	}
-	if strings.Count(pattern, def.SlashStar) > 1 {
-		return def.ErrMultipleCatchAllsMsg
-	}
-	if strings.Contains(pattern, def.SlashStar) && !strings.HasSuffix(pattern, def.SlashStar) {
-		return def.ErrCatchAllNotAtEndMsg
-	}
-	return t.validateParamNames(pattern)
-}
-
 func (t *Tree) validateParamNames(pattern string) error {
 	seen := make(map[string]bool)
 	for _, name := range t.extractParamNames(pattern) {
@@ -463,33 +480,17 @@ func (t *Tree) validateParamNames(pattern string) error {
 	return nil
 }
 
-func (t *Tree) extractParamNames(pattern string) []string {
-	var names []string
-	start := -1
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case def.TemplateOpen[0]:
-			start = i + 1
-		case def.TemplateClose[0]:
-			if start != -1 {
-				param := pattern[start:i]
-				if idx := strings.Index(param, def.TemplateSep); idx >= 0 {
-					param = param[:idx]
-				}
-				if param != def.Empty {
-					names = append(names, param)
-				}
-				start = -1
-			}
-		}
+func (t *Tree) validatePattern(pattern string) error {
+	if pattern == def.Empty {
+		return def.ErrEmptyPattern
 	}
-	return names
-}
-
-func (t *Tree) isFastPath(pattern string) bool {
-	return !strings.Contains(pattern, def.TemplateOpen) &&
-		!strings.Contains(pattern, def.RegexPrefix) &&
-		!strings.Contains(pattern, def.Star)
+	if strings.Count(pattern, def.SlashStar) > 1 {
+		return def.ErrMultipleCatchAllsMsg
+	}
+	if strings.Contains(pattern, def.SlashStar) && !strings.HasSuffix(pattern, def.SlashStar) {
+		return def.ErrCatchAllNotAtEndMsg
+	}
+	return t.validateParamNames(pattern)
 }
 
 func cleanPattern(p string) string {
@@ -501,6 +502,16 @@ func cleanPattern(p string) string {
 		p = def.Slash + p
 	}
 	return p
+}
+
+func ensureAnchors(expr string) string {
+	if !strings.HasPrefix(expr, "^") {
+		expr = "^" + expr
+	}
+	if !strings.HasSuffix(expr, "$") {
+		expr += "$"
+	}
+	return expr
 }
 
 func scoreKind(k def.Kind) int {
@@ -516,14 +527,4 @@ func scoreKind(k def.Kind) int {
 	default:
 		return 0
 	}
-}
-
-func ensureAnchors(expr string) string {
-	if !strings.HasPrefix(expr, "^") {
-		expr = "^" + expr
-	}
-	if !strings.HasSuffix(expr, "$") {
-		expr += "$"
-	}
-	return expr
 }

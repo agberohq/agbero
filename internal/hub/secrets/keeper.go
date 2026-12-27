@@ -7,13 +7,14 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/keeper"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/prompter"
 	"github.com/olekukonko/zero"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 const maxPassphraseFileBytes = 4 << 10
@@ -32,6 +33,21 @@ type Config struct {
 	DisableAutoLock bool
 }
 
+// MustOpen opens the keeper and returns an error if the store is still locked
+// after all unlock attempts.  Useful for non-interactive server startup paths
+// that require a fully unlocked store before proceeding.
+func MustOpen(kfg Config) (*keeper.Keeper, error) {
+	store, err := Open(kfg)
+	if err != nil {
+		return nil, err
+	}
+	if store.IsLocked() {
+		store.Close()
+		return nil, fmt.Errorf("keeper is locked. Set AGBERO_KEEPER_PASSPHRASE (or the deprecated AGBERO_PASSPHRASE), configure keeper.passphrase_file, or set keeper.passphrase in agbero.hcl")
+	}
+	return store, nil
+}
+
 // Open opens or creates the Keeper store according to kfg.
 // It attempts passphrase resolution in the following order:
 // systemd CREDENTIALS_DIRECTORY/keeper_passphrase
@@ -46,8 +62,8 @@ type Config struct {
 // and decide whether to fail fast (server) or proceed (library embed).
 func Open(kfg Config) (*keeper.Keeper, error) {
 	var (
-		store *keeper.Keeper
 		err   error
+		store *keeper.Keeper
 	)
 
 	if kfg.Logger == nil {
@@ -170,56 +186,13 @@ func Open(kfg Config) (*keeper.Keeper, error) {
 	return store, nil
 }
 
-// MustOpen opens the keeper and returns an error if the store is still locked
-// after all unlock attempts.  Useful for non-interactive server startup paths
-// that require a fully unlocked store before proceeding.
-func MustOpen(kfg Config) (*keeper.Keeper, error) {
-	store, err := Open(kfg)
-	if err != nil {
-		return nil, err
-	}
-	if store.IsLocked() {
-		store.Close()
-		return nil, fmt.Errorf("keeper is locked. Set AGBERO_KEEPER_PASSPHRASE (or the deprecated AGBERO_PASSPHRASE), configure keeper.passphrase_file, or set keeper.passphrase in agbero.hcl")
-	}
-	return store, nil
-}
-
-func resolvePassphrase(cfg *alaye.Keeper) string {
-	p, _ := resolvePassphraseChecked(cfg)
-	return p
-}
-
-// resolvePassphraseChecked resolves the passphrase and reports hard failures
-// (unreadable or insecure passphrase_file) instead of silently falling back.
-func resolvePassphraseChecked(cfg *alaye.Keeper) (string, error) {
-	// systemd credentials are deliberately preferred for services. Both
-	// LoadCredential and LoadCredentialEncrypted expose the same decrypted
-	// file here; use Encrypted in production so the source is not plaintext.
-	if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
-		for _, name := range []string{"keeper_passphrase", "keeper-passphrase"} {
-			if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
-				if pass := strings.TrimRight(string(data), "\r\n"); pass != "" {
-					return pass, nil
-				}
-			}
-		}
-	}
-	if cfg != nil {
-		if p := cfg.Passphrase.String(); p != "" {
-			return p, nil
-		}
-		if cfg.PassphraseFile != "" {
-			return readPassphraseFile(cfg.PassphraseFile)
-		}
-	}
-	if p := os.Getenv("AGBERO_KEEPER_PASSPHRASE"); p != "" {
-		return p, nil
-	}
-	if p := os.Getenv("AGBERO_PASSPHRASE"); p != "" {
-		return p, nil
-	}
-	return "", nil
+// PassphraseAvailable reports whether a real passphrase is available after
+// fully resolving any secret references (e.g. "env.AGBERO_KEEPER_PASSPHRASE")
+// or a passphrase file. Use this instead of checking the raw config string,
+// which is non-empty even when the referenced env var is unset.
+func PassphraseAvailable(cfg *alaye.Keeper) bool {
+	p, err := resolvePassphraseChecked(cfg)
+	return err == nil && p != ""
 }
 
 // readPassphraseFile reads a service passphrase file. It rejects symlinks,
@@ -264,11 +237,39 @@ func readPassphraseFile(path string) (string, error) {
 	return pass, nil
 }
 
-// PassphraseAvailable reports whether a real passphrase is available after
-// fully resolving any secret references (e.g. "env.AGBERO_KEEPER_PASSPHRASE")
-// or a passphrase file. Use this instead of checking the raw config string,
-// which is non-empty even when the referenced env var is unset.
-func PassphraseAvailable(cfg *alaye.Keeper) bool {
-	p, err := resolvePassphraseChecked(cfg)
-	return err == nil && p != ""
+func resolvePassphrase(cfg *alaye.Keeper) string {
+	p, _ := resolvePassphraseChecked(cfg)
+	return p
+}
+
+// resolvePassphraseChecked resolves the passphrase and reports hard failures
+// (unreadable or insecure passphrase_file) instead of silently falling back.
+func resolvePassphraseChecked(cfg *alaye.Keeper) (string, error) {
+	// systemd credentials are deliberately preferred for services. Both
+	// LoadCredential and LoadCredentialEncrypted expose the same decrypted
+	// file here; use Encrypted in production so the source is not plaintext.
+	if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
+		for _, name := range []string{"keeper_passphrase", "keeper-passphrase"} {
+			if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+				if pass := strings.TrimRight(string(data), "\r\n"); pass != "" {
+					return pass, nil
+				}
+			}
+		}
+	}
+	if cfg != nil {
+		if p := cfg.Passphrase.String(); p != "" {
+			return p, nil
+		}
+		if cfg.PassphraseFile != "" {
+			return readPassphraseFile(cfg.PassphraseFile)
+		}
+	}
+	if p := os.Getenv("AGBERO_KEEPER_PASSPHRASE"); p != "" {
+		return p, nil
+	}
+	if p := os.Getenv("AGBERO_PASSPHRASE"); p != "" {
+		return p, nil
+	}
+	return "", nil
 }

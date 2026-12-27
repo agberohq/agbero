@@ -2,6 +2,10 @@ package xudp
 
 import "strings"
 
+// matcherRegistry maps matcher name → Matcher.
+// Populated at init time by each protocol file (dns.go, webrtc.go, sip.go).
+var matcherRegistry = map[string]Matcher{}
+
 // Matcher inspects the first datagram received from a new client and
 // returns a stable routing key that is used to pin the session to a
 // specific backend.
@@ -19,14 +23,6 @@ type Matcher interface {
 	Name() string
 }
 
-// matcherRegistry maps matcher name → Matcher.
-// Populated at init time by each protocol file (dns.go, webrtc.go, sip.go).
-var matcherRegistry = map[string]Matcher{}
-
-func registerMatcher(m Matcher) {
-	matcherRegistry[strings.ToLower(m.Name())] = m
-}
-
 // lookupMatcher returns the Matcher for the given name, or nil if
 // the name is empty or unknown (falls back to src:port keying).
 func lookupMatcher(name string) Matcher {
@@ -34,4 +30,8 @@ func lookupMatcher(name string) Matcher {
 		return nil
 	}
 	return matcherRegistry[strings.ToLower(name)]
+}
+
+func registerMatcher(m Matcher) {
+	matcherRegistry[strings.ToLower(m.Name())] = m
 }

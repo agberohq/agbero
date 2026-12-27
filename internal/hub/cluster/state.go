@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-redis/redis/v8"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/woos"
-	"github.com/go-redis/redis/v8"
 )
+
+// compile-time assertion that RedisSharedState satisfies woos.SharedState
+var _ woos.SharedState = (*RedisSharedState)(nil)
 
 // RedisSharedState implements woos.SharedState using Redis as the distributed backend.
 // Provides atomic counters and token bucket rate limiting across cluster nodes.
@@ -62,22 +66,6 @@ func NewRedisSharedState(cfg *alaye.RedisState) (*RedisSharedState, error) {
 		client: client,
 		prefix: prefix,
 	}, nil
-}
-
-// Increment tracks hits against a key and resets when the TTL window expires.
-// Atomically increases the counter and applies expiration via a Lua pipeline.
-func (r *RedisSharedState) Increment(ctx context.Context, key string, window time.Duration) (int64, error) {
-	fullKey := r.prefix + key
-
-	script := `
-	local current = redis.call("INCR", KEYS[1])
-	if current == 1 then
-		redis.call("PEXPIRE", KEYS[1], ARGV[1])
-	end
-	return current
-	`
-	res, err := r.client.Eval(ctx, script, []string{fullKey}, window.Milliseconds()).Int64()
-	return res, err
 }
 
 // AllowRateLimit acts as a distributed token bucket evaluation over Redis.
@@ -137,5 +125,18 @@ func (r *RedisSharedState) Close() error {
 	return r.client.Close()
 }
 
-// compile-time assertion that RedisSharedState satisfies woos.SharedState
-var _ woos.SharedState = (*RedisSharedState)(nil)
+// Increment tracks hits against a key and resets when the TTL window expires.
+// Atomically increases the counter and applies expiration via a Lua pipeline.
+func (r *RedisSharedState) Increment(ctx context.Context, key string, window time.Duration) (int64, error) {
+	fullKey := r.prefix + key
+
+	script := `
+	local current = redis.call("INCR", KEYS[1])
+	if current == 1 then
+		redis.call("PEXPIRE", KEYS[1], ARGV[1])
+	end
+	return current
+	`
+	res, err := r.client.Eval(ctx, script, []string{fullKey}, window.Milliseconds()).Int64()
+	return res, err
+}

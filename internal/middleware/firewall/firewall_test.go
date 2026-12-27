@@ -9,11 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
-	"github.com/olekukonko/ll"
 )
 
 var mockHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,95 +42,6 @@ func createTestEngine(t *testing.T, cfg *alaye.Firewall) *Engine {
 		t.Fatal(err)
 	}
 	return e
-}
-
-func TestStaticRules(t *testing.T) {
-	cfg := &alaye.Firewall{
-		Status: expect.Active,
-		Rules: []alaye.Rule{
-			{
-				Name: "whitelist_admin",
-				Type: "whitelist",
-				Match: alaye.Match{
-					Enabled: expect.Active,
-					IP:      []string{"10.0.0.5"},
-				},
-			},
-			{
-				Name: "blacklist_bot",
-				Type: "static",
-				Match: alaye.Match{
-					Enabled: expect.Active,
-					IP:      []string{"1.2.3.4", "5.0.0.0/8"},
-				},
-			},
-		},
-	}
-	e := createTestEngine(t, cfg)
-	defer e.Close()
-	h := e.Handler(mockHandler, nil)
-	tests := []struct {
-		ip   string
-		code int
-	}{
-		{"10.0.0.5", 200},
-		{"1.2.3.4", 403},
-		{"5.1.2.3", 403},
-		{"192.168.1.1", 200},
-	}
-	for _, tc := range tests {
-		req := httptest.NewRequest("GET", "/", nil)
-		req.RemoteAddr = tc.ip + ":1234"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != tc.code {
-			t.Errorf("IP %s: expected %d, got %d", tc.ip, tc.code, rec.Code)
-		}
-	}
-}
-
-func TestDynamicRules_Logic(t *testing.T) {
-	cfg := &alaye.Firewall{
-		Status: expect.Active,
-		Rules: []alaye.Rule{
-			{
-				Name: "bad_req",
-				Type: "dynamic",
-				Match: alaye.Match{
-					Enabled: expect.Active,
-					Any: []alaye.Condition{
-						{Enabled: expect.Active, Location: "header", Key: "X-Test", Value: "BlockMe"},
-						{Enabled: expect.Active, Location: "query", Key: "evil", Value: "true"},
-					},
-				},
-			},
-		},
-	}
-	e := createTestEngine(t, cfg)
-	defer e.Close()
-	h := e.Handler(mockHandler, nil)
-	req := httptest.NewRequest("GET", "/", nil)
-	req.RemoteAddr = "1.2.3.1:123"
-	req.Header.Set("X-Test", "BlockMe")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 403 {
-		t.Errorf("Any: Header match failed. Got %d", rec.Code)
-	}
-	req = httptest.NewRequest("GET", "/?evil=true", nil)
-	req.RemoteAddr = "1.2.3.2:123"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 403 {
-		t.Errorf("Any: Query match failed. Got %d", rec.Code)
-	}
-	req = httptest.NewRequest("GET", "/", nil)
-	req.RemoteAddr = "1.2.3.3:123"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Errorf("Any: NotActive positive. Got %d", rec.Code)
-	}
 }
 
 func TestBodyInspection(t *testing.T) {
@@ -183,21 +95,104 @@ func TestBodyInspection(t *testing.T) {
 	}
 }
 
-func TestThresholds(t *testing.T) {
+func TestConditions_Table(t *testing.T) {
+	tests := []struct {
+		name      string
+		cond      alaye.Condition
+		reqURL    string
+		reqHeader map[string]string
+		reqMethod string
+		want      bool
+	}{
+		{
+			name:   "Prefix Match",
+			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "prefix", Value: "/api"},
+			reqURL: "/api/v1/users",
+			want:   true,
+		},
+		{
+			name:   "Suffix Match",
+			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "suffix", Value: ".php"},
+			reqURL: "/index.php",
+			want:   true,
+		},
+		{
+			name:   "Contains Match",
+			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "contains", Value: "admin"},
+			reqURL: "/v1/admin/login",
+			want:   true,
+		},
+		{
+			name:      "Header Missing (True)",
+			cond:      alaye.Condition{Enabled: expect.Active, Location: "header", Key: "X-Auth", Operator: "missing"},
+			reqURL:    "/",
+			reqHeader: map[string]string{},
+			want:      true,
+		},
+		{
+			name:      "Header Missing (NotActive)",
+			cond:      alaye.Condition{Enabled: expect.Active, Location: "header", Key: "X-Auth", Operator: "missing"},
+			reqURL:    "/",
+			reqHeader: map[string]string{"X-Auth": "123"},
+			want:      false,
+		},
+		{
+			name:      "Method Exact",
+			cond:      alaye.Condition{Enabled: expect.Active, Location: "method", Value: "POST"},
+			reqURL:    "/",
+			reqMethod: "POST",
+			want:      true,
+		},
+		{
+			name:      "Method IgnoreCase",
+			cond:      alaye.Condition{Enabled: expect.Active, Location: "method", Value: "post", IgnoreCase: true},
+			reqURL:    "/",
+			reqMethod: "POST",
+			want:      true,
+		},
+		{
+			name:   "Negate Match",
+			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Value: "/safe", Negate: true},
+			reqURL: "/safe",
+			want:   false,
+		},
+	}
+	cfg := &alaye.Firewall{Status: expect.Active}
+	e := createTestEngine(t, cfg)
+	defer e.Close()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.reqMethod, tc.reqURL, nil)
+			if tc.reqMethod == "" {
+				req.Method = "GET"
+			}
+			for k, v := range tc.reqHeader {
+				req.Header.Set(k, v)
+			}
+			insp := &Inspector{
+				Req: req,
+				IP:  "1.2.3.4",
+			}
+			got := e.checkCondition(tc.cond, insp)
+			if got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDynamicRules_Logic(t *testing.T) {
 	cfg := &alaye.Firewall{
 		Status: expect.Active,
 		Rules: []alaye.Rule{
 			{
-				Name: "rate_limit",
+				Name: "bad_req",
 				Type: "dynamic",
 				Match: alaye.Match{
 					Enabled: expect.Active,
-					Any:     []alaye.Condition{{Enabled: expect.Active, Location: "path", Operator: "prefix", Value: "/"}},
-					Threshold: &alaye.Threshold{
-						Enabled: expect.Active,
-						Count:   3,
-						Window:  expect.Duration(1 * time.Minute),
-						TrackBy: "ip",
+					Any: []alaye.Condition{
+						{Enabled: expect.Active, Location: "header", Key: "X-Test", Value: "BlockMe"},
+						{Enabled: expect.Active, Location: "query", Key: "evil", Value: "true"},
 					},
 				},
 			},
@@ -206,28 +201,27 @@ func TestThresholds(t *testing.T) {
 	e := createTestEngine(t, cfg)
 	defer e.Close()
 	h := e.Handler(mockHandler, nil)
-	ip := "1.2.3.4"
-	req := httptest.NewRequest("GET", "/login", nil)
-	req.RemoteAddr = ip + ":555"
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "1.2.3.1:123"
+	req.Header.Set("X-Test", "BlockMe")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("Req 1 blocked: %d", rec.Code)
+	if rec.Code != 403 {
+		t.Errorf("Any: Header match failed. Got %d", rec.Code)
 	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("Req 2 blocked: %d", rec.Code)
-	}
+	req = httptest.NewRequest("GET", "/?evil=true", nil)
+	req.RemoteAddr = "1.2.3.2:123"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 403 {
-		t.Fatalf("Req 3 not blocked (Threshold failed): %d", rec.Code)
+		t.Errorf("Any: Query match failed. Got %d", rec.Code)
 	}
+	req = httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "1.2.3.3:123"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 403 {
-		t.Fatalf("Req 4 not blocked (Persistence failed): %d", rec.Code)
+	if rec.Code != 200 {
+		t.Errorf("Any: NotActive positive. Got %d", rec.Code)
 	}
 }
 
@@ -327,88 +321,95 @@ func TestRouteOverrides(t *testing.T) {
 	}
 }
 
-func TestConditions_Table(t *testing.T) {
-	tests := []struct {
-		name      string
-		cond      alaye.Condition
-		reqURL    string
-		reqHeader map[string]string
-		reqMethod string
-		want      bool
-	}{
-		{
-			name:   "Prefix Match",
-			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "prefix", Value: "/api"},
-			reqURL: "/api/v1/users",
-			want:   true,
-		},
-		{
-			name:   "Suffix Match",
-			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "suffix", Value: ".php"},
-			reqURL: "/index.php",
-			want:   true,
-		},
-		{
-			name:   "Contains Match",
-			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Operator: "contains", Value: "admin"},
-			reqURL: "/v1/admin/login",
-			want:   true,
-		},
-		{
-			name:      "Header Missing (True)",
-			cond:      alaye.Condition{Enabled: expect.Active, Location: "header", Key: "X-Auth", Operator: "missing"},
-			reqURL:    "/",
-			reqHeader: map[string]string{},
-			want:      true,
-		},
-		{
-			name:      "Header Missing (NotActive)",
-			cond:      alaye.Condition{Enabled: expect.Active, Location: "header", Key: "X-Auth", Operator: "missing"},
-			reqURL:    "/",
-			reqHeader: map[string]string{"X-Auth": "123"},
-			want:      false,
-		},
-		{
-			name:      "Method Exact",
-			cond:      alaye.Condition{Enabled: expect.Active, Location: "method", Value: "POST"},
-			reqURL:    "/",
-			reqMethod: "POST",
-			want:      true,
-		},
-		{
-			name:      "Method IgnoreCase",
-			cond:      alaye.Condition{Enabled: expect.Active, Location: "method", Value: "post", IgnoreCase: true},
-			reqURL:    "/",
-			reqMethod: "POST",
-			want:      true,
-		},
-		{
-			name:   "Negate Match",
-			cond:   alaye.Condition{Enabled: expect.Active, Location: "path", Value: "/safe", Negate: true},
-			reqURL: "/safe",
-			want:   false,
+func TestStaticRules(t *testing.T) {
+	cfg := &alaye.Firewall{
+		Status: expect.Active,
+		Rules: []alaye.Rule{
+			{
+				Name: "whitelist_admin",
+				Type: "whitelist",
+				Match: alaye.Match{
+					Enabled: expect.Active,
+					IP:      []string{"10.0.0.5"},
+				},
+			},
+			{
+				Name: "blacklist_bot",
+				Type: "static",
+				Match: alaye.Match{
+					Enabled: expect.Active,
+					IP:      []string{"1.2.3.4", "5.0.0.0/8"},
+				},
+			},
 		},
 	}
-	cfg := &alaye.Firewall{Status: expect.Active}
 	e := createTestEngine(t, cfg)
 	defer e.Close()
+	h := e.Handler(mockHandler, nil)
+	tests := []struct {
+		ip   string
+		code int
+	}{
+		{"10.0.0.5", 200},
+		{"1.2.3.4", 403},
+		{"5.1.2.3", 403},
+		{"192.168.1.1", 200},
+	}
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(tc.reqMethod, tc.reqURL, nil)
-			if tc.reqMethod == "" {
-				req.Method = "GET"
-			}
-			for k, v := range tc.reqHeader {
-				req.Header.Set(k, v)
-			}
-			insp := &Inspector{
-				Req: req,
-				IP:  "1.2.3.4",
-			}
-			got := e.checkCondition(tc.cond, insp)
-			if got != tc.want {
-				t.Errorf("got %v, want %v", got, tc.want)
-			}
-		})
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = tc.ip + ":1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.code {
+			t.Errorf("IP %s: expected %d, got %d", tc.ip, tc.code, rec.Code)
+		}
+	}
+}
+
+func TestThresholds(t *testing.T) {
+	cfg := &alaye.Firewall{
+		Status: expect.Active,
+		Rules: []alaye.Rule{
+			{
+				Name: "rate_limit",
+				Type: "dynamic",
+				Match: alaye.Match{
+					Enabled: expect.Active,
+					Any:     []alaye.Condition{{Enabled: expect.Active, Location: "path", Operator: "prefix", Value: "/"}},
+					Threshold: &alaye.Threshold{
+						Enabled: expect.Active,
+						Count:   3,
+						Window:  expect.Duration(1 * time.Minute),
+						TrackBy: "ip",
+					},
+				},
+			},
+		},
+	}
+	e := createTestEngine(t, cfg)
+	defer e.Close()
+	h := e.Handler(mockHandler, nil)
+	ip := "1.2.3.4"
+	req := httptest.NewRequest("GET", "/login", nil)
+	req.RemoteAddr = ip + ":555"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("Req 1 blocked: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("Req 2 blocked: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("Req 3 not blocked (Threshold failed): %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("Req 4 not blocked (Persistence failed): %d", rec.Code)
 	}
 }

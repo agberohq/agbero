@@ -8,7 +8,6 @@ import (
 	"io"
 
 	"github.com/olekukonko/errors"
-
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -56,17 +55,6 @@ func NewCipherFromKey(key []byte) (*Cipher, error) {
 	return &Cipher{aead: aead}, nil
 }
 
-func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
-	if c == nil || c.aead == nil {
-		return nil, errors.New("cipher not initialized")
-	}
-	nonce := make([]byte, c.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	return c.aead.Seal(nonce, nonce, plaintext, nil), nil
-}
-
 func (c *Cipher) Decrypt(ciphertext []byte) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, errors.New("cipher not initialized")
@@ -82,4 +70,15 @@ func (c *Cipher) Decrypt(ciphertext []byte) ([]byte, error) {
 		return nil, ErrDecrypt
 	}
 	return plaintext, nil
+}
+
+func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
+	if c == nil || c.aead == nil {
+		return nil, errors.New("cipher not initialized")
+	}
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	return c.aead.Seal(nonce, nonce, plaintext, nil), nil
 }

@@ -3,24 +3,16 @@ package helper
 import (
 	"time"
 
+	keeperlib "github.com/agberohq/keeper"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/agbero/internal/pkg/ui"
-	keeperlib "github.com/agberohq/keeper"
 )
 
 type Secret struct {
 	p *Helper
-}
-
-// requireStore returns the injected keeper or fatals. Mirrors the pattern
-// used by the Keeper helper — all methods that need auth call this first.
-func (s *Secret) requireStore() *keeperlib.Keeper {
-	if s.p.Store == nil {
-		s.p.UI().Abort("keeper is not available — run 'agbero init' first or check AGBERO_KEEPER_PASSPHRASE / keeper.passphrase_file")
-	}
-	return s.p.Store
 }
 
 // Cluster generates a random AES-256 gossip secret key and prints it with
@@ -37,6 +29,30 @@ func (s *Secret) Cluster() {
 	u.Render(func() {
 		u.SecretBox("Cluster key", "b64."+key)
 		u.InfoLine(`add to agbero.hcl:  gossip { secret_key = "b64.` + key + `" }`)
+	})
+}
+
+// Hash bcrypt-hashes a password and prints the result.
+func (s *Secret) Hash(password string) {
+	if password == "" {
+		u := ui.New()
+		result, err := u.PasswordConfirm("Password to hash")
+		if err != nil {
+			s.p.UI().Abort("password required: ", err)
+		}
+		password = string(result.Bytes())
+		defer result.Zero()
+	}
+
+	pw := security.NewPassword()
+	hash, err := pw.Hash(password)
+	if err != nil {
+		s.p.UI().Abort(err)
+	}
+
+	u := ui.New()
+	u.Render(func() {
+		u.SecretBox("Bcrypt hash", hash)
 	})
 }
 
@@ -69,6 +85,25 @@ func (s *Secret) KeyInit(_ string) {
 	u.Render(func() {
 		u.SuccessLine("internal auth key stored in keeper at vault://key/internal")
 		u.InfoLine("managed by keeper — no file path needed in agbero.hcl")
+	})
+}
+
+// Password generates a random password, hashes it, and prints both.
+func (s *Secret) Password(length int) {
+	if length <= 0 {
+		length = def.DefaultPasswordLength
+	}
+
+	pw := security.NewPassword()
+	password, hash, err := pw.Make(length)
+	if err != nil {
+		s.p.UI().Abort("failed to generate password: ", err)
+	}
+
+	u := ui.New()
+	u.Render(func() {
+		u.SecretBox("Generated password", password)
+		u.SecretBox("Bcrypt hash", hash)
 	})
 }
 
@@ -119,45 +154,11 @@ func (s *Secret) Token(_ string, svcName string, ttl time.Duration) {
 	})
 }
 
-// Hash bcrypt-hashes a password and prints the result.
-func (s *Secret) Hash(password string) {
-	if password == "" {
-		u := ui.New()
-		result, err := u.PasswordConfirm("Password to hash")
-		if err != nil {
-			s.p.UI().Abort("password required: ", err)
-		}
-		password = string(result.Bytes())
-		defer result.Zero()
+// requireStore returns the injected keeper or fatals. Mirrors the pattern
+// used by the Keeper helper — all methods that need auth call this first.
+func (s *Secret) requireStore() *keeperlib.Keeper {
+	if s.p.Store == nil {
+		s.p.UI().Abort("keeper is not available — run 'agbero init' first or check AGBERO_KEEPER_PASSPHRASE / keeper.passphrase_file")
 	}
-
-	pw := security.NewPassword()
-	hash, err := pw.Hash(password)
-	if err != nil {
-		s.p.UI().Abort(err)
-	}
-
-	u := ui.New()
-	u.Render(func() {
-		u.SecretBox("Bcrypt hash", hash)
-	})
-}
-
-// Password generates a random password, hashes it, and prints both.
-func (s *Secret) Password(length int) {
-	if length <= 0 {
-		length = def.DefaultPasswordLength
-	}
-
-	pw := security.NewPassword()
-	password, hash, err := pw.Make(length)
-	if err != nil {
-		s.p.UI().Abort("failed to generate password: ", err)
-	}
-
-	u := ui.New()
-	u.Render(func() {
-		u.SecretBox("Generated password", password)
-		u.SecretBox("Bcrypt hash", hash)
-	})
+	return s.p.Store
 }

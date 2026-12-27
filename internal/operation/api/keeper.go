@@ -9,33 +9,18 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/agberohq/keeper"
+	"github.com/go-chi/chi/v5"
 	"github.com/olekukonko/errors"
+	"github.com/olekukonko/ll"
+	"github.com/olekukonko/zero"
 
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/secrets"
-	"github.com/agberohq/keeper"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
-	"github.com/olekukonko/zero"
 )
 
-// KeeperHandler registers all keeper API endpoints under /keeper.
-// POST /keeper/unlock and GET /keeper/status are public — no auth required.
-// All other routes must be protected by the caller's auth middleware.
-func KeeperHandler(s *Shared, r chi.Router) {
-	k := NewKeeper(s)
-
-	r.Route("/keeper", func(r chi.Router) {
-		r.Post("/unlock", k.unlock)
-		r.Get("/status", k.status)
-
-		r.Group(func(r chi.Router) {
-			r.Get("/secrets", k.list)
-			r.Post("/secrets", k.set)
-			r.Delete("/secrets/*", k.delete)
-			r.Get("/secrets/*", k.get)
-		})
-	})
+type clusterBroadcaster interface {
+	BroadcastSecret(key string, plaintext []byte) error
 }
 
 type setRequest struct {
@@ -71,19 +56,6 @@ func (r *setRequest) Validate() error {
 	return nil
 }
 
-// isReserved returns true for keys that must not be accessible through the
-// user-facing secrets API:
-//
-// IsInternal() — namespace "internal" or "internal/*"
-// vault:// scheme — agbero-managed keys (admin users, JWT secret, PPK …)
-func isReserved(s *expect.Secret) bool {
-	return s.IsInternal() || s.Scheme == expect.SchemeVault
-}
-
-type clusterBroadcaster interface {
-	BroadcastSecret(key string, plaintext []byte) error
-}
-
 type Keeper struct {
 	store   *keeper.Keeper
 	cluster clusterBroadcaster
@@ -106,60 +78,128 @@ func NewKeeper(cfg *Shared) *Keeper {
 	return k
 }
 
-func (k *Keeper) unlock(w http.ResponseWriter, r *http.Request) {
-	if !loopbackRequest(r) || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
-		k.errorResponse(w, http.StatusForbidden, "keeper unlock is direct-loopback-only; use `agbero keeper unlock`")
+func (k *Keeper) delete(w http.ResponseWriter, r *http.Request) {
+	if !k.guard(w) {
 		return
 	}
-	if k.store == nil {
-		k.errorResponse(w, http.StatusServiceUnavailable, "keeper not configured")
+	rawKey := chi.URLParam(r, "*")
+	if rawKey == "" {
+		k.errorResponse(w, http.StatusBadRequest, "key required")
 		return
 	}
-	var body struct {
-		Passphrase string `json:"passphrase"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Passphrase == "" {
-		k.errorResponse(w, http.StatusBadRequest, "passphrase required")
-		return
-	}
-	pass := []byte(body.Passphrase)
-	err := k.store.Unlock(pass)
-	zero.Bytes(pass)
+	e := expect.NewRaw(rawKey)
+	secret, err := e.SecretRef()
 	if err != nil {
-		k.errorResponse(w, http.StatusUnauthorized, "invalid passphrase")
+		k.errorResponse(w, http.StatusBadRequest,
+			"invalid key: must be namespace/key or ss://namespace/key — "+err.Error())
 		return
 	}
-	secrets.NewResolver(k.store).Wire()
-	k.jsonResponse(w, http.StatusOK, map[string]string{"status": "unlocked"})
+	if isReserved(secret) {
+		k.errorResponse(w, http.StatusForbidden, "key is in a reserved namespace")
+		return
+	}
+	normalizedKey := secret.WithoutScheme()
+	if err := k.store.Delete(normalizedKey); err != nil {
+		if errors.Is(err, keeper.ErrKeyNotFound) {
+			k.errorResponse(w, http.StatusNotFound, "key not found")
+		} else {
+			k.errorResponse(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	if k.cluster != nil {
+		if err := k.cluster.BroadcastSecret(normalizedKey, nil); err != nil {
+			k.logger.Fields("key", normalizedKey, "err", err).Warn("keeper: secret deleted locally but cluster broadcast failed")
+		}
+	}
+
+	k.jsonResponse(w, http.StatusOK, map[string]string{"deleted": normalizedKey})
 }
 
-func (k *Keeper) lock(w http.ResponseWriter, r *http.Request) {
-	if k.store == nil {
-		k.errorResponse(w, http.StatusServiceUnavailable, "keeper not configured")
+// ensureDefaultBucket creates a LevelPasswordOnly bucket in the "default"
+// scheme for the namespace parsed from key ("namespace/key" format).
+// It is idempotent: ErrPolicyImmutable (bucket already exists) is silently ignored.
+func (k *Keeper) ensureDefaultBucket(key string) error {
+	ns := key
+	if idx := strings.Index(key, "/"); idx > 0 {
+		ns = key[:idx]
+	}
+	if ns == "" || ns == "__default__" {
+		return nil
+	}
+	err := k.store.CreateBucket("default", ns, keeper.LevelPasswordOnly, "api")
+	if err == nil || errors.Is(err, keeper.ErrPolicyImmutable) {
+		return nil
+	}
+	return err
+}
+
+func (k *Keeper) errorResponse(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store, no-cache")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func (k *Keeper) get(w http.ResponseWriter, r *http.Request) {
+	if !k.guard(w) {
 		return
 	}
-
-	secrets.NewResolver(k.store).Unwire()
-	if err := k.store.Lock(); err != nil {
-		k.errorResponse(w, http.StatusInternalServerError, err.Error())
+	rawKey := chi.URLParam(r, "*")
+	if rawKey == "" {
+		k.errorResponse(w, http.StatusBadRequest, "key required")
+		return
+	}
+	e := expect.NewRaw(rawKey)
+	secret, err := e.SecretRef()
+	if err != nil {
+		k.errorResponse(w, http.StatusBadRequest,
+			"invalid key: must be namespace/key or ss://namespace/key — "+err.Error())
+		return
+	}
+	if isReserved(secret) {
+		k.errorResponse(w, http.StatusForbidden, "key is in a reserved namespace")
+		return
+	}
+	lookupKey := secret.WithoutScheme()
+	val, err := k.store.Get(lookupKey)
+	if err != nil {
+		if errors.Is(err, keeper.ErrKeyNotFound) {
+			k.errorResponse(w, http.StatusNotFound, "key not found")
+		} else {
+			k.errorResponse(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
 	k.jsonResponse(w, http.StatusOK, map[string]string{
-		"status":  "locked",
-		"warning": "secret resolution is suspended until unlock",
+		"key":      lookupKey,
+		"value":    base64.StdEncoding.EncodeToString(val),
+		"encoding": "base64",
 	})
 }
 
-func (k *Keeper) status(w http.ResponseWriter, r *http.Request) {
-	enabled := k.store != nil
-	locked := true
-	if enabled {
-		locked = k.store.IsLocked()
+func (k *Keeper) guard(w http.ResponseWriter) bool {
+	if k.store == nil {
+		k.errorResponse(w, http.StatusServiceUnavailable, "keeper not configured")
+		return false
 	}
-	k.jsonResponse(w, http.StatusOK, map[string]any{
-		"enabled": enabled,
-		"locked":  locked,
-	})
+	if k.store.IsLocked() {
+		k.errorResponse(w, http.StatusLocked, "keeper is locked — POST /keeper/unlock first")
+		return false
+	}
+	return true
+}
+
+func (k *Keeper) jsonResponse(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store, no-cache")
+	w.WriteHeader(code)
+	if data != nil {
+		if err := json.NewEncoder(w).Encode(data); err != nil {
+			k.logger.Error("failed to encode response", "err", err)
+		}
+	}
 }
 
 // list handles GET /keeper/secrets.
@@ -200,40 +240,20 @@ func (k *Keeper) list(w http.ResponseWriter, r *http.Request) {
 	k.jsonResponse(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
-func (k *Keeper) get(w http.ResponseWriter, r *http.Request) {
-	if !k.guard(w) {
+func (k *Keeper) lock(w http.ResponseWriter, r *http.Request) {
+	if k.store == nil {
+		k.errorResponse(w, http.StatusServiceUnavailable, "keeper not configured")
 		return
 	}
-	rawKey := chi.URLParam(r, "*")
-	if rawKey == "" {
-		k.errorResponse(w, http.StatusBadRequest, "key required")
-		return
-	}
-	e := expect.NewRaw(rawKey)
-	secret, err := e.SecretRef()
-	if err != nil {
-		k.errorResponse(w, http.StatusBadRequest,
-			"invalid key: must be namespace/key or ss://namespace/key — "+err.Error())
-		return
-	}
-	if isReserved(secret) {
-		k.errorResponse(w, http.StatusForbidden, "key is in a reserved namespace")
-		return
-	}
-	lookupKey := secret.WithoutScheme()
-	val, err := k.store.Get(lookupKey)
-	if err != nil {
-		if errors.Is(err, keeper.ErrKeyNotFound) {
-			k.errorResponse(w, http.StatusNotFound, "key not found")
-		} else {
-			k.errorResponse(w, http.StatusInternalServerError, err.Error())
-		}
+
+	secrets.NewResolver(k.store).Unwire()
+	if err := k.store.Lock(); err != nil {
+		k.errorResponse(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	k.jsonResponse(w, http.StatusOK, map[string]string{
-		"key":      lookupKey,
-		"value":    base64.StdEncoding.EncodeToString(val),
-		"encoding": "base64",
+		"status":  "locked",
+		"warning": "secret resolution is suspended until unlock",
 	})
 }
 
@@ -327,91 +347,62 @@ func (k *Keeper) set(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (k *Keeper) delete(w http.ResponseWriter, r *http.Request) {
-	if !k.guard(w) {
-		return
+func (k *Keeper) status(w http.ResponseWriter, r *http.Request) {
+	enabled := k.store != nil
+	locked := true
+	if enabled {
+		locked = k.store.IsLocked()
 	}
-	rawKey := chi.URLParam(r, "*")
-	if rawKey == "" {
-		k.errorResponse(w, http.StatusBadRequest, "key required")
-		return
-	}
-	e := expect.NewRaw(rawKey)
-	secret, err := e.SecretRef()
-	if err != nil {
-		k.errorResponse(w, http.StatusBadRequest,
-			"invalid key: must be namespace/key or ss://namespace/key — "+err.Error())
-		return
-	}
-	if isReserved(secret) {
-		k.errorResponse(w, http.StatusForbidden, "key is in a reserved namespace")
-		return
-	}
-	normalizedKey := secret.WithoutScheme()
-	if err := k.store.Delete(normalizedKey); err != nil {
-		if errors.Is(err, keeper.ErrKeyNotFound) {
-			k.errorResponse(w, http.StatusNotFound, "key not found")
-		} else {
-			k.errorResponse(w, http.StatusInternalServerError, err.Error())
-		}
-		return
-	}
-
-	if k.cluster != nil {
-		if err := k.cluster.BroadcastSecret(normalizedKey, nil); err != nil {
-			k.logger.Fields("key", normalizedKey, "err", err).Warn("keeper: secret deleted locally but cluster broadcast failed")
-		}
-	}
-
-	k.jsonResponse(w, http.StatusOK, map[string]string{"deleted": normalizedKey})
+	k.jsonResponse(w, http.StatusOK, map[string]any{
+		"enabled": enabled,
+		"locked":  locked,
+	})
 }
 
-func (k *Keeper) guard(w http.ResponseWriter) bool {
+func (k *Keeper) unlock(w http.ResponseWriter, r *http.Request) {
+	if !loopbackRequest(r) || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
+		k.errorResponse(w, http.StatusForbidden, "keeper unlock is direct-loopback-only; use `agbero keeper unlock`")
+		return
+	}
 	if k.store == nil {
 		k.errorResponse(w, http.StatusServiceUnavailable, "keeper not configured")
-		return false
+		return
 	}
-	if k.store.IsLocked() {
-		k.errorResponse(w, http.StatusLocked, "keeper is locked — POST /keeper/unlock first")
-		return false
+	var body struct {
+		Passphrase string `json:"passphrase"`
 	}
-	return true
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Passphrase == "" {
+		k.errorResponse(w, http.StatusBadRequest, "passphrase required")
+		return
+	}
+	pass := []byte(body.Passphrase)
+	err := k.store.Unlock(pass)
+	zero.Bytes(pass)
+	if err != nil {
+		k.errorResponse(w, http.StatusUnauthorized, "invalid passphrase")
+		return
+	}
+	secrets.NewResolver(k.store).Wire()
+	k.jsonResponse(w, http.StatusOK, map[string]string{"status": "unlocked"})
 }
 
-// ensureDefaultBucket creates a LevelPasswordOnly bucket in the "default"
-// scheme for the namespace parsed from key ("namespace/key" format).
-// It is idempotent: ErrPolicyImmutable (bucket already exists) is silently ignored.
-func (k *Keeper) ensureDefaultBucket(key string) error {
-	ns := key
-	if idx := strings.Index(key, "/"); idx > 0 {
-		ns = key[:idx]
-	}
-	if ns == "" || ns == "__default__" {
-		return nil
-	}
-	err := k.store.CreateBucket("default", ns, keeper.LevelPasswordOnly, "api")
-	if err == nil || errors.Is(err, keeper.ErrPolicyImmutable) {
-		return nil
-	}
-	return err
-}
+// KeeperHandler registers all keeper API endpoints under /keeper.
+// POST /keeper/unlock and GET /keeper/status are public — no auth required.
+// All other routes must be protected by the caller's auth middleware.
+func KeeperHandler(s *Shared, r chi.Router) {
+	k := NewKeeper(s)
 
-func (k *Keeper) errorResponse(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store, no-cache")
-	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
+	r.Route("/keeper", func(r chi.Router) {
+		r.Post("/unlock", k.unlock)
+		r.Get("/status", k.status)
 
-func (k *Keeper) jsonResponse(w http.ResponseWriter, code int, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store, no-cache")
-	w.WriteHeader(code)
-	if data != nil {
-		if err := json.NewEncoder(w).Encode(data); err != nil {
-			k.logger.Error("failed to encode response", "err", err)
-		}
-	}
+		r.Group(func(r chi.Router) {
+			r.Get("/secrets", k.list)
+			r.Post("/secrets", k.set)
+			r.Delete("/secrets/*", k.delete)
+			r.Get("/secrets/*", k.get)
+		})
+	})
 }
 
 func decodeB64Loose(s string) ([]byte, error) {
@@ -420,6 +411,15 @@ func decodeB64Loose(s string) ([]byte, error) {
 		data, err = base64.URLEncoding.DecodeString(s)
 	}
 	return data, err
+}
+
+// isReserved returns true for keys that must not be accessible through the
+// user-facing secrets API:
+//
+// IsInternal() — namespace "internal" or "internal/*"
+// vault:// scheme — agbero-managed keys (admin users, JWT secret, PPK …)
+func isReserved(s *expect.Secret) bool {
+	return s.IsInternal() || s.Scheme == expect.SchemeVault
 }
 
 func loopbackRequest(r *http.Request) bool {

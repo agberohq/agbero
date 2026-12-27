@@ -27,18 +27,8 @@ func NewAdaptive(child Balancer, learningRate float64) *Adaptive {
 	}
 }
 
-func (s *Adaptive) Update(backends []Backend) {
-	s.balancer.Update(backends)
-}
-
 func (s *Adaptive) Backends() []Backend {
 	return s.balancer.Backends()
-}
-
-func (s *Adaptive) Stop() {
-	if s.balancer != nil {
-		s.balancer.Stop()
-	}
 }
 
 func (s *Adaptive) Pick(r *http.Request, keyFunc func() uint64) Backend {
@@ -94,7 +84,17 @@ func (s *Adaptive) Pick(r *http.Request, keyFunc func() uint64) Backend {
 	return s.balancer.Pick(r, keyFunc)
 }
 
+func (s *Adaptive) Stop() {
+	if s.balancer != nil {
+		s.balancer.Stop()
+	}
+}
+
 // Unwrap returns the underlying balancer for chain inspection.
 func (s *Adaptive) Unwrap() Balancer {
 	return s.balancer
+}
+
+func (s *Adaptive) Update(backends []Backend) {
+	s.balancer.Update(backends)
 }

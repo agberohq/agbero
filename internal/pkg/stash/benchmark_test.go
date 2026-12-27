@@ -38,6 +38,31 @@ func BenchmarkKeyGenerationWithScope(b *testing.B) {
 	}
 }
 
+func BenchmarkMemoryStoreGet(b *testing.B) {
+	cfg := &Config{
+		Driver:     "memory",
+		DefaultTTL: 5 * time.Minute,
+		MaxItems:   def.DefaultCacheMaxItems,
+	}
+
+	store, _ := NewStore(cfg)
+	defer store.Close()
+
+	entry := &Entry{
+		Body:      []byte("test body"),
+		Headers:   http.Header{},
+		Status:    http.StatusOK,
+		CreatedAt: time.Now(),
+	}
+	store.Set("key", entry, time.Minute)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		store.Get("key")
+	}
+}
+
 func BenchmarkMemoryStoreSet(b *testing.B) {
 	cfg := &Config{
 		Driver:     "memory",
@@ -62,28 +87,18 @@ func BenchmarkMemoryStoreSet(b *testing.B) {
 	}
 }
 
-func BenchmarkMemoryStoreGet(b *testing.B) {
-	cfg := &Config{
-		Driver:     "memory",
-		DefaultTTL: 5 * time.Minute,
-		MaxItems:   def.DefaultCacheMaxItems,
-	}
-
-	store, _ := NewStore(cfg)
-	defer store.Close()
-
-	entry := &Entry{
-		Body:      []byte("test body"),
-		Headers:   http.Header{},
-		Status:    http.StatusOK,
-		CreatedAt: time.Now(),
-	}
-	store.Set("key", entry, time.Minute)
+func BenchmarkNilPolicyShouldCacheResponse(b *testing.B) {
+	headers := http.Header{}
+	headers.Set("Cache-Control", "max-age=3600")
+	status := http.StatusOK
 
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		store.Get("key")
+		// Default behavior when policy is nil
+		if status < 200 || status >= 400 {
+			_ = false
+		}
 	}
 }
 
@@ -119,20 +134,5 @@ func BenchmarkTTLPolicyShouldCacheResponse(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = policy.ShouldCacheResponse(status, headers)
-	}
-}
-
-func BenchmarkNilPolicyShouldCacheResponse(b *testing.B) {
-	headers := http.Header{}
-	headers.Set("Cache-Control", "max-age=3600")
-	status := http.StatusOK
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		// Default behavior when policy is nil
-		if status < 200 || status >= 400 {
-			_ = false
-		}
 	}
 }

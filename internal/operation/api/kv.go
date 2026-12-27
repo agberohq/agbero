@@ -5,22 +5,18 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/go-chi/chi/v5"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
-// KVHandler registers in-memory KV endpoints under /api/v1/kv.
-// Data is lost on server restart - this is intentional for temporary state.
-func KVHandler(s *Shared, r chi.Router) {
-	kv := NewKV(s)
-
-	r.Route("/kv", func(r chi.Router) {
-		r.With(ValidateKeyParam).Get("/{key}", kv.get)
-		r.With(ValidateKeyParam).Post("/{key}", kv.set)
-		r.With(ValidateKeyParam).Delete("/{key}", kv.delete)
-	})
+// kvValue wraps any value with metadata for the API response
+type kvValue struct {
+	Value     any       `json:"value"`
+	CreatedAt time.Time `json:"created_at"`
+	TTL       int64     `json:"ttl_seconds,omitempty"` // 0 = no expiration
 }
 
 // KV provides HTTP handlers for in-memory key-value storage.
@@ -44,11 +40,31 @@ func NewKV(cfg *Shared) *KV {
 	}
 }
 
-// kvValue wraps any value with metadata for the API response
-type kvValue struct {
-	Value     any       `json:"value"`
-	CreatedAt time.Time `json:"created_at"`
-	TTL       int64     `json:"ttl_seconds,omitempty"` // 0 = no expiration
+// delete handles DELETE /api/v1/kv/:key - remove a value
+func (kv *KV) delete(w http.ResponseWriter, r *http.Request) {
+	key := chi.URLParam(r, "key")
+	if key == "" {
+		kv.errorResponse(w, http.StatusBadRequest, "key is required")
+		return
+	}
+
+	_, existed := kv.cache.LoadAndDelete(key)
+	if !existed {
+		kv.errorResponse(w, http.StatusNotFound, "key not found")
+		return
+	}
+
+	kv.logger.Fields("key", key).Debug("kv delete")
+	kv.jsonResponse(w, http.StatusOK, map[string]string{
+		"status": "deleted",
+		"key":    key,
+	})
+}
+
+func (kv *KV) errorResponse(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 // get handles GET /api/v1/kv/:key - retrieve a value
@@ -87,6 +103,14 @@ func (kv *KV) get(w http.ResponseWriter, r *http.Request) {
 		"ttl_seconds":   ttlRemaining,
 		"last_accessed": time.Unix(0, item.LastAccessed.Load()),
 	})
+}
+
+func (kv *KV) jsonResponse(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		kv.logger.Error("failed to encode response", "err", err)
+	}
 }
 
 // set handles POST /api/v1/kv/:key - store a value with optional TTL
@@ -134,24 +158,15 @@ func (kv *KV) set(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// delete handles DELETE /api/v1/kv/:key - remove a value
-func (kv *KV) delete(w http.ResponseWriter, r *http.Request) {
-	key := chi.URLParam(r, "key")
-	if key == "" {
-		kv.errorResponse(w, http.StatusBadRequest, "key is required")
-		return
-	}
+// KVHandler registers in-memory KV endpoints under /api/v1/kv.
+// Data is lost on server restart - this is intentional for temporary state.
+func KVHandler(s *Shared, r chi.Router) {
+	kv := NewKV(s)
 
-	_, existed := kv.cache.LoadAndDelete(key)
-	if !existed {
-		kv.errorResponse(w, http.StatusNotFound, "key not found")
-		return
-	}
-
-	kv.logger.Fields("key", key).Debug("kv delete")
-	kv.jsonResponse(w, http.StatusOK, map[string]string{
-		"status": "deleted",
-		"key":    key,
+	r.Route("/kv", func(r chi.Router) {
+		r.With(ValidateKeyParam).Get("/{key}", kv.get)
+		r.With(ValidateKeyParam).Post("/{key}", kv.set)
+		r.With(ValidateKeyParam).Delete("/{key}", kv.delete)
 	})
 }
 
@@ -186,18 +201,4 @@ func containsAt(s, substr string) bool {
 		}
 	}
 	return false
-}
-
-func (kv *KV) errorResponse(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
-
-func (kv *KV) jsonResponse(w http.ResponseWriter, code int, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		kv.logger.Error("failed to encode response", "err", err)
-	}
 }

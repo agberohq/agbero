@@ -7,10 +7,11 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/middleware/firewall"
-	"github.com/go-chi/chi/v5"
 )
 
 func setupTestFirewall(t *testing.T) (*Shared, func()) {
@@ -49,59 +50,28 @@ func setupTestFirewall(t *testing.T) (*Shared, func()) {
 	return shared, cleanup
 }
 
-func TestFirewallHandler_List_Enabled(t *testing.T) {
-	shared, cleanup := setupTestFirewall(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	FirewallHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodGet, "/firewall", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200, got %d", w.Code)
+func TestBuildBlockReason(t *testing.T) {
+	tests := []struct {
+		reason   string
+		host     string
+		path     string
+		expected string
+	}{
+		{"test", "", "", "test"},
+		{"test", "example.com", "", "test (host=example.com)"},
+		{"test", "", "/api", "test (path=/api)"},
+		{"test", "example.com", "/api", "test (host=example.com, path=/api)"},
+		{"", "example.com", "/api", " (host=example.com, path=/api)"},
 	}
 
-	var resp map[string]any
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	if enabled, ok := resp["enabled"].(bool); !ok || !enabled {
-		t.Error("Expected enabled to be true")
-	}
-}
-
-func TestFirewallHandler_List_Disabled(t *testing.T) {
-	shared := &Shared{
-		Logger: testLogger,
-	}
-
-	// Set state with nil firewall
-	shared.UpdateState(&ActiveState{
-		Firewall: nil,
-	})
-
-	r := chi.NewRouter()
-	FirewallHandler(shared, r)
-
-	req := httptest.NewRequest(http.MethodGet, "/firewall", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200, got %d", w.Code)
-	}
-
-	var resp map[string]any
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	if enabled, ok := resp["enabled"].(bool); !ok || enabled {
-		t.Error("Expected enabled to be false")
+	for _, tt := range tests {
+		t.Run(tt.expected, func(t *testing.T) {
+			result := buildBlockReason(tt.reason, tt.host, tt.path)
+			if result != tt.expected {
+				t.Errorf("buildBlockReason(%q, %q, %q) = %q, expected %q",
+					tt.reason, tt.host, tt.path, result, tt.expected)
+			}
+		})
 	}
 }
 
@@ -184,6 +154,35 @@ func TestFirewallHandler_Block_CIDR(t *testing.T) {
 	}
 }
 
+func TestFirewallHandler_Block_Disabled(t *testing.T) {
+	shared := &Shared{
+		Logger: testLogger,
+	}
+
+	// Set state with nil firewall
+	shared.UpdateState(&ActiveState{
+		Firewall: nil,
+	})
+
+	r := chi.NewRouter()
+	FirewallHandler(shared, r)
+
+	reqBody := map[string]interface{}{
+		"ip":           "192.168.1.100",
+		"reason":       "test",
+		"duration_sec": 3600,
+	}
+	body, _ := json.Marshal(reqBody)
+
+	req := httptest.NewRequest(http.MethodPost, "/firewall", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotImplemented {
+		t.Errorf("Expected 501, got %d", w.Code)
+	}
+}
+
 func TestFirewallHandler_Block_InvalidIP(t *testing.T) {
 	shared, cleanup := setupTestFirewall(t)
 	defer cleanup()
@@ -229,7 +228,7 @@ func TestFirewallHandler_Block_NoIP(t *testing.T) {
 	}
 }
 
-func TestFirewallHandler_Block_Disabled(t *testing.T) {
+func TestFirewallHandler_List_Disabled(t *testing.T) {
 	shared := &Shared{
 		Logger: testLogger,
 	}
@@ -242,19 +241,46 @@ func TestFirewallHandler_Block_Disabled(t *testing.T) {
 	r := chi.NewRouter()
 	FirewallHandler(shared, r)
 
-	reqBody := map[string]interface{}{
-		"ip":           "192.168.1.100",
-		"reason":       "test",
-		"duration_sec": 3600,
-	}
-	body, _ := json.Marshal(reqBody)
-
-	req := httptest.NewRequest(http.MethodPost, "/firewall", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodGet, "/firewall", nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	if w.Code != http.StatusNotImplemented {
-		t.Errorf("Expected 501, got %d", w.Code)
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200, got %d", w.Code)
+	}
+
+	var resp map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("Failed to decode response: %v", err)
+	}
+
+	if enabled, ok := resp["enabled"].(bool); !ok || enabled {
+		t.Error("Expected enabled to be false")
+	}
+}
+
+func TestFirewallHandler_List_Enabled(t *testing.T) {
+	shared, cleanup := setupTestFirewall(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	FirewallHandler(shared, r)
+
+	req := httptest.NewRequest(http.MethodGet, "/firewall", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected 200, got %d", w.Code)
+	}
+
+	var resp map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("Failed to decode response: %v", err)
+	}
+
+	if enabled, ok := resp["enabled"].(bool); !ok || !enabled {
+		t.Error("Expected enabled to be true")
 	}
 }
 
@@ -311,38 +337,6 @@ func TestFirewallHandler_Unblock(t *testing.T) {
 	}
 }
 
-func TestFirewallHandler_Unblock_NoIP(t *testing.T) {
-	shared, cleanup := setupTestFirewall(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	FirewallHandler(shared, r)
-
-	unblockReq := httptest.NewRequest(http.MethodDelete, "/firewall", nil)
-	unblockW := httptest.NewRecorder()
-	r.ServeHTTP(unblockW, unblockReq)
-
-	if unblockW.Code != http.StatusBadRequest {
-		t.Errorf("Expected 400, got %d", unblockW.Code)
-	}
-}
-
-func TestFirewallHandler_Unblock_InvalidIP(t *testing.T) {
-	shared, cleanup := setupTestFirewall(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	FirewallHandler(shared, r)
-
-	unblockReq := httptest.NewRequest(http.MethodDelete, "/firewall?ip=invalid-ip", nil)
-	unblockW := httptest.NewRecorder()
-	r.ServeHTTP(unblockW, unblockReq)
-
-	if unblockW.Code != http.StatusBadRequest {
-		t.Errorf("Expected 400, got %d", unblockW.Code)
-	}
-}
-
 func TestFirewallHandler_Unblock_Disabled(t *testing.T) {
 	shared := &Shared{
 		Logger: testLogger,
@@ -362,6 +356,38 @@ func TestFirewallHandler_Unblock_Disabled(t *testing.T) {
 
 	if unblockW.Code != http.StatusNotImplemented {
 		t.Errorf("Expected 501, got %d", unblockW.Code)
+	}
+}
+
+func TestFirewallHandler_Unblock_InvalidIP(t *testing.T) {
+	shared, cleanup := setupTestFirewall(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	FirewallHandler(shared, r)
+
+	unblockReq := httptest.NewRequest(http.MethodDelete, "/firewall?ip=invalid-ip", nil)
+	unblockW := httptest.NewRecorder()
+	r.ServeHTTP(unblockW, unblockReq)
+
+	if unblockW.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400, got %d", unblockW.Code)
+	}
+}
+
+func TestFirewallHandler_Unblock_NoIP(t *testing.T) {
+	shared, cleanup := setupTestFirewall(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	FirewallHandler(shared, r)
+
+	unblockReq := httptest.NewRequest(http.MethodDelete, "/firewall", nil)
+	unblockW := httptest.NewRecorder()
+	r.ServeHTTP(unblockW, unblockReq)
+
+	if unblockW.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400, got %d", unblockW.Code)
 	}
 }
 
@@ -385,31 +411,6 @@ func TestIsValidIPOrCIDR(t *testing.T) {
 			result := isValidIPOrCIDR(tt.input)
 			if result != tt.expected {
 				t.Errorf("isValidIPOrCIDR(%q) = %v, expected %v", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestBuildBlockReason(t *testing.T) {
-	tests := []struct {
-		reason   string
-		host     string
-		path     string
-		expected string
-	}{
-		{"test", "", "", "test"},
-		{"test", "example.com", "", "test (host=example.com)"},
-		{"test", "", "/api", "test (path=/api)"},
-		{"test", "example.com", "/api", "test (host=example.com, path=/api)"},
-		{"", "example.com", "/api", " (host=example.com, path=/api)"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			result := buildBlockReason(tt.reason, tt.host, tt.path)
-			if result != tt.expected {
-				t.Errorf("buildBlockReason(%q, %q, %q) = %q, expected %q",
-					tt.reason, tt.host, tt.path, result, tt.expected)
 			}
 		})
 	}

@@ -13,6 +13,13 @@ var validHTTPMethods = map[string]struct{}{
 	"DELETE": {}, "HEAD": {}, "OPTIONS": {},
 }
 
+// RestAuth configures the authentication guard for replay mode.
+type RestAuth struct {
+	Enabled expect.Toggle `hcl:"enabled,attr" json:"enabled"`
+	Method  string        `hcl:"method,attr"  json:"method"`
+	Secret  expect.Value  `hcl:"secret,attr"  json:"secret"`
+}
+
 type Replay struct {
 	Enabled expect.Toggle           `hcl:"enabled,attr"  json:"enabled"`
 	Name    string                  `hcl:"name,label"    json:"name"`
@@ -34,13 +41,6 @@ type Replay struct {
 	// Referer handling for upstream requests
 	RefererMode  string `hcl:"referer_mode,attr"  json:"referer_mode"`  // "auto" | "fixed" | "forward" | "none"
 	RefererValue string `hcl:"referer_value,attr" json:"referer_value"` // used when referer_mode = "fixed"
-}
-
-// RestAuth configures the authentication guard for replay mode.
-type RestAuth struct {
-	Enabled expect.Toggle `hcl:"enabled,attr" json:"enabled"`
-	Method  string        `hcl:"method,attr"  json:"method"`
-	Secret  expect.Value  `hcl:"secret,attr"  json:"secret"`
 }
 
 // IsReplayMode reports whether this Replay block is configured in replay mode

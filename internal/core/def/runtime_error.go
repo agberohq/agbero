@@ -17,33 +17,33 @@ var (
 
 // server
 var (
-	ErrHostManagerRequired  = errors.New("host manager is required")
-	ErrGlobalConfigRequired = errors.New("global config is required")
-	ErrPortConflict         = errors.New("port conflict")
-	ErrNoBindAddr           = errors.New("no http/https/tcp bind addresses configured")
-	ErrLoggerRequired       = errors.New("logger is required")
 	ErrConfigExists         = errors.New("configuration already exists")
+	ErrGlobalConfigRequired = errors.New("global config is required")
+	ErrHostManagerRequired  = errors.New("host manager is required")
+	ErrLoggerRequired       = errors.New("logger is required")
+	ErrNoBindAddr           = errors.New("no http/https/tcp bind addresses configured")
+	ErrPortConflict         = errors.New("port conflict")
 )
 
 // matcher
 var (
-	ErrEmptyPattern         = errors.New("empty pattern")
-	ErrMultipleCatchAllsMsg = errors.New("multiple catch-alls not allowed")
-	ErrCatchAllNotAtEndMsg  = errors.New("catch-all must be at the end")
+	ErrCatchAllNotAtEndMsg = errors.New("catch-all must be at the end")
+	ErrDuplicateParamName  = errors.New("duplicate parameter name")
+	ErrDuplicateRoute      = errors.New("duplicate route")
 
 	ErrEmptyParamName           = errors.New("empty parameter name")
-	ErrDuplicateParamName       = errors.New("duplicate parameter name")
-	ErrDuplicateRoute           = errors.New("duplicate route")
+	ErrEmptyPath                = errors.New("empty path")
+	ErrEmptyPattern             = errors.New("empty pattern")
 	ErrEmptyRegexPatternSegment = errors.New("empty regex pattern in segment")
 
 	ErrEmptyTemplateParam = errors.New("empty template parameter")
 	ErrInvalidParamRegex  = errors.New("invalid parameter regex")
 
-	ErrEmptyPath   = errors.New("empty path")
-	ErrInvalidPath = errors.New("invalid path")
-
-	ErrUnclosedTemplate      = errors.New("unclosed template")
+	ErrInvalidPath           = errors.New("invalid path")
 	ErrInvalidTemplateBraces = errors.New("invalid template braces")
+
+	ErrMultipleCatchAllsMsg = errors.New("multiple catch-alls not allowed")
+	ErrUnclosedTemplate     = errors.New("unclosed template")
 )
 
 // security
@@ -54,8 +54,8 @@ var (
 
 // token
 var (
-	ErrInvalidToken        = errors.New("invalid token")
 	ErrInvalidClaims       = errors.New("invalid claims")
+	ErrInvalidToken        = errors.New("invalid token")
 	ErrMissingTokenSubject = errors.New("token missing subject")
 )
 
@@ -72,45 +72,45 @@ var (
 
 // tls manager
 var (
-	ErrEmptyLEEmail         = errors.New("le_email is empty")
-	ErrEmptyCertFile        = errors.New("cert_dir is empty")
-	ErrOnDemandDenied       = errors.New("on-demand denied")
-	ErrLocalTLSMissingFiles = errors.New("local tls requires cert_file and key_file")
-
-	ErrMissingSNI            = errors.New("missing SNI")
-	ErrInvalidSNI            = errors.New("invalid SNI: not a valid hostname")
-	ErrUnknownHost           = errors.New("unknown host")
-	ErrTLSDisabled           = errors.New("tls disabled")
-	ErrLocalCertMissingFiles = errors.New("tls=local_cert requires tls.local cert_file and key_file")
-	ErrLocalAutoNotAllowed   = errors.New("tls=local_auto is only allowed for localhost hosts")
-	ErrLetsEncryptNotEnabled = errors.New("letsencrypt not enabled globally")
-	ErrCustomCAMissingRoot   = errors.New("tls=custom_ca requires root cert")
-	ErrUnknownTLSMode        = errors.New("unknown tls mode")
-
-	ErrLoadCustomCARoot          = errors.New("loading custom CA root error")
-	ErrInvalidCustomCAPEM        = errors.New("invalid custom CA PEM")
-	ErrCustomCALocalCertRequired = errors.New("custom_ca requires local cert_file and key_file")
 	ErrCertNotfound              = errors.New("cert not found")
+	ErrCustomCALocalCertRequired = errors.New("custom_ca requires local cert_file and key_file")
+	ErrCustomCAMissingRoot       = errors.New("tls=custom_ca requires root cert")
+	ErrEmptyCertFile             = errors.New("cert_dir is empty")
 
-	ErrHomeDirNotFound      = errors.New("failed to resolve user home directory")
+	ErrEmptyLEEmail          = errors.New("le_email is empty")
+	ErrHomeDirNotFound       = errors.New("failed to resolve user home directory")
+	ErrInvalidCustomCAPEM    = errors.New("invalid custom CA PEM")
+	ErrInvalidSNI            = errors.New("invalid SNI: not a valid hostname")
+	ErrLetsEncryptNotEnabled = errors.New("letsencrypt not enabled globally")
+	ErrLoadCustomCARoot      = errors.New("loading custom CA root error")
+	ErrLocalAutoNotAllowed   = errors.New("tls=local_auto is only allowed for localhost hosts")
+	ErrLocalCertMissingFiles = errors.New("tls=local_cert requires tls.local cert_file and key_file")
+	ErrLocalTLSMissingFiles  = errors.New("local tls requires cert_file and key_file")
+
+	ErrMissingSNI           = errors.New("missing SNI")
+	ErrOnDemandDenied       = errors.New("on-demand denied")
 	ErrStorageDirCreateFail = errors.New("failed to create storage directory")
+	ErrTLSDisabled          = errors.New("tls disabled")
+
+	ErrUnknownHost    = errors.New("unknown host")
+	ErrUnknownTLSMode = errors.New("unknown tls mode")
 )
 
 // tls installer
 var (
-	ErrMkCertRequired        = errors.New("mkcert is required for development TLS")
-	ErrMkCertInstalledFailed = errors.New("mkcert -install failed")
+	ErrExpired               = errors.New("expired")
 	ErrMkCertFailed          = errors.New("mkcert failed")
+	ErrMkCertInstalledFailed = errors.New("mkcert -install failed")
 
+	ErrMkCertRequired = errors.New("mkcert is required for development TLS")
+	ErrNoCertificate  = errors.New("no certificate in key pair")
+	ErrNotYetValid    = errors.New("not yet valid")
+	ErrParseLeaf      = errors.New("parse leaf")
 	ErrReadCert       = errors.New("read cert")
 	ErrReadKey        = errors.New("read key")
-	ErrNoCertificate  = errors.New("no certificate in key pair")
-	ErrX509Pair       = errors.New("x509 key pair")
-	ErrParseLeaf      = errors.New("parse leaf")
-	ErrExpired        = errors.New("expired")
-	ErrNotYetValid    = errors.New("not yet valid")
 	ErrVerifyHost     = errors.New("verify host")
 	ErrVerifyWildcard = errors.New("verify wildcard via")
+	ErrX509Pair       = errors.New("x509 key pair")
 )
 
 // gossip
@@ -122,31 +122,31 @@ var (
 
 // backend
 var (
-	ErrBackendMissingScheme = errors.New("backend address is missing scheme")
-	ErrBackendMissingHost   = errors.New("backend address is missing host")
 	ErrBackendBadScheme     = errors.New("unsupported backend scheme")
-	ErrInvalidSrcCond       = errors.New("invalid source ip/cidr condition")
+	ErrBackendMissingHost   = errors.New("backend address is missing host")
+	ErrBackendMissingScheme = errors.New("backend address is missing scheme")
 	ErrFastCGIMissingHost   = errors.New("cgi:// backend address is missing host or socket path")
 	ErrFastCGINoWebSockets  = errors.New("cgi:// backends do not support WebSocket upgrades")
+	ErrInvalidSrcCond       = errors.New("invalid source ip/cidr condition")
 )
 
 // tcp
 var (
-	ErrShortData      = errors.New("short data")
-	ErrNotTLS         = errors.New("not tls")
 	ErrNotClientHello = errors.New("not client hello")
+	ErrNotTLS         = errors.New("not tls")
 	ErrShort          = errors.New("short data during parsing")
+	ErrShortData      = errors.New("short data")
+	ErrShortExt       = errors.New("short ext")
+	ErrShortName      = errors.New("short hostname")
 	ErrShortSNI       = errors.New("short sni extension")
 	ErrShortSNIList   = errors.New("short sni list")
-	ErrShortName      = errors.New("short hostname")
-	ErrShortExt       = errors.New("short ext")
 )
 
 // jwt
 var (
+	ErrInvalidAuthURL          = errors.New("auth_url (issuer) is required for oidc provider")
 	ErrUnexpectedSigningMethod = errors.New("unexpected signing method")
 	ErrUnsupportedProvider     = errors.New("unsupported provider")
-	ErrInvalidAuthURL          = errors.New("auth_url (issuer) is required for oidc provider")
 )
 
 // firewall

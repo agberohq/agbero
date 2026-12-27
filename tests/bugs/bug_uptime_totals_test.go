@@ -9,10 +9,35 @@ import (
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
-	uptime "github.com/agberohq/agbero/internal/handlers/uptime"
+	"github.com/agberohq/agbero/internal/handlers/uptime"
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/resource"
 )
+
+func fetchUptimeJSON(t *testing.T, hm *discovery.Host, res *resource.Resource) map[string]map[string]any {
+	t.Helper()
+	handler := uptime.Uptime(res, hm, nil, nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/uptime", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /uptime returned %d: %s", rr.Code, rr.Body.String())
+	}
+	var snap struct {
+		Hosts map[string]map[string]any `json:"hosts"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode uptime JSON: %v", err)
+	}
+	return snap.Hosts
+}
+
+func hostKeys(hosts map[string]map[string]any) []string {
+	keys := make([]string, 0, len(hosts))
+	for k := range hosts {
+		keys = append(keys, k)
+	}
+	return keys
+}
 
 // These tests document two related defects in the /uptime admin API that the
 // Agbero map, hosts list and route drawers consume:
@@ -72,43 +97,6 @@ func uptimeFixture(t *testing.T) (*discovery.Host, *resource.Resource) {
 	return hm, res
 }
 
-func fetchUptimeJSON(t *testing.T, hm *discovery.Host, res *resource.Resource) map[string]map[string]any {
-	t.Helper()
-	handler := uptime.Uptime(res, hm, nil, nil)
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/uptime", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET /uptime returned %d: %s", rr.Code, rr.Body.String())
-	}
-	var snap struct {
-		Hosts map[string]map[string]any `json:"hosts"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
-		t.Fatalf("decode uptime JSON: %v", err)
-	}
-	return snap.Hosts
-}
-
-// Route and proxy snapshots must expose per-route request totals so the map,
-// hosts list, and route drawer can stop reconstructing them from backends.
-func TestUptimeSnapshotsExposeRequestTotals(t *testing.T) {
-	checks := []struct {
-		name string
-		typ  any
-	}{
-		{"RouteSnapshot", uptime.RouteSnapshot{}},
-		{"ProxySnapshot", uptime.ProxySnapshot{}},
-	}
-	for _, c := range checks {
-		if _, ok := reflect.TypeOf(c.typ).FieldByName("TotalReqs"); !ok {
-			t.Errorf("%s has no TotalReqs field", c.name)
-		}
-		if _, ok := reflect.TypeOf(c.typ).FieldByName("Failures"); !ok {
-			t.Errorf("%s has no Failures field", c.name)
-		}
-	}
-}
-
 // One host file must produce one canonical host entry, and its route snapshot
 // must carry the aggregated backend requests.
 func TestUptimeDeduplicatesAliasesAndPopulatesRouteTotals(t *testing.T) {
@@ -144,10 +132,22 @@ func TestUptimeDeduplicatesAliasesAndPopulatesRouteTotals(t *testing.T) {
 	}
 }
 
-func hostKeys(hosts map[string]map[string]any) []string {
-	keys := make([]string, 0, len(hosts))
-	for k := range hosts {
-		keys = append(keys, k)
+// Route and proxy snapshots must expose per-route request totals so the map,
+// hosts list, and route drawer can stop reconstructing them from backends.
+func TestUptimeSnapshotsExposeRequestTotals(t *testing.T) {
+	checks := []struct {
+		name string
+		typ  any
+	}{
+		{"RouteSnapshot", uptime.RouteSnapshot{}},
+		{"ProxySnapshot", uptime.ProxySnapshot{}},
 	}
-	return keys
+	for _, c := range checks {
+		if _, ok := reflect.TypeOf(c.typ).FieldByName("TotalReqs"); !ok {
+			t.Errorf("%s has no TotalReqs field", c.name)
+		}
+		if _, ok := reflect.TypeOf(c.typ).FieldByName("Failures"); !ok {
+			t.Errorf("%s has no Failures field", c.name)
+		}
+	}
 }

@@ -22,17 +22,6 @@ type peekedConn struct {
 	done bool
 }
 
-// newPeekedConn creates a peekedConn that serves 'peek' first, then c.
-// The peek slice is referenced, not copied (caller must not modify after call).
-func newPeekedConn(c net.Conn, peek []byte) *peekedConn {
-	return &peekedConn{
-		Conn: c,
-		peek: peek,
-		pos:  0,
-		done: len(peek) == 0,
-	}
-}
-
 // Read serves from the peek buffer first, then underlying conn.
 func (c *peekedConn) Read(p []byte) (int, error) {
 	if c.done {
@@ -120,14 +109,6 @@ func (c *deadlineConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
-func (c *deadlineConn) Write(b []byte) (int, error) {
-	if c.timeout > 0 {
-		_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
-	}
-	c.lastActivity.Store(time.Now().UnixNano())
-	return c.Conn.Write(b)
-}
-
 // ReadFrom implements io.ReaderFrom so that io.CopyBuffer's dst type assertion
 // succeeds, enabling splice/sendfile zero-copy when writing to this conn.
 func (c *deadlineConn) ReadFrom(r io.Reader) (int64, error) {
@@ -141,6 +122,14 @@ func (c *deadlineConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(c.Conn, r)
 }
 
+func (c *deadlineConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
+	}
+	c.lastActivity.Store(time.Now().UnixNano())
+	return c.Conn.Write(b)
+}
+
 // WriteTo implements io.WriterTo so that io.CopyBuffer's src type assertion
 // succeeds, enabling splice/sendfile zero-copy when reading from this conn.
 func (c *deadlineConn) WriteTo(w io.Writer) (int64, error) {
@@ -152,24 +141,6 @@ func (c *deadlineConn) WriteTo(w io.Writer) (int64, error) {
 		return wt.WriteTo(w)
 	}
 	return io.Copy(w, c.Conn)
-}
-
-func closeWrite(c net.Conn) {
-	switch v := c.(type) {
-	case *net.TCPConn:
-		_ = v.CloseWrite()
-	case *peekedConn:
-		closeWrite(v.Conn)
-	case *deadlineConn:
-		closeWrite(v.Conn)
-	default:
-		type closer interface {
-			CloseWrite() error
-		}
-		if cw, ok := c.(closer); ok {
-			_ = cw.CloseWrite()
-		}
-	}
 }
 
 // activityConn counts bytes copied across a TCP tunnel. in is client ->
@@ -194,4 +165,33 @@ func (c *activityConn) Write(p []byte) (int, error) {
 		c.out.Add(uint64(n))
 	}
 	return n, err
+}
+
+func closeWrite(c net.Conn) {
+	switch v := c.(type) {
+	case *net.TCPConn:
+		_ = v.CloseWrite()
+	case *peekedConn:
+		closeWrite(v.Conn)
+	case *deadlineConn:
+		closeWrite(v.Conn)
+	default:
+		type closer interface {
+			CloseWrite() error
+		}
+		if cw, ok := c.(closer); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+}
+
+// newPeekedConn creates a peekedConn that serves 'peek' first, then c.
+// The peek slice is referenced, not copied (caller must not modify after call).
+func newPeekedConn(c net.Conn, peek []byte) *peekedConn {
+	return &peekedConn{
+		Conn: c,
+		peek: peek,
+		pos:  0,
+		done: len(peek) == 0,
+	}
 }

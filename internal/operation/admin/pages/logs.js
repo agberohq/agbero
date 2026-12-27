@@ -2,6 +2,9 @@
  * pages/logs.js — Logs page.
  */
 import { emit } from '../lib/oja.full.esm.js';
+// Log lines carry visitor-supplied text (paths, user agents, hosts). Everything
+// taken from an entry must go through esc() or highlightHTML() before innerHTML.
+import { escapeHTML as esc, highlightHTML } from '../js/utils.js';
 
 export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     const { store, api, oja } = inject('app');
@@ -40,9 +43,10 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         else if (rawIp.includes(':') && rawIp.split(':').length === 2) rawIp = rawIp.split(':')[0];
         const ip   = rawIp;
         const host = fields.host || fields.domain || '';
-        if (fields.method && fields.path) { full += ` ${fields.method} ${fields.path}`; delete fields.method; delete fields.path; }
+        if (fields.path) { full += ` ${fields.method ? fields.method + ' ' : ''}${fields.path}`; delete fields.method; delete fields.path; }
         if (fields.status)   { full += ` [${fields.status}]`; delete fields.status; }
         if (fields.duration) { full += ` (${(fields.duration / 1e6).toFixed(2)}ms)`; delete fields.duration; }
+        delete fields.host; delete fields.domain;
         delete fields.ip; delete fields.remote; delete fields.client_ip;
         lvl = normLevel(lvl);
         return { lvl, ts, full, fields, ip, host };
@@ -69,7 +73,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         logs.forEach(l => { const { host } = parseEntry(l); if (host) hosts.add(host); });
         const current = sel.value;
         sel.innerHTML = '<option value="">All hosts</option>' +
-            [...hosts].sort().map(h => `<option value="${h}"${h === current ? ' selected' : ''}>${h}</option>`).join('');
+            [...hosts].sort().map(h => `<option value="${esc(h)}"${h === current ? ' selected' : ''}>${esc(h)}</option>`).join('');
     }
 
     // Count IP frequency across all logs for the current view
@@ -88,7 +92,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         let prevMsg = null, prevLvl = null, count = 0;
         filtered.forEach((l, i) => {
             const { lvl, full, ts, fields, ip, host } = parseEntry(l);
-            const msgKey = full + lvl;
+            const msgKey = host + full + lvl;
             if (msgKey === prevMsg && i > 0) {
                 count++;
             } else {
@@ -176,7 +180,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         _updateSummary(filtered, logs.length);
 
         if (!filtered.length) {
-            el.innerHTML = `<div style="color:var(--text-mute);text-align:center;padding:20px;">No ${searchTerm ? `results for "${searchTerm}"` : filter + ' logs'}</div>`;
+            el.innerHTML = `<div style="color:var(--text-mute);text-align:center;padding:20px;">No ${searchTerm ? `results for "${esc(searchTerm)}"` : filter + ' logs'}</div>`;
             return;
         }
 
@@ -198,28 +202,20 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
             const color   = lvl === 'ERROR' ? 'var(--danger)' : lvl === 'WARN' ? 'var(--warning)' : 'var(--text-mute)';
             const borderColor = lvl === 'ERROR' ? 'var(--danger)' : lvl === 'WARN' ? 'var(--warning)' : 'transparent';
             const hasJson = Object.keys(fields).length > 0;
-            const highlightedFull = term
-                ? full.replace(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-                    m => `<mark style="background:var(--warning);color:#000;border-radius:2px;padding:0 1px;">${m}</mark>`)
-                : full;
+            const highlightedFull = highlightHTML(full, term);
             // IP badge with frequency count
             const ipCount = ip ? (ipFreq.get(ip) || 1) : 0;
-            const ipBadge    = ip ? `<span class="log-ip" data-ip="${ip}" data-host="${host}" style="font-family:var(--font-mono);font-size:10px;color:var(--text-mute);margin-left:6px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;cursor:pointer;" title="Click to block (${ipCount} occurrences)">${ip}${ipCount > 1 ? ` <span style="color:var(--warning);">×${ipCount}</span>` : ''}</span>` : '';
+            const ipBadge    = ip ? `<span class="log-ip" data-ip="${esc(ip)}" data-host="${esc(host)}" style="font-family:var(--font-mono);font-size:10px;color:var(--text-mute);margin-left:6px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;cursor:pointer;" title="Click to block (${ipCount} occurrences)">${esc(ip)}${ipCount > 1 ? ` <span style="color:var(--warning);">×${ipCount}</span>` : ''}</span>` : '';
             // JSON toggle with search highlight inside
-            let jsonBody = _highlightJson(fields);
-            if (term) {
-                const jsonStr = JSON.stringify(fields);
-                jsonBody = jsonStr.replace(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-                    m => `<mark style="background:var(--warning);color:#000;border-radius:2px;padding:0 1px;">${m}</mark>`);
-            }
+            const jsonBody = term ? highlightHTML(JSON.stringify(fields), term) : _highlightJson(fields);
             const jsonToggle = hasJson ? `<details class="log-details"${isAllExpanded ? ' open' : ''}><summary class="log-json-toggle">{…}</summary><div class="log-json-body"><pre class="log-json-pre">${jsonBody}</pre></div></details>` : '';
             // Hover preview tooltip
             const hoverKeys = hasJson ? Object.keys(fields).slice(0, 5).join(', ') : '';
-            const hoverAttr = hoverKeys ? `title="Fields: ${hoverKeys}"` : '';
-            return `<div class="log-entry" data-ip="${ip}" data-host="${host}" style="border-left:3px solid ${borderColor};padding-left:6px;" ${hoverAttr}>
-                <span class="log-ts">${ts}</span>
-                <span class="log-lvl" style="color:${color};">${lvl}</span>
-                <span class="log-msg">${highlightedFull}${ipBadge} ${jsonToggle}</span>
+            const hoverAttr = hoverKeys ? `title="Fields: ${esc(hoverKeys)}"` : '';
+            return `<div class="log-entry" data-ip="${esc(ip)}" data-host="${esc(host)}" style="border-left:3px solid ${borderColor};padding-left:6px;" ${hoverAttr}>
+                <span class="log-ts">${esc(ts)}</span>
+                <span class="log-lvl" style="color:${color};">${esc(lvl)}</span>
+                <span class="log-msg">${host ? `<span class="log-host">${highlightHTML(host, term)}</span> ` : ''}${highlightedFull}${ipBadge} ${jsonToggle}</span>
             </div>`;
         }).join('');
 

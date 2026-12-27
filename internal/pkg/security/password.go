@@ -6,8 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // Password handles password and hash generation
@@ -16,6 +17,12 @@ type Password struct{}
 // NewPassword creates a new password generator
 func NewPassword() *Password {
 	return &Password{}
+}
+
+// Dummy returns a dummy bcrypt hash for timing attack resistance
+func (g *Password) Dummy() []byte {
+	hash, _ := bcrypt.GenerateFromPassword([]byte(def.DummyPassword), bcrypt.DefaultCost)
+	return hash
 }
 
 // Generate creates a cryptographically secure random password
@@ -62,6 +69,15 @@ func (g *Password) HashWithCost(password string, cost int) (string, error) {
 	return string(hash), nil
 }
 
+// It returns the JTI string or an error if random generation fails.
+func (g *Password) JTI() (string, error) {
+	jtiBytes, err := g.Random(16)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(jtiBytes), nil
+}
+
 // Make creates a random password and returns both the plaintext and its hash
 func (g *Password) Make(length int) (password, hash string, err error) {
 	password, err = g.Generate(length)
@@ -75,27 +91,6 @@ func (g *Password) Make(length int) (password, hash string, err error) {
 	return password, hash, nil
 }
 
-// Verify compares a plaintext password against a bcrypt hash
-func (g *Password) Verify(password, hash string) bool {
-	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
-	return err == nil
-}
-
-// Dummy returns a dummy bcrypt hash for timing attack resistance
-func (g *Password) Dummy() []byte {
-	hash, _ := bcrypt.GenerateFromPassword([]byte(def.DummyPassword), bcrypt.DefaultCost)
-	return hash
-}
-
-// It returns the JTI string or an error if random generation fails.
-func (g *Password) JTI() (string, error) {
-	jtiBytes, err := g.Random(16)
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(jtiBytes), nil
-}
-
 func (g *Password) Random(n int) ([]byte, error) {
 	b := make([]byte, n)
 	_, err := rand.Read(b)
@@ -103,4 +98,10 @@ func (g *Password) Random(n int) ([]byte, error) {
 		return nil, fmt.Errorf("random generation failed: %w", err)
 	}
 	return b, err
+}
+
+// Verify compares a plaintext password against a bcrypt hash
+func (g *Password) Verify(password, hash string) bool {
+	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	return err == nil
 }

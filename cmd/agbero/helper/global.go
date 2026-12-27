@@ -17,20 +17,6 @@ var knownEditors = map[string]bool{
 	"less": true, "more": true,
 }
 
-func runEditor(editor, filePath string) {
-	if !knownEditors[editor] {
-		fmt.Printf("unknown editor %q, falling back to cat\n", editor)
-		editor = "cat"
-	}
-	cmd := exec.Command(editor, filePath)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("failed to open editor: %v\n", err)
-	}
-}
-
 // LoadGlobal parses configFile and applies woos defaults.
 // Exported so that main() can load the global config before constructing the
 // Helper (needed to resolve DataDir for the keeper open call).
@@ -48,4 +34,18 @@ func LoadGlobal(configFile string) (*alaye.Global, error) {
 // package (configuration.go, host.go, etc.) that already use the unexported name.
 func loadGlobal(configFile string) (*alaye.Global, error) {
 	return LoadGlobal(configFile)
+}
+
+func runEditor(editor, filePath string) {
+	if !knownEditors[editor] {
+		fmt.Printf("unknown editor %q, falling back to cat\n", editor)
+		editor = "cat"
+	}
+	cmd := exec.Command(editor, filePath)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("failed to open editor: %v\n", err)
+	}
 }

@@ -51,7 +51,7 @@ The server does not need Go or the source tree.
 
 ## Safety
 
-- Builds with `CGO_ENABLED=0`.
+- Builds with `make build` and `CGO_ENABLED=0`.
 - Uploads to `.agbero.new` in the same directory as the target.
 - Verifies SHA-256 on the server.
 - Keeps `agbero.prev`.

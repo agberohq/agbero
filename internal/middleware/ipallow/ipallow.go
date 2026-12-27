@@ -5,9 +5,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
-	"github.com/olekukonko/ll"
 )
 
 func New(allowed []string, logger *ll.Logger, ipMgr *zulu.IPManager) func(http.Handler) http.Handler {

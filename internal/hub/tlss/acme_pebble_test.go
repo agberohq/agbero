@@ -24,6 +24,8 @@ type mockClusterForPebble struct {
 	challSrvURL string
 }
 
+func (m *mockClusterForPebble) BroadcastCert(domain string, certPEM, keyPEM []byte) error { return nil }
+
 func (m *mockClusterForPebble) BroadcastChallenge(token, keyAuth string, deleted bool) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	if !deleted {
@@ -35,8 +37,56 @@ func (m *mockClusterForPebble) BroadcastChallenge(token, keyAuth string, deleted
 	}
 }
 
-func (m *mockClusterForPebble) BroadcastCert(domain string, certPEM, keyPEM []byte) error { return nil }
-func (m *mockClusterForPebble) TryAcquireLock(key string) bool                            { return true }
+func (m *mockClusterForPebble) TryAcquireLock(key string) bool { return true }
+
+func TestACMEProvider_PebbleIntegration(t *testing.T) {
+	if os.Getenv("PEBBLE_TEST") == "" {
+		t.Skip("set PEBBLE_TEST=1 to run Pebble integration tests")
+	}
+	tmpDir := t.TempDir()
+	pebbleURL := os.Getenv("PEBBLE_URL")
+	if pebbleURL == "" {
+		pebbleURL = "https://localhost:14000/dir"
+	}
+	global := &alaye.Global{
+		Storage: alaye.Storage{
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
+		},
+		Gossip: alaye.Gossip{SecretKey: "test-secret-1234567890123456"},
+		LetsEncrypt: alaye.LetsEncrypt{
+			Enabled: expect.Active,
+			Email:   "test@pebble.local",
+			Pebble: alaye.Pebble{
+				Enabled:  expect.Active,
+				URL:      pebbleURL,
+				Insecure: expect.Active,
+			},
+		},
+	}
+	hm := discovery.NewHost(expect.NewFolder(tmpDir))
+	mgr := NewManager(testLogger, hm, global, nil)
+	defer mgr.Close()
+	testDomain := "test.pebble.local"
+	cert, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: testDomain})
+	if err != nil {
+		t.Logf("Pebble cert obtain (expected if Pebble not running): %v", err)
+		return
+	}
+	if cert == nil {
+		t.Fatal("cert is nil")
+	}
+	if len(cert.Certificate) == 0 {
+		t.Fatal("cert has no leaf")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if !leaf.IsCA && leaf.Subject.CommonName == testDomain {
+		t.Logf("obtained cert for %s, valid until %s", testDomain, leaf.NotAfter)
+	}
+}
 
 func TestPebbleIntegration(t *testing.T) {
 	if os.Getenv("PEBBLE_TEST") == "" {
@@ -174,54 +224,5 @@ func TestPebbleWithCustomDomain(t *testing.T) {
 				t.Fatal("Got nil certificate")
 			}
 		})
-	}
-}
-
-func TestACMEProvider_PebbleIntegration(t *testing.T) {
-	if os.Getenv("PEBBLE_TEST") == "" {
-		t.Skip("set PEBBLE_TEST=1 to run Pebble integration tests")
-	}
-	tmpDir := t.TempDir()
-	pebbleURL := os.Getenv("PEBBLE_URL")
-	if pebbleURL == "" {
-		pebbleURL = "https://localhost:14000/dir"
-	}
-	global := &alaye.Global{
-		Storage: alaye.Storage{
-			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
-			DataDir:  expect.NewFolder(filepath.Join(tmpDir, "data")),
-		},
-		Gossip: alaye.Gossip{SecretKey: "test-secret-1234567890123456"},
-		LetsEncrypt: alaye.LetsEncrypt{
-			Enabled: expect.Active,
-			Email:   "test@pebble.local",
-			Pebble: alaye.Pebble{
-				Enabled:  expect.Active,
-				URL:      pebbleURL,
-				Insecure: expect.Active,
-			},
-		},
-	}
-	hm := discovery.NewHost(expect.NewFolder(tmpDir))
-	mgr := NewManager(testLogger, hm, global, nil)
-	defer mgr.Close()
-	testDomain := "test.pebble.local"
-	cert, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: testDomain})
-	if err != nil {
-		t.Logf("Pebble cert obtain (expected if Pebble not running): %v", err)
-		return
-	}
-	if cert == nil {
-		t.Fatal("cert is nil")
-	}
-	if len(cert.Certificate) == 0 {
-		t.Fatal("cert has no leaf")
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		t.Fatalf("parse leaf: %v", err)
-	}
-	if !leaf.IsCA && leaf.Subject.CommonName == testDomain {
-		t.Logf("obtained cert for %s, valid until %s", testDomain, leaf.NotAfter)
 	}
 }

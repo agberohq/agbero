@@ -10,77 +10,6 @@ import (
 	"time"
 )
 
-func TestServerClientRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	s := NewServer(SocketPath(dir))
-	s.Handle("echo", func(ctx context.Context, in json.RawMessage) (any, error) {
-		var v map[string]any
-		if err := json.Unmarshal(in, &v); err != nil {
-			return nil, err
-		}
-		return v, nil
-	})
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	info, err := os.Stat(SocketPath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("socket mode = %v", info.Mode().Perm())
-	}
-	c, err := Dial(SocketPath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	var out map[string]any
-	if err := c.Call(context.Background(), "echo", map[string]string{"hello": "world"}, &out); err != nil {
-		t.Fatal(err)
-	}
-	if out["hello"] != "world" {
-		t.Fatalf("out = %#v", out)
-	}
-}
-
-func TestMissingServer(t *testing.T) {
-	_, err := Dial(filepath.Join(t.TempDir(), "missing.sock"))
-	if !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestServerCloseRemovesSocket(t *testing.T) {
-	dir := t.TempDir()
-	s := NewServer(SocketPath(dir))
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	_ = s.Close()
-	if _, err := os.Stat(SocketPath(dir)); !os.IsNotExist(err) {
-		t.Fatalf("socket still exists: %v", err)
-	}
-}
-
-func TestServerUnknownOperation(t *testing.T) {
-	dir := t.TempDir()
-	s := NewServer(SocketPath(dir))
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	c, err := Dial(SocketPath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if err := c.Call(context.Background(), "nope", nil, nil); err == nil {
-		t.Fatal("unknown operation succeeded")
-	}
-}
-
 func TestClientDeadline(t *testing.T) {
 	dir := t.TempDir()
 	s := NewServer(SocketPath(dir))
@@ -136,5 +65,76 @@ func TestDialRetryWaitsForServer(t *testing.T) {
 	}
 	if out != "pong" {
 		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestMissingServer(t *testing.T) {
+	_, err := Dial(filepath.Join(t.TempDir(), "missing.sock"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestServerClientRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := NewServer(SocketPath(dir))
+	s.Handle("echo", func(ctx context.Context, in json.RawMessage) (any, error) {
+		var v map[string]any
+		if err := json.Unmarshal(in, &v); err != nil {
+			return nil, err
+		}
+		return v, nil
+	})
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	info, err := os.Stat(SocketPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("socket mode = %v", info.Mode().Perm())
+	}
+	c, err := Dial(SocketPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var out map[string]any
+	if err := c.Call(context.Background(), "echo", map[string]string{"hello": "world"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["hello"] != "world" {
+		t.Fatalf("out = %#v", out)
+	}
+}
+
+func TestServerCloseRemovesSocket(t *testing.T) {
+	dir := t.TempDir()
+	s := NewServer(SocketPath(dir))
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if _, err := os.Stat(SocketPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("socket still exists: %v", err)
+	}
+}
+
+func TestServerUnknownOperation(t *testing.T) {
+	dir := t.TempDir()
+	s := NewServer(SocketPath(dir))
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c, err := Dial(SocketPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Call(context.Background(), "nope", nil, nil); err == nil {
+		t.Fatal("unknown operation succeeded")
 	}
 }

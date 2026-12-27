@@ -12,14 +12,15 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/registration"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 )
 
 type AcmeUser struct {
@@ -28,9 +29,11 @@ type AcmeUser struct {
 	key          crypto.PrivateKey
 }
 
-func (u *AcmeUser) GetEmail() string                        { return u.Email }
+func (u *AcmeUser) GetEmail() string { return u.Email }
+
+func (u *AcmeUser) GetPrivateKey() crypto.PrivateKey { return u.key }
+
 func (u *AcmeUser) GetRegistration() *registration.Resource { return u.Registration }
-func (u *AcmeUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 type ACMEProvider struct {
 	logger     *ll.Logger
@@ -80,6 +83,43 @@ func (p *ACMEProvider) ObtainCert(domain string, setting alaye.LetsEncrypt) (*tl
 
 	_ = p.storage.Save(tlsstore.IssuerACME, domain, certs.Certificate, certs.PrivateKey)
 	return &tlsCert, certs.Certificate, certs.PrivateKey, nil
+}
+
+func (p *ACMEProvider) loadUser(setting alaye.LetsEncrypt) error {
+	if setting.Email == "" {
+		return fmt.Errorf("email is required for Let's Encrypt")
+	}
+	var privateKey crypto.PrivateKey
+
+	// Load exclusively from store
+	_, keyBytes, keyErr := p.storage.Load("acme_account")
+	if keyErr == nil {
+		block, _ := pem.Decode(keyBytes)
+		if block != nil {
+			var err error
+			privateKey, err = x509.ParseECPrivateKey(block.Bytes)
+			if err != nil {
+				privateKey, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+				if err != nil {
+					p.logger.Warn("failed to parse existing account key, generating new one")
+				}
+			}
+		}
+	}
+	if privateKey == nil {
+		var err error
+		privateKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return err
+		}
+		bytes, _ := x509.MarshalECPrivateKey(privateKey.(*ecdsa.PrivateKey))
+		_ = p.storage.Save(tlsstore.IssuerSystem, "acme_account", nil, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: bytes}))
+	}
+	p.user = &AcmeUser{
+		Email: setting.Email,
+		key:   privateKey,
+	}
+	return nil
 }
 
 func (p *ACMEProvider) setupLegoClient(setting alaye.LetsEncrypt) (*lego.Client, error) {
@@ -136,41 +176,4 @@ func (p *ACMEProvider) setupLegoClient(setting alaye.LetsEncrypt) (*lego.Client,
 	}
 
 	return client, nil
-}
-
-func (p *ACMEProvider) loadUser(setting alaye.LetsEncrypt) error {
-	if setting.Email == "" {
-		return fmt.Errorf("email is required for Let's Encrypt")
-	}
-	var privateKey crypto.PrivateKey
-
-	// Load exclusively from store
-	_, keyBytes, keyErr := p.storage.Load("acme_account")
-	if keyErr == nil {
-		block, _ := pem.Decode(keyBytes)
-		if block != nil {
-			var err error
-			privateKey, err = x509.ParseECPrivateKey(block.Bytes)
-			if err != nil {
-				privateKey, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-				if err != nil {
-					p.logger.Warn("failed to parse existing account key, generating new one")
-				}
-			}
-		}
-	}
-	if privateKey == nil {
-		var err error
-		privateKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return err
-		}
-		bytes, _ := x509.MarshalECPrivateKey(privateKey.(*ecdsa.PrivateKey))
-		_ = p.storage.Save(tlsstore.IssuerSystem, "acme_account", nil, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: bytes}))
-	}
-	p.user = &AcmeUser{
-		Email: setting.Email,
-		key:   privateKey,
-	}
-	return nil
 }

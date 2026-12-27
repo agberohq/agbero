@@ -13,6 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/ll"
+	"github.com/yl2chen/cidranger"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -20,8 +23,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/pkg/bot"
 	"github.com/agberohq/agbero/internal/pkg/ja3"
-	"github.com/olekukonko/ll"
-	"github.com/yl2chen/cidranger"
 )
 
 type Inspector struct {
@@ -132,6 +133,26 @@ func New(cfg Config) (*Engine, error) {
 	return e, nil
 }
 
+// Block adds an IP or CIDR range to the persistent ban store. A duration of zero
+// or less means the ban never expires.
+func (e *Engine) Block(ip, reason string, duration time.Duration) error {
+	key, kind := normalizeTarget(ip)
+	now := time.Now()
+	rule := Rule{IP: key, Type: kind, Reason: reason, CreatedAt: now}
+	if duration > 0 {
+		rule.ExpiresAt = now.Add(duration)
+	}
+	return e.store.Add(rule)
+}
+
+// ClearStore removes all ban rules from the persistent store.
+func (e *Engine) ClearStore() error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	return e.store.Clear()
+}
+
 func (e *Engine) Close() error {
 	if e == nil {
 		return nil
@@ -147,15 +168,6 @@ func (e *Engine) Close() error {
 	return e.store.Close()
 }
 
-// Store exposes the underlying ban store so a replacement engine can adopt it
-// during a config reload (see Config.Store).
-func (e *Engine) Store() *Store {
-	if e == nil {
-		return nil
-	}
-	return e.store
-}
-
 // Handler actively checks every packet traversing the mesh configuration boundaries.
 // Applies immediate dropping or payload capturing dependent on rule expressions.
 func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) http.Handler {
@@ -169,8 +181,12 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 			next.ServeHTTP(w, r)
 			return
 		}
-		if ban, err := e.store.GetBan(ip); err == nil && !ban.IsExpired() {
-			e.blockRequest(w, r, "banned_ip", ban.Reason)
+		if ban, err := e.store.GetBan(ip); err == nil {
+			if e.observeOnly(r, "banned_ip") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			e.rejectBanned(w, ban)
 			return
 		}
 		if e.checkRanger(e.whitelistRanger, ip) {
@@ -178,7 +194,14 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 			return
 		}
 		if e.checkRanger(e.blacklistRanger, ip) {
-			e.handleAction(w, r, alaye.Rule{}, "static_blacklist", "blocked_ip")
+			if e.observeOnly(r, "static_blacklist") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			// The config is the record here: storing a ban as well would keep the
+			// address blocked after it is taken off the list.
+			e.logger.Fields("ip", ip, "rule", "static_blacklist").Debug("listed address rejected")
+			e.sendResponse(w, e.resolveAction(alaye.Rule{Type: ruleTypeStatic}).Response, "static_blacklist")
 			return
 		}
 		var bodySample []byte
@@ -206,7 +229,7 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 		}
 		if runGlobal && e.cfg.Rules != nil {
 			if matched, rule := e.evaluateRules(e.cfg.Rules, inspector); matched {
-				if rule.Type == "whitelist" {
+				if rule.Type == "whitelist" || e.observeOnly(r, rule.Name) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -216,7 +239,7 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 		}
 		if contextRoute != nil && contextRoute.Status.Active() && contextRoute.Rules != nil {
 			if matched, rule := e.evaluateRules(contextRoute.Rules, inspector); matched {
-				if rule.Type == "whitelist" {
+				if rule.Type == "whitelist" || e.observeOnly(r, rule.Name) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -228,124 +251,107 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 	})
 }
 
-// loadTrustedProxies populates the trusted ranger from Security.TrustedProxies.
-// Any IP in this set bypasses all WAF checks entirely.
-func (e *Engine) loadTrustedProxies(proxies []string) error {
-	for _, cidr := range proxies {
-		if !strings.Contains(cidr, "/") {
-			cidr += "/32"
-		}
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			return fmt.Errorf("firewall: invalid trusted proxy CIDR %q: %w", cidr, err)
-		}
-		if err := e.trustedRanger.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
-			return fmt.Errorf("firewall: failed to insert trusted proxy %q: %w", cidr, err)
-		}
+// List returns all active ban rules from the persistent store.
+func (e *Engine) List() ([]Rule, error) {
+	if e == nil || e.store == nil {
+		return nil, nil
 	}
-	return nil
+	return e.store.LoadAll()
 }
 
-func (e *Engine) shouldInspectBody(r *http.Request) bool {
-	if !e.cfg.InspectBody {
+// PruneStore removes expired ban rules from the persistent store.
+func (e *Engine) PruneStore() (int, error) {
+	if e == nil || e.store == nil {
+		return 0, nil
+	}
+	return e.store.PruneExpired()
+}
+
+// Store exposes the underlying ban store so a replacement engine can adopt it
+// during a config reload (see Config.Store).
+func (e *Engine) Store() *Store {
+	if e == nil {
+		return nil
+	}
+	return e.store
+}
+
+// Unblock removes an IP or CIDR range from the persistent ban store.
+func (e *Engine) Unblock(ip string) error {
+	key, _ := normalizeTarget(ip)
+	if key != ip {
+		// Bans written before keys were normalized keep their original spelling.
+		if err := e.store.Remove(ip); err != nil {
+			return err
+		}
+	}
+	return e.store.Remove(key)
+}
+
+func (e *Engine) checkCondition(c alaye.Condition, in *Inspector) bool {
+	if c.Enabled.NotActive() {
 		return false
 	}
-	if r.ContentLength == 0 {
-		return false
-	}
-	ct := r.Header.Get("Content-Type")
-	if ct == "" && len(e.cfg.InspectContentTypes) > 0 {
-		return false
-	}
-	for _, allowed := range e.cfg.InspectContentTypes {
-		if strings.Contains(ct, allowed) {
-			return true
+	var val string
+	switch c.Location {
+	case "ip":
+		val = in.IP
+	case "path", "uri":
+		val = in.Req.URL.Path
+	case "method":
+		val = in.Req.Method
+	case "header", "headers":
+		val = in.Req.Header.Get(c.Key)
+	case "query":
+		val = in.Req.URL.Query().Get(c.Key)
+	case "body":
+		if len(in.Body) > 0 {
+			val = string(in.Body)
+		}
+	case "bot":
+		if in.IsBot {
+			val = "true"
+		} else {
+			val = "false"
 		}
 	}
-	return false
-}
-
-func (e *Engine) peekBody(r *http.Request) ([]byte, error) {
-	limit := e.cfg.MaxInspectBytes
-	if r.ContentLength > 0 && r.ContentLength < limit {
-		limit = r.ContentLength
+	if c.IgnoreCase {
+		val = strings.ToLower(val)
 	}
-	sample := make([]byte, limit)
-	n, err := io.ReadFull(r.Body, sample)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, err
-	}
-	sample = sample[:n]
-	r.Body = &readCloserWrapper{
-		Reader: io.MultiReader(bytes.NewReader(sample), r.Body),
-		Closer: r.Body,
-	}
-	return sample, nil
-}
-
-func (e *Engine) loadStaticRules() error {
-	for _, r := range e.cfg.Rules {
-		if r.Type != "static" && r.Type != "whitelist" {
-			continue
+	match := false
+	if c.Compiled != nil {
+		match = c.Compiled.MatchString(val)
+	} else if c.Pattern != "" {
+		if re, err := regexp.Compile(c.Pattern); err == nil {
+			match = re.MatchString(val)
+		} else {
+			e.logger.Debug("invalid regex pattern in rule", "pattern", c.Pattern)
+			return false
 		}
-		if len(r.Match.IP) > 0 {
-			target := e.blacklistRanger
-			if r.Type == "whitelist" {
-				target = e.whitelistRanger
-			}
-			for _, ipCidr := range r.Match.IP {
-				if !strings.Contains(ipCidr, "/") {
-					ipCidr += "/32"
-				}
-				_, network, err := net.ParseCIDR(ipCidr)
-				if err == nil {
-					_ = target.Insert(cidranger.NewBasicRangerEntry(*network))
-				}
-			}
+	} else {
+		target := c.Value
+		if c.IgnoreCase {
+			target = strings.ToLower(target)
+		}
+		switch c.Operator {
+		case "contains":
+			match = strings.Contains(val, target)
+		case "prefix":
+			match = strings.HasPrefix(val, target)
+		case "suffix":
+			match = strings.HasSuffix(val, target)
+		case "empty":
+			match = val == ""
+		case "missing":
+			match = val == ""
+		default:
+			match = val == target
 		}
 	}
-	return nil
-}
-
-func (e *Engine) checkRanger(ranger cidranger.Ranger, ip string) bool {
-	netIP := net.ParseIP(ip)
-	if netIP == nil {
-		return false
+	if c.Negate {
+		return !match
 	}
-	contains, _ := ranger.Contains(netIP)
-	return contains
-}
-
-// Unblock removes an IP from the persistent ban store.
-func (e *Engine) Unblock(ip string) error { return e.store.Remove(ip) }
-
-// Block adds an IP to the persistent ban store with a reason and expiry duration.
-func (e *Engine) Block(ip, reason string, duration time.Duration) error {
-	return e.store.Add(Rule{
-		IP:        ip,
-		Type:      BlockTypeSingle,
-		Reason:    reason,
-		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(duration),
-	})
-}
-
-func (e *Engine) evaluateRules(rules []alaye.Rule, in *Inspector) (bool, alaye.Rule) {
-	for _, rule := range rules {
-		if !rule.Match.Enabled.Active() {
-			continue
-		}
-		if e.checkMatch(rule.Match, in) {
-			if rule.Type == "dynamic" && rule.Match.Threshold != nil && rule.Match.Threshold.Enabled.Active() {
-				triggered := e.checkThreshold(rule, in)
-				if !triggered {
-					continue
-				}
-			}
-			return true, rule
-		}
-	}
-	return false, alaye.Rule{}
+	return match
 }
 
 func (e *Engine) checkMatch(m alaye.Match, in *Inspector) bool {
@@ -464,70 +470,13 @@ func (e *Engine) checkMatch(m alaye.Match, in *Inspector) bool {
 	return true
 }
 
-func (e *Engine) checkCondition(c alaye.Condition, in *Inspector) bool {
-	if c.Enabled.NotActive() {
+func (e *Engine) checkRanger(ranger cidranger.Ranger, ip string) bool {
+	netIP := net.ParseIP(ip)
+	if netIP == nil {
 		return false
 	}
-	var val string
-	switch c.Location {
-	case "ip":
-		val = in.IP
-	case "path", "uri":
-		val = in.Req.URL.Path
-	case "method":
-		val = in.Req.Method
-	case "header", "headers":
-		val = in.Req.Header.Get(c.Key)
-	case "query":
-		val = in.Req.URL.Query().Get(c.Key)
-	case "body":
-		if len(in.Body) > 0 {
-			val = string(in.Body)
-		}
-	case "bot":
-		if in.IsBot {
-			val = "true"
-		} else {
-			val = "false"
-		}
-	}
-	if c.IgnoreCase {
-		val = strings.ToLower(val)
-	}
-	match := false
-	if c.Compiled != nil {
-		match = c.Compiled.MatchString(val)
-	} else if c.Pattern != "" {
-		if re, err := regexp.Compile(c.Pattern); err == nil {
-			match = re.MatchString(val)
-		} else {
-			e.logger.Debug("invalid regex pattern in rule", "pattern", c.Pattern)
-			return false
-		}
-	} else {
-		target := c.Value
-		if c.IgnoreCase {
-			target = strings.ToLower(target)
-		}
-		switch c.Operator {
-		case "contains":
-			match = strings.Contains(val, target)
-		case "prefix":
-			match = strings.HasPrefix(val, target)
-		case "suffix":
-			match = strings.HasSuffix(val, target)
-		case "empty":
-			match = val == ""
-		case "missing":
-			match = val == ""
-		default:
-			match = val == target
-		}
-	}
-	if c.Negate {
-		return !match
-	}
-	return match
+	contains, _ := ranger.Contains(netIP)
+	return contains
 }
 
 func (e *Engine) checkThreshold(rule alaye.Rule, in *Inspector) bool {
@@ -574,26 +523,99 @@ func (e *Engine) checkThreshold(rule alaye.Rule, in *Inspector) bool {
 	return count >= int64(t.Count)
 }
 
-// List returns all active ban rules from the persistent store.
-func (e *Engine) List() ([]Rule, error) {
-	if e == nil || e.store == nil {
-		return nil, nil
+func (e *Engine) evaluateRules(rules []alaye.Rule, in *Inspector) (bool, alaye.Rule) {
+	for _, rule := range rules {
+		if !rule.Match.Enabled.Active() {
+			continue
+		}
+		if e.checkMatch(rule.Match, in) {
+			if rule.Type == "dynamic" && rule.Match.Threshold != nil && rule.Match.Threshold.Enabled.Active() {
+				triggered := e.checkThreshold(rule, in)
+				if !triggered {
+					continue
+				}
+			}
+			return true, rule
+		}
 	}
-	return e.store.LoadAll()
+	return false, alaye.Rule{}
 }
 
-// ClearStore removes all ban rules from the persistent store.
-func (e *Engine) ClearStore() error {
-	if e == nil || e.store == nil {
-		return nil
+func (e *Engine) loadStaticRules() error {
+	for _, r := range e.cfg.Rules {
+		if r.Type != "static" && r.Type != "whitelist" {
+			continue
+		}
+		if len(r.Match.IP) > 0 {
+			target := e.blacklistRanger
+			if r.Type == "whitelist" {
+				target = e.whitelistRanger
+			}
+			for _, ipCidr := range r.Match.IP {
+				if !strings.Contains(ipCidr, "/") {
+					ipCidr += "/32"
+				}
+				_, network, err := net.ParseCIDR(ipCidr)
+				if err == nil {
+					_ = target.Insert(cidranger.NewBasicRangerEntry(*network))
+				}
+			}
+		}
 	}
-	return e.store.Clear()
+	return nil
 }
 
-// PruneStore removes expired ban rules from the persistent store.
-func (e *Engine) PruneStore() (int, error) {
-	if e == nil || e.store == nil {
-		return 0, nil
+// loadTrustedProxies populates the trusted ranger from Security.TrustedProxies.
+// Any IP in this set bypasses all WAF checks entirely.
+func (e *Engine) loadTrustedProxies(proxies []string) error {
+	for _, cidr := range proxies {
+		if !strings.Contains(cidr, "/") {
+			cidr += "/32"
+		}
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return fmt.Errorf("firewall: invalid trusted proxy CIDR %q: %w", cidr, err)
+		}
+		if err := e.trustedRanger.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
+			return fmt.Errorf("firewall: failed to insert trusted proxy %q: %w", cidr, err)
+		}
 	}
-	return e.store.PruneExpired()
+	return nil
+}
+
+func (e *Engine) peekBody(r *http.Request) ([]byte, error) {
+	limit := e.cfg.MaxInspectBytes
+	if r.ContentLength > 0 && r.ContentLength < limit {
+		limit = r.ContentLength
+	}
+	sample := make([]byte, limit)
+	n, err := io.ReadFull(r.Body, sample)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	sample = sample[:n]
+	r.Body = &readCloserWrapper{
+		Reader: io.MultiReader(bytes.NewReader(sample), r.Body),
+		Closer: r.Body,
+	}
+	return sample, nil
+}
+
+func (e *Engine) shouldInspectBody(r *http.Request) bool {
+	if !e.cfg.InspectBody {
+		return false
+	}
+	if r.ContentLength == 0 {
+		return false
+	}
+	ct := r.Header.Get("Content-Type")
+	if ct == "" && len(e.cfg.InspectContentTypes) > 0 {
+		return false
+	}
+	for _, allowed := range e.cfg.InspectContentTypes {
+		if strings.Contains(ct, allowed) {
+			return true
+		}
+	}
+	return false
 }

@@ -87,6 +87,32 @@ func (r *Report) checkLogs(g *alaye.Global, p Paths, opts Options) {
 	r.add("Logs", "Log errors", checkStatus, checkDetail, checkFix)
 }
 
+func (r *Report) checkVictoriaLogs(g *alaye.Global, opts Options) {
+	if g == nil || !g.Logging.Victoria.Enabled.Active() {
+		return
+	}
+	raw := strings.TrimSpace(g.Logging.Victoria.URL)
+	if raw == "" {
+		raw = "http://localhost:9428"
+	}
+	target := targetAddress(raw, "http")
+	if target == "" {
+		r.add("Logs", "VictoriaLogs", Warn, "invalid VictoriaLogs URL "+raw, "fix logging.victoria.url")
+		return
+	}
+	if opts.NoLive {
+		r.add("Logs", "VictoriaLogs", Info, "configured at "+raw+" (not probed in offline mode)", "")
+		return
+	}
+	conn, err := net.DialTimeout("tcp", target, opts.Timeout)
+	if err != nil {
+		r.add("Logs", "VictoriaLogs", Warn, "unreachable at "+raw+" ("+err.Error()+"); logs continue on stdout/file", "start VictoriaLogs or disable logging.victoria")
+		return
+	}
+	_ = conn.Close()
+	r.add("Logs", "VictoriaLogs", Pass, "reachable at "+raw, "")
+}
+
 // resolveLogFile accepts a file or a directory of log files. For a directory
 // it selects the most recently modified regular file.
 func resolveLogFile(path string) (file string, size int64, newest bool, err error) {
@@ -165,30 +191,4 @@ func tailLines(path string, n int) ([]string, error) {
 		return lines, err
 	}
 	return lines, nil
-}
-
-func (r *Report) checkVictoriaLogs(g *alaye.Global, opts Options) {
-	if g == nil || !g.Logging.Victoria.Enabled.Active() {
-		return
-	}
-	raw := strings.TrimSpace(g.Logging.Victoria.URL)
-	if raw == "" {
-		raw = "http://localhost:9428"
-	}
-	target := targetAddress(raw, "http")
-	if target == "" {
-		r.add("Logs", "VictoriaLogs", Warn, "invalid VictoriaLogs URL "+raw, "fix logging.victoria.url")
-		return
-	}
-	if opts.NoLive {
-		r.add("Logs", "VictoriaLogs", Info, "configured at "+raw+" (not probed in offline mode)", "")
-		return
-	}
-	conn, err := net.DialTimeout("tcp", target, opts.Timeout)
-	if err != nil {
-		r.add("Logs", "VictoriaLogs", Warn, "unreachable at "+raw+" ("+err.Error()+"); logs continue on stdout/file", "start VictoriaLogs or disable logging.victoria")
-		return
-	}
-	_ = conn.Close()
-	r.add("Logs", "VictoriaLogs", Pass, "reachable at "+raw, "")
 }

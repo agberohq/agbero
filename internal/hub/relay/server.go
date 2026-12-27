@@ -18,11 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/oshodi"
 	"github.com/hashicorp/yamux"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 var relayIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -31,6 +32,11 @@ var relayReservedIDs = map[string]bool{
 	"admin": true, "api": true, "www": true, "mail": true,
 	def.RelayName: true, "_agbero": true, "well-known": true,
 }
+
+var (
+	errSessionClosed = fmt.Errorf("relay: session closed")
+	errStreamLimit   = fmt.Errorf("relay: stream limit reached")
+)
 
 // ServerConfig describes one remote relay listener.
 type ServerConfig struct {
@@ -48,6 +54,38 @@ type ServerConfig struct {
 	// host entry needed for TLS and request matching on {id}.{base}.
 	RegisterHost   func(domain string)
 	UnregisterHost func(domain string)
+}
+
+type tcpListener struct {
+	ln      net.Listener
+	port    int
+	target  string
+	session *session
+}
+
+type udpClient struct {
+	addr   net.Addr
+	tunnel net.Conn
+}
+
+type route struct {
+	id        string
+	path      string
+	domain    string
+	subdomain bool
+	localPath string
+	localHost string
+	proxy     *httputil.ReverseProxy
+	session   *session
+}
+
+type storedRegistration struct {
+	Relay      string             `json:"relay"`
+	BaseDomain string             `json:"base_domain"`
+	Agent      string             `json:"agent"`
+	Active     bool               `json:"active"`
+	Exposes    []registeredExpose `json:"exposes"`
+	UpdatedAt  time.Time          `json:"updated_at"`
 }
 
 // Server accepts agent connections and proxies registered HTTP paths through
@@ -82,56 +120,6 @@ type Server struct {
 	agents *agentStore
 }
 
-type tcpListener struct {
-	ln      net.Listener
-	port    int
-	target  string
-	session *session
-}
-
-type udpListener struct {
-	pc      net.PacketConn
-	port    int
-	target  string
-	session *session
-	mu      sync.Mutex
-	clients map[string]*udpClient
-}
-
-type udpClient struct {
-	addr   net.Addr
-	tunnel net.Conn
-}
-
-type session struct {
-	agent       string
-	control     net.Conn
-	remote      string
-	connectedAt time.Time
-	bytesIn     atomic.Int64
-	bytesOut    atomic.Int64
-	lastError   string
-	lastErrorAt time.Time
-	mux         *yamux.Session
-	mu          sync.Mutex
-	streams     int
-	maxStreams  int
-	done        chan struct{}
-	once        sync.Once
-	reg         registration
-}
-
-type route struct {
-	id        string
-	path      string
-	domain    string
-	subdomain bool
-	localPath string
-	localHost string
-	proxy     *httputil.ReverseProxy
-	session   *session
-}
-
 // NewServer constructs a relay server. It does not listen until Start is called.
 func NewServer(cfg ServerConfig) *Server {
 	if cfg.Logger == nil {
@@ -158,45 +146,12 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 }
 
-func (s *Server) Start() error {
-	if s.cfg.TLSConfig == nil {
-		return fmt.Errorf("relay %q: TLS config is required", s.cfg.Name)
-	}
-	ln, err := tls.Listen("tcp", s.cfg.Listen, s.cfg.TLSConfig)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.ln = ln
-	s.cancel = cancel
-	s.startedAt = time.Now().UTC()
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.acceptLoop(ctx)
-	}()
-	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldListen, s.cfg.Listen, def.FieldDomain, s.cfg.BaseDomain).Info("relay listener started")
-	return nil
-}
-
 // Addr returns the listener address, or an empty string before Start.
 func (s *Server) Addr() string {
 	if s.ln == nil {
 		return ""
 	}
 	return s.ln.Addr().String()
-}
-
-func (s *Server) registerHost(domain string) {
-	if s.cfg.RegisterHost != nil {
-		s.cfg.RegisterHost(domain)
-	}
-}
-
-func (s *Server) unregisterHost(domain string) {
-	if s.cfg.UnregisterHost != nil {
-		s.cfg.UnregisterHost(domain)
-	}
 }
 
 func (s *Server) Close() error {
@@ -245,6 +200,45 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// Matches reports whether this relay handles the request.
+func (s *Server) Matches(r *http.Request) bool { return s.match(r) != nil }
+
+// ServeHTTP proxies a matched request through the agent.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rt := s.match(r)
+	if rt == nil {
+		http.NotFound(w, r)
+		return
+	}
+	cw := &countingWriter{ResponseWriter: w}
+	rt.proxy.ServeHTTP(cw, r)
+	rt.session.bytesOut.Add(cw.n)
+	if r.ContentLength > 0 {
+		rt.session.bytesIn.Add(r.ContentLength)
+	}
+}
+
+func (s *Server) Start() error {
+	if s.cfg.TLSConfig == nil {
+		return fmt.Errorf("relay %q: TLS config is required", s.cfg.Name)
+	}
+	ln, err := tls.Listen("tcp", s.cfg.Listen, s.cfg.TLSConfig)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ln = ln
+	s.cancel = cancel
+	s.startedAt = time.Now().UTC()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.acceptLoop(ctx)
+	}()
+	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldListen, s.cfg.Listen, def.FieldDomain, s.cfg.BaseDomain).Info("relay listener started")
+	return nil
+}
+
 func (s *Server) acceptLoop(ctx context.Context) {
 	for {
 		conn, err := s.ln.Accept()
@@ -261,101 +255,110 @@ func (s *Server) acceptLoop(ctx context.Context) {
 	}
 }
 
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(def.RelayHandshakeTimeout))
-	br := bufio.NewReaderSize(conn, def.RelayBufioBytes)
-	head, err := br.Peek(len(muxMagic))
-	_ = conn.SetDeadline(time.Time{})
-	if err != nil {
-		_ = conn.Close()
-		return
-	}
-	if string(head) == muxMagic {
-		_, _ = br.Discard(len(muxMagic))
-		mux, err := yamux.Server(&muxConn{Conn: conn, r: br}, newMuxConfig())
+func (s *Server) acceptTCP(tl *tcpListener) {
+	for {
+		conn, err := tl.ln.Accept()
 		if err != nil {
-			s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldErr, err).Warn("relay mux handshake failed")
-			_ = conn.Close()
 			return
 		}
-		s.handleMux(ctx, conn, mux)
-		return
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), def.RelayAcceptWait)
+			tunnel, err := tl.session.openWork(ctx, tl.target)
+			cancel()
+			if err != nil {
+				_ = conn.Close()
+				return
+			}
+			defer func() { _ = tunnel.Close() }()
+			defer func() { _ = conn.Close() }()
+			done := make(chan struct{}, 2)
+			go func() {
+				n, _ := io.Copy(tunnel, conn)
+				tl.session.bytesIn.Add(n)
+				done <- struct{}{}
+			}()
+			go func() {
+				n, _ := io.Copy(conn, tunnel)
+				tl.session.bytesOut.Add(n)
+				done <- struct{}{}
+			}()
+			select {
+			case <-done:
+			case <-s.done:
+			}
+		}()
 	}
-	s.handleRaw(conn, br)
 }
 
-// handleMux accepts the single control stream of a muxed agent connection.
-// Work streams are opened by the relay from the same yamux session.
-func (s *Server) handleMux(ctx context.Context, raw net.Conn, mux *yamux.Session) {
-	defer func() { _ = mux.Close() }()
-	stream, err := mux.AcceptStream()
-	if err != nil {
-		return
+func (s *Server) applyRegistration(sess *session, reg registration) error {
+	for _, ex := range reg.Exposes {
+		if err := s.validateExposure(ex); err != nil {
+			return err
+		}
 	}
-	_ = stream.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
-	var h hello
-	if err := readFrame(stream, &h); err != nil {
-		return
-	}
-	_ = stream.SetReadDeadline(time.Time{})
-	if h.Kind != frameControl {
-		_ = writeFrame(stream, ack{Error: "control stream required"})
-		return
-	}
-	if !relayIDPattern.MatchString(h.Agent) || relayReservedIDs[h.Agent] {
-		_ = writeFrame(stream, ack{Error: "invalid agent id"})
-		return
-	}
-	credential, err := s.authenticate(h)
-	if err != nil {
-		_ = writeFrame(stream, ack{Error: err.Error()})
-		return
-	}
-	if err := writeFrame(stream, controlAck(credential)); err != nil {
-		return
-	}
-	_ = stream.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
-	var reg registration
-	if err := readFrame(stream, &reg); err != nil {
-		return
-	}
-	_ = stream.SetReadDeadline(time.Time{})
-	s.handleControl(ctx, stream, mux, raw.RemoteAddr().String(), h.Agent, reg)
-}
 
-// handleRaw serves the pre-mux check protocol. Old agents that still use data
-// connections get an explicit upgrade error instead of hanging.
-func (s *Server) handleRaw(conn net.Conn, r io.Reader) {
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
-	var h hello
-	if err := readFrame(r, &h); err != nil {
-		return
+	keys := registrationKeys(reg)
+	seenKeys := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if seenKeys[key] {
+			return fmt.Errorf("relay: duplicate exposure %q in registration", key)
+		}
+		seenKeys[key] = true
 	}
-	_ = conn.SetReadDeadline(time.Time{})
-	if h.Kind == frameCheck {
-		expected := s.cfg.EnrollToken
-		if s.cfg.EnrollTokenFunc != nil {
-			expected = s.cfg.EnrollTokenFunc()
-		}
-		ok := false
-		if h.EnrollToken != "" {
-			ok = subtle.ConstantTimeCompare([]byte(h.EnrollToken), []byte(expected)) == 1
-		} else if h.Token != "" {
-			ok = s.agents.verifyCredential(h.Agent, h.Token)
-		}
-		if ok {
-			// An authenticated check also gets the relay's view of the agent so
-			// the agent host can diagnose the tunnel without the admin API.
-			// Relays that predate this send a bare ack, which old and new
-			// doctors both accept.
-			_ = writeFrame(conn, ack{OK: true, Session: s.sessionReport(h.Agent)})
-		} else {
-			_ = writeFrame(conn, ack{Error: def.ErrRelayAuth})
-		}
-		return
+	if !s.agents.claim(sess.agent, keys) {
+		return fmt.Errorf("relay: exposure is already owned by another agent")
 	}
-	_ = writeFrame(conn, ack{Error: "relay protocol requires mux; rebuild the agent"})
+
+	s.mu.Lock()
+	sess.reg = reg
+	s.closeTCPForSessionLocked(sess)
+	s.closeUDPForSessionLocked(sess)
+
+	var removedDomains []string
+	for key, rt := range s.routes {
+		if rt.session == sess {
+			delete(s.routes, key)
+			if rt.subdomain {
+				removedDomains = append(removedDomains, rt.domain)
+			}
+		}
+	}
+
+	for _, ex := range reg.Exposes {
+		if ex.Path {
+			prefix := "/" + ex.ID
+			s.takeRouteLocked(sess, prefix, ex, prefix, false, "")
+		}
+		if ex.Subdomain {
+			domain := ex.ID + "." + s.cfg.BaseDomain
+			s.takeRouteLocked(sess, "sub:"+ex.ID, ex, "", true, domain)
+		}
+		if ex.TCPPort > 0 {
+			s.startTCPLocked(sess, ex)
+		}
+		if ex.UDPPort > 0 {
+			s.startUDPLocked(sess, ex)
+		}
+	}
+	s.persistLocked(sess.agent, reg, true)
+	s.agents.setExposures(sess.agent, reg.Exposes)
+	s.mu.Unlock()
+
+	for _, domain := range removedDomains {
+		s.unregisterHost(domain)
+	}
+	s.mu.RLock()
+	domains := make([]string, 0)
+	for _, rt := range s.routes {
+		if rt.session == sess && rt.subdomain {
+			domains = append(domains, rt.domain)
+		}
+	}
+	s.mu.RUnlock()
+	for _, domain := range domains {
+		s.registerHost(domain)
+	}
+	return nil
 }
 
 func (s *Server) authenticate(h hello) (string, error) {
@@ -380,11 +383,63 @@ func (s *Server) authenticate(h hello) (string, error) {
 	return "", nil
 }
 
-// controlAck builds the acknowledgement sent on the control stream. The
-// advertised heartbeat lets a new agent keep the connection alive through NATs
-// and firewalls; agents that predate it ignore the field.
-func controlAck(credential string) ack {
-	return ack{OK: true, Credential: credential, HeartbeatSeconds: int(def.RelayHeartbeat / time.Second)}
+func (s *Server) closeTCPForSession(sess *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for port, tl := range s.tcpListeners {
+		if tl.session == sess {
+			_ = tl.ln.Close()
+			delete(s.tcpListeners, port)
+		}
+	}
+}
+
+func (s *Server) closeTCPForSessionLocked(sess *session) {
+	for port, tl := range s.tcpListeners {
+		if tl.session == sess {
+			_ = tl.ln.Close()
+			delete(s.tcpListeners, port)
+		}
+	}
+}
+
+func (s *Server) closeUDPForSession(sess *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeUDPForSessionLocked(sess)
+}
+
+func (s *Server) closeUDPForSessionLocked(sess *session) {
+	for port, ul := range s.udpListeners {
+		if ul.session == sess {
+			_ = ul.pc.Close()
+			ul.closeClients()
+			delete(s.udpListeners, port)
+		}
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	_ = conn.SetDeadline(time.Now().Add(def.RelayHandshakeTimeout))
+	br := bufio.NewReaderSize(conn, def.RelayBufioBytes)
+	head, err := br.Peek(len(muxMagic))
+	_ = conn.SetDeadline(time.Time{})
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	if string(head) == muxMagic {
+		_, _ = br.Discard(len(muxMagic))
+		mux, err := yamux.Server(&muxConn{Conn: conn, r: br}, newMuxConfig())
+		if err != nil {
+			s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldErr, err).Warn("relay mux handshake failed")
+			_ = conn.Close()
+			return
+		}
+		s.handleMux(ctx, conn, mux)
+		return
+	}
+	s.handleRaw(conn, br)
 }
 
 func (s *Server) handleControl(ctx context.Context, conn net.Conn, mux *yamux.Session, remote, agent string, reg registration) {
@@ -498,370 +553,117 @@ func (s *Server) handleControl(ctx context.Context, conn net.Conn, mux *yamux.Se
 	sess.close()
 }
 
-func (s *Server) applyRegistration(sess *session, reg registration) error {
-	for _, ex := range reg.Exposes {
-		if err := s.validateExposure(ex); err != nil {
-			return err
-		}
-	}
-
-	keys := registrationKeys(reg)
-	seenKeys := make(map[string]bool, len(keys))
-	for _, key := range keys {
-		if seenKeys[key] {
-			return fmt.Errorf("relay: duplicate exposure %q in registration", key)
-		}
-		seenKeys[key] = true
-	}
-	if !s.agents.claim(sess.agent, keys) {
-		return fmt.Errorf("relay: exposure is already owned by another agent")
-	}
-
-	s.mu.Lock()
-	sess.reg = reg
-	s.closeTCPForSessionLocked(sess)
-	s.closeUDPForSessionLocked(sess)
-
-	var removedDomains []string
-	for key, rt := range s.routes {
-		if rt.session == sess {
-			delete(s.routes, key)
-			if rt.subdomain {
-				removedDomains = append(removedDomains, rt.domain)
-			}
-		}
-	}
-
-	for _, ex := range reg.Exposes {
-		if ex.Path {
-			prefix := "/" + ex.ID
-			s.takeRouteLocked(sess, prefix, ex, prefix, false, "")
-		}
-		if ex.Subdomain {
-			domain := ex.ID + "." + s.cfg.BaseDomain
-			s.takeRouteLocked(sess, "sub:"+ex.ID, ex, "", true, domain)
-		}
-		if ex.TCPPort > 0 {
-			s.startTCPLocked(sess, ex)
-		}
-		if ex.UDPPort > 0 {
-			s.startUDPLocked(sess, ex)
-		}
-	}
-	s.persistLocked(sess.agent, reg, true)
-	s.agents.setExposures(sess.agent, reg.Exposes)
-	s.mu.Unlock()
-
-	for _, domain := range removedDomains {
-		s.unregisterHost(domain)
-	}
-	s.mu.RLock()
-	domains := make([]string, 0)
-	for _, rt := range s.routes {
-		if rt.session == sess && rt.subdomain {
-			domains = append(domains, rt.domain)
-		}
-	}
-	s.mu.RUnlock()
-	for _, domain := range domains {
-		s.registerHost(domain)
-	}
-	return nil
-}
-
-// takeRouteLocked installs the route owned by an exposure. Callers must hold
-// s.mu.
-//
-// A previous control connection of the same agent can still own the route while
-// its cleanup is running in another goroutine. Leaving that route in place
-// would bind public requests to a dead session: they fail with 502, and the
-// route disappears when the dead session is cleaned up, so later requests get
-// 404. The new session takes the route over instead.
-func (s *Server) takeRouteLocked(sess *session, key string, ex registeredExpose, prefix string, subdomain bool, domain string) {
-	if rt, exists := s.routes[key]; exists {
-		if rt.session == sess {
-			return
-		}
-		if rt.session != nil && rt.session.agent != sess.agent {
-			// Another agent owns the key; claims were checked before we got
-			// here, so this is only defensive.
-			return
-		}
-		delete(s.routes, key)
-	}
-	s.routes[key] = s.newRoute(sess, ex, prefix, subdomain, domain)
-}
-
-// noteError records the most recent server-side failure with its time, so the
-// admin and the CLI check can tell a live failure from a historical one.
-func (s *Server) noteError(msg string) {
-	s.mu.Lock()
-	s.lastError = msg
-	s.lastErrorAt = time.Now().UTC()
-	s.mu.Unlock()
-}
-
-func (s *Server) validateExposure(ex registeredExpose) error {
-	if !relayIDPattern.MatchString(ex.ID) || relayReservedIDs[ex.ID] {
-		return fmt.Errorf("relay: invalid or reserved expose id %q", ex.ID)
-	}
-	if ex.Path && !s.cfg.Policy.AllowHTTP {
-		return fmt.Errorf("relay: http paths are disabled")
-	}
-	if ex.Subdomain && !s.cfg.Policy.AllowSubdomain {
-		return fmt.Errorf("relay: subdomains are disabled")
-	}
-	if ex.TCPPort > 0 && !portAllowed(s.cfg.Policy.AllowTCPPorts, ex.TCPPort) {
-		return fmt.Errorf("relay: tcp port %d is not allowed", ex.TCPPort)
-	}
-	if ex.UDPPort > 0 && !portAllowed(s.cfg.Policy.AllowUDPPorts, ex.UDPPort) {
-		return fmt.Errorf("relay: udp port %d is not allowed", ex.UDPPort)
-	}
-	if !ex.Path && !ex.Subdomain && ex.TCPPort == 0 && ex.UDPPort == 0 {
-		return fmt.Errorf("relay: expose %q has no mode", ex.ID)
-	}
-	return nil
-}
-
-type storedRegistration struct {
-	Relay      string             `json:"relay"`
-	BaseDomain string             `json:"base_domain"`
-	Agent      string             `json:"agent"`
-	Active     bool               `json:"active"`
-	Exposes    []registeredExpose `json:"exposes"`
-	UpdatedAt  time.Time          `json:"updated_at"`
-}
-
-func (s *Server) persistLocked(agent string, reg registration, active bool) {
-	if s.store == nil {
-		return
-	}
-	key := []byte(s.cfg.BaseDomain + "/" + agent)
-	if !active && len(reg.Exposes) == 0 {
-		_ = s.store.Delete(key)
-		return
-	}
-	rec := storedRegistration{
-		Relay:      s.cfg.Name,
-		BaseDomain: s.cfg.BaseDomain,
-		Agent:      agent,
-		Active:     active,
-		Exposes:    reg.Exposes,
-		UpdatedAt:  time.Now().UTC(),
-	}
-	data, err := json.Marshal(rec)
-	if err == nil {
-		_ = s.store.Set(key, data)
-	}
-}
-
-func (s *Server) startTCPLocked(sess *session, ex registeredExpose) {
-	if !portAllowed(s.cfg.Policy.AllowTCPPorts, ex.TCPPort) {
-		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.TCPPort).Warn("relay tcp port rejected")
-		return
-	}
-	host := def.RelayBindAny
-	if h, _, err := net.SplitHostPort(s.cfg.Listen); err == nil && h != "" {
-		host = h
-	}
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", ex.TCPPort))
-	ln, err := net.Listen(def.TCP, addr)
+// handleMux accepts the single control stream of a muxed agent connection.
+// Work streams are opened by the relay from the same yamux session.
+func (s *Server) handleMux(ctx context.Context, raw net.Conn, mux *yamux.Session) {
+	defer func() { _ = mux.Close() }()
+	stream, err := mux.AcceptStream()
 	if err != nil {
-		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldAddr, addr, def.FieldErr, err).Error("relay tcp listener failed")
 		return
 	}
-	tl := &tcpListener{ln: ln, port: ex.TCPPort, target: ex.ID, session: sess}
-	s.tcpListeners[ex.TCPPort] = tl
-	go s.acceptTCP(tl)
-	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.TCPPort).Info("relay tcp listener started")
-}
-
-func (s *Server) acceptTCP(tl *tcpListener) {
-	for {
-		conn, err := tl.ln.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), def.RelayAcceptWait)
-			tunnel, err := tl.session.openWork(ctx, tl.target)
-			cancel()
-			if err != nil {
-				_ = conn.Close()
-				return
-			}
-			defer func() { _ = tunnel.Close() }()
-			defer func() { _ = conn.Close() }()
-			done := make(chan struct{}, 2)
-			go func() {
-				n, _ := io.Copy(tunnel, conn)
-				tl.session.bytesIn.Add(n)
-				done <- struct{}{}
-			}()
-			go func() {
-				n, _ := io.Copy(conn, tunnel)
-				tl.session.bytesOut.Add(n)
-				done <- struct{}{}
-			}()
-			select {
-			case <-done:
-			case <-s.done:
-			}
-		}()
-	}
-}
-
-func (s *Server) closeTCPForSessionLocked(sess *session) {
-	for port, tl := range s.tcpListeners {
-		if tl.session == sess {
-			_ = tl.ln.Close()
-			delete(s.tcpListeners, port)
-		}
-	}
-}
-
-func (s *Server) closeTCPForSession(sess *session) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for port, tl := range s.tcpListeners {
-		if tl.session == sess {
-			_ = tl.ln.Close()
-			delete(s.tcpListeners, port)
-		}
-	}
-}
-
-func portAllowed(ranges []string, port int) bool {
-	for _, raw := range ranges {
-		parts := strings.Split(strings.TrimSpace(raw), "-")
-		if len(parts) == 0 {
-			continue
-		}
-		start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-		if err != nil {
-			continue
-		}
-		end := start
-		if len(parts) == 2 {
-			end, err = strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err != nil {
-				continue
-			}
-		}
-		if port >= start && port <= end {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) startUDPLocked(sess *session, ex registeredExpose) {
-	if !portAllowed(s.cfg.Policy.AllowUDPPorts, ex.UDPPort) {
-		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.UDPPort).Warn("relay udp port rejected")
+	_ = stream.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
+	var h hello
+	if err := readFrame(stream, &h); err != nil {
 		return
 	}
-	host := def.RelayBindAny
-	if h, _, err := net.SplitHostPort(s.cfg.Listen); err == nil && h != "" {
-		host = h
+	_ = stream.SetReadDeadline(time.Time{})
+	if h.Kind != frameControl {
+		_ = writeFrame(stream, ack{Error: "control stream required"})
+		return
 	}
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", ex.UDPPort))
-	pc, err := net.ListenPacket("udp", addr)
+	if !relayIDPattern.MatchString(h.Agent) || relayReservedIDs[h.Agent] {
+		_ = writeFrame(stream, ack{Error: "invalid agent id"})
+		return
+	}
+	credential, err := s.authenticate(h)
 	if err != nil {
-		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldAddr, addr, def.FieldErr, err).Error("relay udp listener failed")
+		_ = writeFrame(stream, ack{Error: err.Error()})
 		return
 	}
-	ul := &udpListener{pc: pc, port: ex.UDPPort, target: ex.ID, session: sess, clients: make(map[string]*udpClient)}
-	s.udpListeners[ex.UDPPort] = ul
-	go s.serveUDP(ul)
-	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.UDPPort).Info("relay udp listener started")
+	if err := writeFrame(stream, controlAck(credential)); err != nil {
+		return
+	}
+	_ = stream.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
+	var reg registration
+	if err := readFrame(stream, &reg); err != nil {
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+	s.handleControl(ctx, stream, mux, raw.RemoteAddr().String(), h.Agent, reg)
 }
 
-func (s *Server) serveUDP(ul *udpListener) {
-	buf := make([]byte, def.RelayUDPBufferBytes)
-	for {
-		n, addr, err := ul.pc.ReadFrom(buf)
-		if err != nil {
-			return
+// handleRaw serves the pre-mux check protocol. Old agents that still use data
+// connections get an explicit upgrade error instead of hanging.
+func (s *Server) handleRaw(conn net.Conn, r io.Reader) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetReadDeadline(time.Now().Add(def.RelayHandshakeTimeout))
+	var h hello
+	if err := readFrame(r, &h); err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	if h.Kind == frameCheck {
+		expected := s.cfg.EnrollToken
+		if s.cfg.EnrollTokenFunc != nil {
+			expected = s.cfg.EnrollTokenFunc()
 		}
-		key := addr.String()
-		ul.mu.Lock()
-		client := ul.clients[key]
-		ul.mu.Unlock()
-
-		if client == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), def.RelayAcceptWait)
-			tunnel, err := ul.session.openWork(ctx, ul.target)
-			cancel()
-			if err != nil {
-				continue
-			}
-			ul.mu.Lock()
-			if existing := ul.clients[key]; existing != nil {
-				_ = tunnel.Close()
-				client = existing
-			} else {
-				client = &udpClient{addr: addr, tunnel: tunnel}
-				ul.clients[key] = client
-				go ul.readUDP(client)
-			}
-			ul.mu.Unlock()
+		ok := false
+		if h.EnrollToken != "" {
+			ok = subtle.ConstantTimeCompare([]byte(h.EnrollToken), []byte(expected)) == 1
+		} else if h.Token != "" {
+			ok = s.agents.verifyCredential(h.Agent, h.Token)
 		}
-
-		if err := writeDatagram(client.tunnel, buf[:n]); err != nil {
-			ul.remove(client)
+		if ok {
+			// An authenticated check also gets the relay's view of the agent so
+			// the agent host can diagnose the tunnel without the admin API.
+			// Relays that predate this send a bare ack, which old and new
+			// doctors both accept.
+			_ = writeFrame(conn, ack{OK: true, Session: s.sessionReport(h.Agent)})
 		} else {
-			ul.session.bytesIn.Add(int64(n))
+			_ = writeFrame(conn, ack{Error: def.ErrRelayAuth})
+		}
+		return
+	}
+	_ = writeFrame(conn, ack{Error: "relay protocol requires mux; rebuild the agent"})
+}
+
+func (s *Server) match(r *http.Request) *route {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	base := strings.ToLower(strings.TrimSpace(s.cfg.BaseDomain))
+
+	if host != base {
+		suffix := "." + base
+		if !strings.HasSuffix(host, suffix) {
+			return nil
+		}
+		id := strings.TrimSuffix(host, suffix)
+		if !relayIDPattern.MatchString(id) {
+			return nil
+		}
+		s.mu.RLock()
+		rt := s.routes["sub:"+id]
+		s.mu.RUnlock()
+		return rt
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best *route
+	for key, rt := range s.routes {
+		if rt.subdomain {
+			continue
+		}
+		if r.URL.Path == key || strings.HasPrefix(r.URL.Path, key+"/") {
+			if best == nil || len(key) > len(best.path) {
+				best = rt
+			}
 		}
 	}
-}
-
-func (ul *udpListener) readUDP(client *udpClient) {
-	for {
-		payload, err := readDatagram(client.tunnel)
-		if err != nil {
-			ul.remove(client)
-			return
-		}
-		ul.session.bytesOut.Add(int64(len(payload)))
-		if _, err := ul.pc.WriteTo(payload, client.addr); err != nil {
-			ul.remove(client)
-			return
-		}
-	}
-}
-
-func (ul *udpListener) remove(client *udpClient) {
-	ul.mu.Lock()
-	if ul.clients[client.addr.String()] == client {
-		delete(ul.clients, client.addr.String())
-	}
-	ul.mu.Unlock()
-	_ = client.tunnel.Close()
-}
-
-func (ul *udpListener) closeClients() {
-	ul.mu.Lock()
-	defer ul.mu.Unlock()
-	for _, c := range ul.clients {
-		_ = c.tunnel.Close()
-	}
-	ul.clients = make(map[string]*udpClient)
-}
-
-func (s *Server) closeUDPForSessionLocked(sess *session) {
-	for port, ul := range s.udpListeners {
-		if ul.session == sess {
-			_ = ul.pc.Close()
-			ul.closeClients()
-			delete(s.udpListeners, port)
-		}
-	}
-}
-
-func (s *Server) closeUDPForSession(sess *session) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeUDPForSessionLocked(sess)
+	return best
 }
 
 func (s *Server) newRoute(sess *session, ex registeredExpose, prefix string, subdomain bool, domain string) *route {
@@ -910,70 +712,268 @@ func (s *Server) newRoute(sess *session, ex registeredExpose, prefix string, sub
 	}
 }
 
-func joinPath(base, suffix string) string {
-	if base == "" {
-		base = "/"
-	}
-	if suffix == "" {
-		suffix = "/"
-	}
-	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
+// noteError records the most recent server-side failure with its time, so the
+// admin and the CLI check can tell a live failure from a historical one.
+func (s *Server) noteError(msg string) {
+	s.mu.Lock()
+	s.lastError = msg
+	s.lastErrorAt = time.Now().UTC()
+	s.mu.Unlock()
 }
 
-func (s *Server) match(r *http.Request) *route {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.ToLower(strings.TrimSpace(host))
-	base := strings.ToLower(strings.TrimSpace(s.cfg.BaseDomain))
-
-	if host != base {
-		suffix := "." + base
-		if !strings.HasSuffix(host, suffix) {
-			return nil
-		}
-		id := strings.TrimSuffix(host, suffix)
-		if !relayIDPattern.MatchString(id) {
-			return nil
-		}
-		s.mu.RLock()
-		rt := s.routes["sub:"+id]
-		s.mu.RUnlock()
-		return rt
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var best *route
-	for key, rt := range s.routes {
-		if rt.subdomain {
-			continue
-		}
-		if r.URL.Path == key || strings.HasPrefix(r.URL.Path, key+"/") {
-			if best == nil || len(key) > len(best.path) {
-				best = rt
-			}
-		}
-	}
-	return best
-}
-
-// Matches reports whether this relay handles the request.
-func (s *Server) Matches(r *http.Request) bool { return s.match(r) != nil }
-
-// ServeHTTP proxies a matched request through the agent.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt := s.match(r)
-	if rt == nil {
-		http.NotFound(w, r)
+func (s *Server) persistLocked(agent string, reg registration, active bool) {
+	if s.store == nil {
 		return
 	}
-	cw := &countingWriter{ResponseWriter: w}
-	rt.proxy.ServeHTTP(cw, r)
-	rt.session.bytesOut.Add(cw.n)
-	if r.ContentLength > 0 {
-		rt.session.bytesIn.Add(r.ContentLength)
+	key := []byte(s.cfg.BaseDomain + "/" + agent)
+	if !active && len(reg.Exposes) == 0 {
+		_ = s.store.Delete(key)
+		return
+	}
+	rec := storedRegistration{
+		Relay:      s.cfg.Name,
+		BaseDomain: s.cfg.BaseDomain,
+		Agent:      agent,
+		Active:     active,
+		Exposes:    reg.Exposes,
+		UpdatedAt:  time.Now().UTC(),
+	}
+	data, err := json.Marshal(rec)
+	if err == nil {
+		_ = s.store.Set(key, data)
+	}
+}
+
+func (s *Server) registerHost(domain string) {
+	if s.cfg.RegisterHost != nil {
+		s.cfg.RegisterHost(domain)
+	}
+}
+
+func (s *Server) serveUDP(ul *udpListener) {
+	buf := make([]byte, def.RelayUDPBufferBytes)
+	for {
+		n, addr, err := ul.pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		key := addr.String()
+		ul.mu.Lock()
+		client := ul.clients[key]
+		ul.mu.Unlock()
+
+		if client == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), def.RelayAcceptWait)
+			tunnel, err := ul.session.openWork(ctx, ul.target)
+			cancel()
+			if err != nil {
+				continue
+			}
+			ul.mu.Lock()
+			if existing := ul.clients[key]; existing != nil {
+				_ = tunnel.Close()
+				client = existing
+			} else {
+				client = &udpClient{addr: addr, tunnel: tunnel}
+				ul.clients[key] = client
+				go ul.readUDP(client)
+			}
+			ul.mu.Unlock()
+		}
+
+		if err := writeDatagram(client.tunnel, buf[:n]); err != nil {
+			ul.remove(client)
+		} else {
+			ul.session.bytesIn.Add(int64(n))
+		}
+	}
+}
+
+func (s *Server) startTCPLocked(sess *session, ex registeredExpose) {
+	if !portAllowed(s.cfg.Policy.AllowTCPPorts, ex.TCPPort) {
+		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.TCPPort).Warn("relay tcp port rejected")
+		return
+	}
+	host := def.RelayBindAny
+	if h, _, err := net.SplitHostPort(s.cfg.Listen); err == nil && h != "" {
+		host = h
+	}
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", ex.TCPPort))
+	ln, err := net.Listen(def.TCP, addr)
+	if err != nil {
+		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldAddr, addr, def.FieldErr, err).Error("relay tcp listener failed")
+		return
+	}
+	tl := &tcpListener{ln: ln, port: ex.TCPPort, target: ex.ID, session: sess}
+	s.tcpListeners[ex.TCPPort] = tl
+	go s.acceptTCP(tl)
+	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.TCPPort).Info("relay tcp listener started")
+}
+
+func (s *Server) startUDPLocked(sess *session, ex registeredExpose) {
+	if !portAllowed(s.cfg.Policy.AllowUDPPorts, ex.UDPPort) {
+		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.UDPPort).Warn("relay udp port rejected")
+		return
+	}
+	host := def.RelayBindAny
+	if h, _, err := net.SplitHostPort(s.cfg.Listen); err == nil && h != "" {
+		host = h
+	}
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", ex.UDPPort))
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldAddr, addr, def.FieldErr, err).Error("relay udp listener failed")
+		return
+	}
+	ul := &udpListener{pc: pc, port: ex.UDPPort, target: ex.ID, session: sess, clients: make(map[string]*udpClient)}
+	s.udpListeners[ex.UDPPort] = ul
+	go s.serveUDP(ul)
+	s.logger.Fields(def.FieldRelay, s.cfg.Name, def.FieldAgent, sess.agent, def.FieldPort, ex.UDPPort).Info("relay udp listener started")
+}
+
+// takeRouteLocked installs the route owned by an exposure. Callers must hold
+// s.mu.
+//
+// A previous control connection of the same agent can still own the route while
+// its cleanup is running in another goroutine. Leaving that route in place
+// would bind public requests to a dead session: they fail with 502, and the
+// route disappears when the dead session is cleaned up, so later requests get
+// 404. The new session takes the route over instead.
+func (s *Server) takeRouteLocked(sess *session, key string, ex registeredExpose, prefix string, subdomain bool, domain string) {
+	if rt, exists := s.routes[key]; exists {
+		if rt.session == sess {
+			return
+		}
+		if rt.session != nil && rt.session.agent != sess.agent {
+			// Another agent owns the key; claims were checked before we got
+			// here, so this is only defensive.
+			return
+		}
+		delete(s.routes, key)
+	}
+	s.routes[key] = s.newRoute(sess, ex, prefix, subdomain, domain)
+}
+
+func (s *Server) unregisterHost(domain string) {
+	if s.cfg.UnregisterHost != nil {
+		s.cfg.UnregisterHost(domain)
+	}
+}
+
+func (s *Server) validateExposure(ex registeredExpose) error {
+	if !relayIDPattern.MatchString(ex.ID) || relayReservedIDs[ex.ID] {
+		return fmt.Errorf("relay: invalid or reserved expose id %q", ex.ID)
+	}
+	if ex.Path && !s.cfg.Policy.AllowHTTP {
+		return fmt.Errorf("relay: http paths are disabled")
+	}
+	if ex.Subdomain && !s.cfg.Policy.AllowSubdomain {
+		return fmt.Errorf("relay: subdomains are disabled")
+	}
+	if ex.TCPPort > 0 && !portAllowed(s.cfg.Policy.AllowTCPPorts, ex.TCPPort) {
+		return fmt.Errorf("relay: tcp port %d is not allowed", ex.TCPPort)
+	}
+	if ex.UDPPort > 0 && !portAllowed(s.cfg.Policy.AllowUDPPorts, ex.UDPPort) {
+		return fmt.Errorf("relay: udp port %d is not allowed", ex.UDPPort)
+	}
+	if !ex.Path && !ex.Subdomain && ex.TCPPort == 0 && ex.UDPPort == 0 {
+		return fmt.Errorf("relay: expose %q has no mode", ex.ID)
+	}
+	return nil
+}
+
+type udpListener struct {
+	pc      net.PacketConn
+	port    int
+	target  string
+	session *session
+	mu      sync.Mutex
+	clients map[string]*udpClient
+}
+
+func (ul *udpListener) closeClients() {
+	ul.mu.Lock()
+	defer ul.mu.Unlock()
+	for _, c := range ul.clients {
+		_ = c.tunnel.Close()
+	}
+	ul.clients = make(map[string]*udpClient)
+}
+
+func (ul *udpListener) readUDP(client *udpClient) {
+	for {
+		payload, err := readDatagram(client.tunnel)
+		if err != nil {
+			ul.remove(client)
+			return
+		}
+		ul.session.bytesOut.Add(int64(len(payload)))
+		if _, err := ul.pc.WriteTo(payload, client.addr); err != nil {
+			ul.remove(client)
+			return
+		}
+	}
+}
+
+func (ul *udpListener) remove(client *udpClient) {
+	ul.mu.Lock()
+	if ul.clients[client.addr.String()] == client {
+		delete(ul.clients, client.addr.String())
+	}
+	ul.mu.Unlock()
+	_ = client.tunnel.Close()
+}
+
+type session struct {
+	agent       string
+	control     net.Conn
+	remote      string
+	connectedAt time.Time
+	bytesIn     atomic.Int64
+	bytesOut    atomic.Int64
+	lastError   string
+	lastErrorAt time.Time
+	mux         *yamux.Session
+	mu          sync.Mutex
+	streams     int
+	maxStreams  int
+	done        chan struct{}
+	once        sync.Once
+	reg         registration
+}
+
+// bye tells the agent why the relay is closing the session. A clean close or a
+// replacement is visible on the agent as a reason; a crash or a dead path shows
+// up as a bare EOF, which distinguishes the two cases.
+func (s *session) bye(reason string) {
+	if s.control == nil {
+		return
+	}
+	_ = s.control.SetWriteDeadline(time.Now().Add(def.RelayByeTimeout))
+	_ = writeFrame(s.control, ack{Error: "relay: " + reason})
+	_ = s.control.SetWriteDeadline(time.Time{})
+}
+
+func (s *session) close() {
+	s.once.Do(func() {
+		close(s.done)
+		if s.mux != nil {
+			_ = s.mux.Close()
+		}
+		if s.control != nil {
+			_ = s.control.Close()
+		}
+	})
+}
+
+// closed reports whether the session has been shut down, which can happen
+// before it is replaced in the server's session map.
+func (s *session) closed() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1013,55 +1013,9 @@ func (s *session) openWork(ctx context.Context, expose string) (net.Conn, error)
 	return ts, nil
 }
 
-var (
-	errSessionClosed = fmt.Errorf("relay: session closed")
-	errStreamLimit   = fmt.Errorf("relay: stream limit reached")
-)
-
-// bye tells the agent why the relay is closing the session. A clean close or a
-// replacement is visible on the agent as a reason; a crash or a dead path shows
-// up as a bare EOF, which distinguishes the two cases.
-func (s *session) bye(reason string) {
-	if s.control == nil {
-		return
-	}
-	_ = s.control.SetWriteDeadline(time.Now().Add(def.RelayByeTimeout))
-	_ = writeFrame(s.control, ack{Error: "relay: " + reason})
-	_ = s.control.SetWriteDeadline(time.Time{})
-}
-
-// closed reports whether the session has been shut down, which can happen
-// before it is replaced in the server's session map.
-func (s *session) closed() bool {
-	select {
-	case <-s.done:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *session) close() {
-	s.once.Do(func() {
-		close(s.done)
-		if s.mux != nil {
-			_ = s.mux.Close()
-		}
-		if s.control != nil {
-			_ = s.control.Close()
-		}
-	})
-}
-
 type countingWriter struct {
 	http.ResponseWriter
 	n int64
-}
-
-func (w *countingWriter) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
-	w.n += int64(n)
-	return n, err
 }
 
 func (w *countingWriter) Flush() {
@@ -1076,6 +1030,53 @@ func (w *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("hijacking not supported")
 	}
 	return h.Hijack()
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
+// controlAck builds the acknowledgement sent on the control stream. The
+// advertised heartbeat lets a new agent keep the connection alive through NATs
+// and firewalls; agents that predate it ignore the field.
+func controlAck(credential string) ack {
+	return ack{OK: true, Credential: credential, HeartbeatSeconds: int(def.RelayHeartbeat / time.Second)}
+}
+
+func joinPath(base, suffix string) string {
+	if base == "" {
+		base = "/"
+	}
+	if suffix == "" {
+		suffix = "/"
+	}
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
+}
+
+func portAllowed(ranges []string, port int) bool {
+	for _, raw := range ranges {
+		parts := strings.Split(strings.TrimSpace(raw), "-")
+		if len(parts) == 0 {
+			continue
+		}
+		start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		end := start
+		if len(parts) == 2 {
+			end, err = strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err != nil {
+				continue
+			}
+		}
+		if port >= start && port <= end {
+			return true
+		}
+	}
+	return false
 }
 
 // registrationKeys is the relay's claim key format for a registration.

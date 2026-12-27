@@ -6,33 +6,27 @@ import (
 	"time"
 )
 
-// Entry — SurrogateTags field
-
-func TestEntry_SurrogateTags_DefaultEmpty(t *testing.T) {
-	e := &Entry{
-		Body:      []byte("hello"),
-		Status:    200,
-		CreatedAt: time.Now(),
+func buildRequest(t *testing.T, path string) *http.Request {
+	t.Helper()
+	r, err := http.NewRequest(http.MethodGet, "http://example.com"+path, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
 	}
-	if len(e.SurrogateTags) != 0 {
-		t.Fatalf("new Entry should have no surrogate tags, got %v", e.SurrogateTags)
-	}
+	return r
 }
 
-func TestEntry_SurrogateTags_Assigned(t *testing.T) {
-	e := &Entry{
-		Body:          []byte("video content"),
-		Status:        200,
-		ContentType:   "video/mp4",
-		SurrogateTags: []string{"video", "product:42"},
-		CreatedAt:     time.Now(),
+func newTestMemoryStore(t *testing.T) Store {
+	t.Helper()
+	s, err := NewStore(&Config{
+		Driver:     "memory",
+		DefaultTTL: time.Minute,
+		MaxItems:   100,
+	})
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
 	}
-	if len(e.SurrogateTags) != 2 {
-		t.Fatalf("expected 2 surrogate tags, got %d", len(e.SurrogateTags))
-	}
-	if e.SurrogateTags[0] != "video" || e.SurrogateTags[1] != "product:42" {
-		t.Fatalf("unexpected tag values: %v", e.SurrogateTags)
-	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
 }
 
 func TestEntry_HasTag(t *testing.T) {
@@ -57,6 +51,16 @@ func TestEntry_HasTag_EmptyTags(t *testing.T) {
 	}
 }
 
+func TestEntry_IsStale_Expired(t *testing.T) {
+	e := &Entry{
+		CreatedAt: time.Now().Add(-10 * time.Minute),
+		TTL:       5 * time.Minute,
+	}
+	if !e.IsStale() {
+		t.Error("entry past TTL should be stale")
+	}
+}
+
 // Entry — IsStale helper
 
 func TestEntry_IsStale_Fresh(t *testing.T) {
@@ -69,16 +73,6 @@ func TestEntry_IsStale_Fresh(t *testing.T) {
 	}
 }
 
-func TestEntry_IsStale_Expired(t *testing.T) {
-	e := &Entry{
-		CreatedAt: time.Now().Add(-10 * time.Minute),
-		TTL:       5 * time.Minute,
-	}
-	if !e.IsStale() {
-		t.Error("entry past TTL should be stale")
-	}
-}
-
 func TestEntry_IsStale_ZeroTTL(t *testing.T) {
 	// Zero TTL means no expiry info — treat as not stale
 	e := &Entry{
@@ -87,6 +81,35 @@ func TestEntry_IsStale_ZeroTTL(t *testing.T) {
 	}
 	if e.IsStale() {
 		t.Error("entry with zero TTL should not be considered stale")
+	}
+}
+
+func TestEntry_SurrogateTags_Assigned(t *testing.T) {
+	e := &Entry{
+		Body:          []byte("video content"),
+		Status:        200,
+		ContentType:   "video/mp4",
+		SurrogateTags: []string{"video", "product:42"},
+		CreatedAt:     time.Now(),
+	}
+	if len(e.SurrogateTags) != 2 {
+		t.Fatalf("expected 2 surrogate tags, got %d", len(e.SurrogateTags))
+	}
+	if e.SurrogateTags[0] != "video" || e.SurrogateTags[1] != "product:42" {
+		t.Fatalf("unexpected tag values: %v", e.SurrogateTags)
+	}
+}
+
+// Entry — SurrogateTags field
+
+func TestEntry_SurrogateTags_DefaultEmpty(t *testing.T) {
+	e := &Entry{
+		Body:      []byte("hello"),
+		Status:    200,
+		CreatedAt: time.Now(),
+	}
+	if len(e.SurrogateTags) != 0 {
+		t.Fatalf("new Entry should have no surrogate tags, got %v", e.SurrogateTags)
 	}
 }
 
@@ -102,27 +125,41 @@ func TestEntry_VaryHeaders_NotAffectedByTagAddition(t *testing.T) {
 	}
 }
 
-func newTestMemoryStore(t *testing.T) Store {
-	t.Helper()
-	s, err := NewStore(&Config{
-		Driver:     "memory",
-		DefaultTTL: time.Minute,
-		MaxItems:   100,
-	})
-	if err != nil {
-		t.Fatalf("failed to create memory store: %v", err)
+func TestMemoryStore_PurgeByTag_EmptyStore(t *testing.T) {
+	s := newTestMemoryStore(t)
+	if err := s.Purge("anything"); err != nil {
+		t.Fatalf("PurgeByTag on empty store should not error: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
 }
 
-func buildRequest(t *testing.T, path string) *http.Request {
-	t.Helper()
-	r, err := http.NewRequest(http.MethodGet, "http://example.com"+path, nil)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
+func TestMemoryStore_PurgeByTag_EntryWithNoTags(t *testing.T) {
+	s := newTestMemoryStore(t)
+
+	key := Key(buildRequest(t, "/notag"), nil)
+	s.Set(key, &Entry{Body: []byte("ok"), Status: 200}, time.Minute)
+
+	if err := s.Purge("anything"); err != nil {
+		t.Fatalf("PurgeByTag should not error: %v", err)
 	}
-	return r
+
+	if _, ok := s.Get(key); !ok {
+		t.Error("entry with no tags should survive PurgeByTag")
+	}
+}
+
+func TestMemoryStore_PurgeByTag_NoMatch(t *testing.T) {
+	s := newTestMemoryStore(t)
+
+	key := Key(buildRequest(t, "/x"), nil)
+	s.Set(key, &Entry{Body: []byte("x"), Status: 200, SurrogateTags: []string{"foo"}}, time.Minute)
+
+	if err := s.Purge("bar"); err != nil {
+		t.Fatalf("PurgeByTag with no matching tags should not error: %v", err)
+	}
+
+	if _, ok := s.Get(key); !ok {
+		t.Error("untagged entry should not have been purged")
+	}
 }
 
 func TestMemoryStore_PurgeByTag_RemovesMatchingEntries(t *testing.T) {
@@ -148,43 +185,6 @@ func TestMemoryStore_PurgeByTag_RemovesMatchingEntries(t *testing.T) {
 	}
 	if _, ok := s.Get(key3); !ok {
 		t.Error("key3 (not tagged product:1) should still exist")
-	}
-}
-
-func TestMemoryStore_PurgeByTag_NoMatch(t *testing.T) {
-	s := newTestMemoryStore(t)
-
-	key := Key(buildRequest(t, "/x"), nil)
-	s.Set(key, &Entry{Body: []byte("x"), Status: 200, SurrogateTags: []string{"foo"}}, time.Minute)
-
-	if err := s.Purge("bar"); err != nil {
-		t.Fatalf("PurgeByTag with no matching tags should not error: %v", err)
-	}
-
-	if _, ok := s.Get(key); !ok {
-		t.Error("untagged entry should not have been purged")
-	}
-}
-
-func TestMemoryStore_PurgeByTag_EmptyStore(t *testing.T) {
-	s := newTestMemoryStore(t)
-	if err := s.Purge("anything"); err != nil {
-		t.Fatalf("PurgeByTag on empty store should not error: %v", err)
-	}
-}
-
-func TestMemoryStore_PurgeByTag_EntryWithNoTags(t *testing.T) {
-	s := newTestMemoryStore(t)
-
-	key := Key(buildRequest(t, "/notag"), nil)
-	s.Set(key, &Entry{Body: []byte("ok"), Status: 200}, time.Minute)
-
-	if err := s.Purge("anything"); err != nil {
-		t.Fatalf("PurgeByTag should not error: %v", err)
-	}
-
-	if _, ok := s.Get(key); !ok {
-		t.Error("entry with no tags should survive PurgeByTag")
 	}
 }
 

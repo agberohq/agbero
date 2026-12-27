@@ -8,14 +8,23 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/klauspost/compress/gzip"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 const (
 	baseDecimalFormat = 10
 	hexDecimalFormat  = 16
+)
+
+const (
+	dynamicGzMaxCacheSize = 512 * def.WebDynamicGzMinBytes
+	dynamicGzMinSize      = def.WebDynamicGzMinBytes
+	dynamicGzTTL          = 60 * time.Second
+	gzCacheTTL            = 60 * time.Second
+	phpTimeout            = 30 * time.Second
 )
 
 var (
@@ -32,17 +41,13 @@ var mdPageHTML string
 var mdBrowseHTML string
 
 var (
-	dirTmpl      = template.Must(template.New("dir").Parse(webDirHTML))
-	mdPageTmpl   = template.Must(template.New("md").Parse(mdPageHTML))
-	mdBrowseTmpl = template.Must(template.New("md-browse").Parse(mdBrowseHTML))
+	dirTmpl        = template.Must(template.New("dir").Parse(webDirHTML))
+	dynamicGzCache = mappo.NewCache(mappo.CacheOptions{MaximumSize: 256})
+	fingerprintRe  = regexp.MustCompile(`(?i)(?:[._-])[a-f0-9]{8,}(?:[._-])`)
 
 	gzExistsCache = mappo.NewCache(mappo.CacheOptions{
 		MaximumSize: def.CacheMax,
 	})
-
-	dynamicGzCache = mappo.NewCache(mappo.CacheOptions{MaximumSize: 256})
-
-	fingerprintRe = regexp.MustCompile(`(?i)(?:[._-])[a-f0-9]{8,}(?:[._-])`)
 
 	gzWriterPool = sync.Pool{
 		New: func() any {
@@ -50,14 +55,10 @@ var (
 			return w
 		},
 	}
-)
 
-const (
-	gzCacheTTL            = 60 * time.Second
-	phpTimeout            = 30 * time.Second
-	dynamicGzMinSize      = def.WebDynamicGzMinBytes
-	dynamicGzMaxCacheSize = 512 * def.WebDynamicGzMinBytes
-	dynamicGzTTL          = 60 * time.Second
+	mdBrowseTmpl = template.Must(template.New("md-browse").Parse(mdBrowseHTML))
+
+	mdPageTmpl = template.Must(template.New("md").Parse(mdPageHTML))
 )
 
 var compressibleMIME = []string{
@@ -99,22 +100,6 @@ type dynamicGzEntry struct {
 	data    []byte
 	modTime time.Time
 	size    int64
-}
-
-type chromaPreWrapper struct{}
-
-func (chromaPreWrapper) Start(code bool, _ string) string {
-	if code {
-		return `<pre class="chroma"><code>`
-	}
-	return `<pre class="chroma">`
-}
-
-func (chromaPreWrapper) End(code bool) string {
-	if code {
-		return `</code></pre>`
-	}
-	return `</pre>`
 }
 
 func init() {
@@ -164,4 +149,20 @@ func init() {
 	for ext, mimeType := range types {
 		_ = mime.AddExtensionType(ext, mimeType)
 	}
+}
+
+type chromaPreWrapper struct{}
+
+func (chromaPreWrapper) End(code bool) string {
+	if code {
+		return `</code></pre>`
+	}
+	return `</pre>`
+}
+
+func (chromaPreWrapper) Start(code bool, _ string) string {
+	if code {
+		return `<pre class="chroma"><code>`
+	}
+	return `<pre class="chroma">`
 }

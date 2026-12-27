@@ -10,16 +10,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/revoke"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
 )
 
 var (
 	logger = ll.New("test").Disable()
 )
+
+func jsonRequest(t *testing.T, method, path string, body map[string]any) *http.Request {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(body); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+// Helper functions
+
+func revokeRequest(t *testing.T, jti, service string, expiresAt time.Time) *http.Request {
+	t.Helper()
+	body := map[string]any{
+		"jti":        jti,
+		"service":    service,
+		"expires_at": expiresAt.Format(time.RFC3339),
+	}
+	return jsonRequest(t, http.MethodPost, "/auto/revoke", body)
+}
 
 func TestRevokeHandler(t *testing.T) {
 
@@ -181,27 +205,4 @@ func TestRevokeHandler(t *testing.T) {
 			t.Fatal("expected revoke.New to fail for an invalid database path")
 		}
 	})
-}
-
-// Helper functions
-
-func revokeRequest(t *testing.T, jti, service string, expiresAt time.Time) *http.Request {
-	t.Helper()
-	body := map[string]any{
-		"jti":        jti,
-		"service":    service,
-		"expires_at": expiresAt.Format(time.RFC3339),
-	}
-	return jsonRequest(t, http.MethodPost, "/auto/revoke", body)
-}
-
-func jsonRequest(t *testing.T, method, path string, body map[string]any) *http.Request {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(body); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(method, path, &buf)
-	req.Header.Set("Content-Type", "application/json")
-	return req
 }

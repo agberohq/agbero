@@ -3,26 +3,14 @@ package helper
 import (
 	"os"
 
+	keeperlib "github.com/agberohq/keeper"
+
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 	"github.com/agberohq/agbero/internal/setup"
-	keeperlib "github.com/agberohq/keeper"
 )
-
-type Admin struct {
-	p   *Helper
-	ctl *secrets.ControlClient
-}
-
-// WithControl routes Keeper reads and writes through a running service's
-// control socket. The service holds the Keeper database open, so opening it
-// again from the CLI would block until it times out.
-func (a *Admin) WithControl(c *secrets.ControlClient) *Admin {
-	a.ctl = c
-	return a
-}
 
 // adminKV is the part of Keeper the admin commands need.
 type adminKV interface {
@@ -30,57 +18,9 @@ type adminKV interface {
 	Set(key string, value []byte) error
 }
 
-type controlKV struct{ c *secrets.ControlClient }
-
-func (k controlKV) Get(key string) ([]byte, error) {
-	v, err := k.c.Get(key)
-	if err != nil {
-		return nil, err
-	}
-	if v == "" {
-		return nil, os.ErrNotExist
-	}
-	return []byte(v), nil
-}
-
-func (k controlKV) Set(key string, value []byte) error { return k.c.Set(key, string(value)) }
-
-type keeperKV struct{ k *keeperlib.Keeper }
-
-func (k keeperKV) Get(key string) ([]byte, error)     { return k.k.Get(key) }
-func (k keeperKV) Set(key string, value []byte) error { return k.k.Set(key, value) }
-
-// requireStore returns the running service's Keeper when one is reachable,
-// otherwise the store opened by this process, or fatals with a clear message.
-func (a *Admin) requireStore() adminKV {
-	if a.ctl != nil {
-		return controlKV{a.ctl}
-	}
-	if a.p.Store == nil {
-		a.p.UI().Abort("keeper store is not available — run 'agbero init' first or check AGBERO_KEEPER_PASSPHRASE / keeper.passphrase_file")
-	}
-	return keeperKV{a.p.Store}
-}
-
-func (a *Admin) TOTPSetup(_ string, username string) {
-	if username == "" {
-		a.p.UI().Abort("--user is required")
-	}
-	store := a.requireStore()
-
-	gen := security.NewTOTPGenerator(security.DefaultTOTPConfig())
-	secret, err := gen.GenerateSecret()
-	if err != nil {
-		a.p.UI().Abort("failed to generate TOTP secret: ", err)
-	}
-
-	storeKey := expect.Vault().AdminTOTP(username)
-	if err := store.Set(storeKey, []byte(secret)); err != nil {
-		a.p.UI().Abort("failed to store TOTP secret: ", err)
-	}
-
-	uri := gen.GetProvisioningURI(secret, username)
-	a.renderTOTPQR(username, storeKey, uri, secret)
+type Admin struct {
+	p   *Helper
+	ctl *secrets.ControlClient
 }
 
 func (a *Admin) TOTPQR(_ string, username string) {
@@ -130,6 +70,35 @@ func (a *Admin) TOTPQRPNGFile(_ string, username, outFile string) {
 	})
 }
 
+func (a *Admin) TOTPSetup(_ string, username string) {
+	if username == "" {
+		a.p.UI().Abort("--user is required")
+	}
+	store := a.requireStore()
+
+	gen := security.NewTOTPGenerator(security.DefaultTOTPConfig())
+	secret, err := gen.GenerateSecret()
+	if err != nil {
+		a.p.UI().Abort("failed to generate TOTP secret: ", err)
+	}
+
+	storeKey := expect.Vault().AdminTOTP(username)
+	if err := store.Set(storeKey, []byte(secret)); err != nil {
+		a.p.UI().Abort("failed to store TOTP secret: ", err)
+	}
+
+	uri := gen.GetProvisioningURI(secret, username)
+	a.renderTOTPQR(username, storeKey, uri, secret)
+}
+
+// WithControl routes Keeper reads and writes through a running service's
+// control socket. The service holds the Keeper database open, so opening it
+// again from the CLI would block until it times out.
+func (a *Admin) WithControl(c *secrets.ControlClient) *Admin {
+	a.ctl = c
+	return a
+}
+
 func (a *Admin) renderTOTPQR(username, storeKey, uri, secret string) {
 	u := ui.New()
 	u.Render(func() {
@@ -152,3 +121,36 @@ func (a *Admin) renderTOTPQR(username, storeKey, uri, secret string) {
 		u.InfoLine("Or open the admin UI → Security → TOTP for a scannable QR.")
 	})
 }
+
+// requireStore returns the running service's Keeper when one is reachable,
+// otherwise the store opened by this process, or fatals with a clear message.
+func (a *Admin) requireStore() adminKV {
+	if a.ctl != nil {
+		return controlKV{a.ctl}
+	}
+	if a.p.Store == nil {
+		a.p.UI().Abort("keeper store is not available — run 'agbero init' first or check AGBERO_KEEPER_PASSPHRASE / keeper.passphrase_file")
+	}
+	return keeperKV{a.p.Store}
+}
+
+type controlKV struct{ c *secrets.ControlClient }
+
+func (k controlKV) Get(key string) ([]byte, error) {
+	v, err := k.c.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	if v == "" {
+		return nil, os.ErrNotExist
+	}
+	return []byte(v), nil
+}
+
+func (k controlKV) Set(key string, value []byte) error { return k.c.Set(key, string(value)) }
+
+type keeperKV struct{ k *keeperlib.Keeper }
+
+func (k keeperKV) Get(key string) ([]byte, error) { return k.k.Get(key) }
+
+func (k keeperKV) Set(key string, value []byte) error { return k.k.Set(key, value) }

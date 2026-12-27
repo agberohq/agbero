@@ -8,6 +8,17 @@ import (
 	"github.com/olekukonko/ll"
 )
 
+func TestRecoveryHandlesApplicationPanic(t *testing.T) {
+	h := New(ll.New("recovery/test").Disable())(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+}
+
 func TestRecoveryRepanicsAbortHandler(t *testing.T) {
 	h := New(ll.New("recovery/test").Disable())(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic(http.ErrAbortHandler)
@@ -19,15 +30,4 @@ func TestRecoveryRepanicsAbortHandler(t *testing.T) {
 	}()
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 	t.Fatal("ErrAbortHandler was swallowed")
-}
-
-func TestRecoveryHandlesApplicationPanic(t *testing.T) {
-	h := New(ll.New("recovery/test").Disable())(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		panic("boom")
-	}))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500", rec.Code)
-	}
 }

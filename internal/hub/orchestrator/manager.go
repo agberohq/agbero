@@ -7,20 +7,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/olekukonko/mappo"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/cook"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/olekukonko/mappo"
 )
 
 const (
-	defaultRestartDelay = 5 * time.Second
-	workerSubDir        = "workers"
 	defaultPoolSize     = def.DefaultWorkerPoolSize
+	defaultRestartDelay = 5 * time.Second
 	maxWorkerNameLen    = def.MaxWorkerNameLen
+	workerSubDir        = "workers"
 )
 
 // Config holds all construction-time configuration for a Manager.
@@ -92,6 +93,37 @@ func New(cfg Config) *Manager {
 	}
 }
 
+// AllowedCommands returns a copy of the effective allowlist for introspection.
+func (m *Manager) AllowedCommands() map[string]bool {
+	out := make(map[string]bool, len(m.allowedCommands))
+	for k, v := range m.allowedCommands {
+		out[k] = v
+	}
+	return out
+}
+
+// IsAllowed reports whether the bare executable name is permitted.
+// This is the single authority — WorkerHandler and any other call site
+// must use this rather than inspecting the allowlist directly.
+func (m *Manager) IsAllowed(cmd string) bool {
+	return m.allowedCommands[cmd]
+}
+
+// NewProcess constructs a Process correctly wired to this manager's allowlist
+// and privilege settings. WorkerHandler and other call sites must use this
+// instead of constructing Process directly — it ensures the allowlist is
+// never missing at the point of execution.
+func (m *Manager) NewProcess(cfg alaye.Work, env []string, dir string, logger *ll.Logger) *Process {
+	return &Process{
+		Config:          cfg,
+		Env:             env,
+		Dir:             dir,
+		Logger:          logger,
+		AllowedCommands: m.allowedCommands,
+		DropPrivileges:  m.dropPrivileges,
+	}
+}
+
 // Provision registers and starts all workers declared in route for the
 // given host. RunOnce workers are submitted to the pool; Background
 // workers get a supervised looper.
@@ -138,34 +170,6 @@ func (m *Manager) Provision(host string, route alaye.Route) error {
 	return nil
 }
 
-// WaitRunOnce blocks until every RunOnce task submitted via Provision
-// has finished executing. It does not shut down the pool.
-func (m *Manager) WaitRunOnce() {
-	m.runOnceWg.Wait()
-}
-
-// IsAllowed reports whether the bare executable name is permitted.
-// This is the single authority — WorkerHandler and any other call site
-// must use this rather than inspecting the allowlist directly.
-func (m *Manager) IsAllowed(cmd string) bool {
-	return m.allowedCommands[cmd]
-}
-
-// NewProcess constructs a Process correctly wired to this manager's allowlist
-// and privilege settings. WorkerHandler and other call sites must use this
-// instead of constructing Process directly — it ensures the allowlist is
-// never missing at the point of execution.
-func (m *Manager) NewProcess(cfg alaye.Work, env []string, dir string, logger *ll.Logger) *Process {
-	return &Process{
-		Config:          cfg,
-		Env:             env,
-		Dir:             dir,
-		Logger:          logger,
-		AllowedCommands: m.allowedCommands,
-		DropPrivileges:  m.dropPrivileges,
-	}
-}
-
 // ResolveDir determines the working directory for a worker.
 // ResolveDir determines the working directory for a worker.
 //
@@ -210,6 +214,22 @@ func (m *Manager) ResolveDir(host string, r alaye.Route, w alaye.Work) string {
 	return m.workDir.FilePath(workerSubDir, host, safeName)
 }
 
+// Stop halts all background loopers.
+func (m *Manager) Stop() {
+	m.loopers.Range(func(name string, l *jack.Looper) bool {
+		m.logger.Fields("worker", name).Info("stopping worker")
+		l.Stop()
+		return true
+	})
+	m.loopers.Clear()
+}
+
+// WaitRunOnce blocks until every RunOnce task submitted via Provision
+// has finished executing. It does not shut down the pool.
+func (m *Manager) WaitRunOnce() {
+	m.runOnceWg.Wait()
+}
+
 func (m *Manager) startLooper(name string, proc *Process) {
 	safeName := sanitizeName(name)
 
@@ -223,25 +243,6 @@ func (m *Manager) startLooper(name string, proc *Process) {
 		m.logger.Fields("worker", safeName, "mode", "background").Info("starting background worker")
 		looper.Start()
 	}
-}
-
-// Stop halts all background loopers.
-func (m *Manager) Stop() {
-	m.loopers.Range(func(name string, l *jack.Looper) bool {
-		m.logger.Fields("worker", name).Info("stopping worker")
-		l.Stop()
-		return true
-	})
-	m.loopers.Clear()
-}
-
-// AllowedCommands returns a copy of the effective allowlist for introspection.
-func (m *Manager) AllowedCommands() map[string]bool {
-	out := make(map[string]bool, len(m.allowedCommands))
-	for k, v := range m.allowedCommands {
-		out[k] = v
-	}
-	return out
 }
 
 // helpers

@@ -83,6 +83,12 @@ function engineDraft(r, type) {
     };
 }
 
+// The key as the form's select shows it: '' is the client IP.
+function rateKey(key) {
+    if (!key || key === 'ip') return '';
+    return ['header:X-API-Key', 'header:Authorization'].includes(key) ? key : 'custom';
+}
+
 function extrasDraft(r) {
     const c = r.cache || {}, co = r.cors || {}, rl = r.rate_limit || {}, rule = rl.rule || {}, cp = r.compression || {};
     const fb = r.fallback || {}, hc = r.health_check || {}, wasm = r.wasm || {}, acc = wasm.access || [];
@@ -95,7 +101,7 @@ function extrasDraft(r) {
         cors_enabled: on(co.enabled), cors_origins: (co.allowed_origins || []).join(', '), cors_methods: csv(co.allowed_methods),
         cors_headers: csv(co.allowed_headers), cors_exposed: csv(co.exposed_headers), cors_max_age: co.max_age || 0, cors_credentials: !!co.allow_credentials,
         rate_enabled: on(rl.enabled), rate_ignore_global: !!rl.ignore_global, rate_use_policy: rl.use_policy || '',
-        rate_key: ['ip', 'header', 'path', ''].includes(rule.key || '') ? (rule.key || 'ip') : 'custom', rate_key_custom: rule.key || '',
+        rate_key: rateKey(rule.key), rate_key_custom: rateKey(rule.key) === 'custom' ? rule.key : '',
         rate_requests: rule.requests || 0, rate_window: rule.window || '', rate_burst: rule.burst || 0,
         compression_on: on(cp.enabled), compression_type: cp.type || 'gzip', compression_level: cp.level || 0,
         firewall_enabled: on(r.firewall?.enabled), firewall_ignore_global: !!r.firewall?.ignore_global, firewall_apply_rules: csv(r.firewall?.apply_rules),
@@ -141,6 +147,8 @@ export function hostToDraft(host) {
     const mode = tls.mode === 'letsencrypt' ? 'auto' : (tls.mode || '');
     const d = {
         domain: (h.domains || [])[0] || '',
+        // The form edits one name; the host's other domains ride along unchanged.
+        extra_domains: (h.domains || []).slice(1),
         accept: (h.accept || []).map(a => {
             if (typeof a === 'string') return a;
             if (!a || !a.host) return '';
@@ -181,7 +189,7 @@ export function hostToDraft(host) {
             name: p.name || '', listen: p.listen || '', sni: p.sni || '', strategy: p.strategy || '', max_connections: p.max_connections || 0,
             proxy_protocol: !!p.proxy_protocol, protocol: p.protocol || '', matcher: p.matcher || '', session_ttl: p.session_ttl || '',
             max_sessions: p.max_sessions || 0, backends: (p.backends || []).map(b => ({ address: b.address || '', weight: b.weight || 1 })),
-            hc_interval: hc.interval || '', hc_timeout: hc.timeout || '', hc_send: hc.send || '', hc_expect: hc.expect || '',
+            ...(on(hc.enabled) ? { hc_interval: hc.interval || '', hc_timeout: hc.timeout || '', hc_send: hc.send || '', hc_expect: hc.expect || '' } : {}),
         };
     } else {
         d._routes = (h.routes || []).map((r, i) => ({
@@ -194,8 +202,8 @@ export function hostToDraft(host) {
 }
 
 // formEditCheck decides whether a host can be edited in the form without loss.
-// Both sides go through the server's own renderer (defaults applied, same
-// order), so "identical HCL" means the form reproduces the host exactly.
+// The rebuilt config is compared by the server against the host as stored, so the
+// redacted copy the admin read (secrets are "***") can never leak into the check.
 export async function formEditCheck(api, buildHostConfig, domain, host) {
     const draft = hostToDraft(host);
     let rebuilt;
@@ -204,12 +212,8 @@ export async function formEditCheck(api, buildHostConfig, domain, host) {
     } catch (e) {
         return { ok: false, draft, reason: e.message, diff: [] };
     }
-    const [a, b] = await Promise.all([api.previewHost(domain, host), api.previewHost(domain, rebuilt)]);
-    if (!a?.hcl || !b?.hcl) {
-        return { ok: false, draft, reason: (a?.error || b?.error || 'the server could not render a preview'), diff: [] };
-    }
-    if (a.hcl === b.hcl) return { ok: true, draft };
-    const la = a.hcl.split('\n').map(s => s.trim()), lb = new Set(b.hcl.split('\n').map(s => s.trim()));
-    const diff = la.filter(l => l && !lb.has(l) && l !== '{' && l !== '}').slice(0, 14);
-    return { ok: false, draft, reason: 'the form does not model every setting in this host', diff };
+    const check = await api.compareHostForm(domain, rebuilt);
+    if (check?.identical) return { ok: true, draft };
+    if (check?.error) return { ok: false, draft, reason: check.error, diff: check.diff || [] };
+    return { ok: false, draft, reason: 'the form does not model every setting in this host', diff: check?.diff || [] };
 }

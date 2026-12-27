@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/markbates/goth"
 	"github.com/olekukonko/errors"
+	"golang.org/x/oauth2"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/markbates/goth"
-	"golang.org/x/oauth2"
 )
 
 // Mocks
@@ -27,16 +27,12 @@ type MockProvider struct {
 	Session *MockSession
 }
 
-func (m *MockProvider) Name() string { return "mock" }
 func (m *MockProvider) BeginAuth(state string) (goth.Session, error) {
 	return m.Session, nil
 }
-func (m *MockProvider) UnmarshalSession(data string) (goth.Session, error) {
-	if data == "valid_session_data" {
-		return m.Session, nil
-	}
-	return nil, errors.New("invalid session")
-}
+
+func (m *MockProvider) Debug(debug bool) {}
+
 func (m *MockProvider) FetchUser(session goth.Session) (goth.User, error) {
 	return goth.User{
 		Email:       "test@example.com",
@@ -44,19 +40,31 @@ func (m *MockProvider) FetchUser(session goth.Session) (goth.User, error) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 	}, nil
 }
-func (m *MockProvider) SetName(name string)                                     {}
-func (m *MockProvider) Debug(debug bool)                                        {}
+
+func (m *MockProvider) Name() string { return "mock" }
+
 func (m *MockProvider) RefreshToken(refreshToken string) (*oauth2.Token, error) { return nil, nil }
+
+func (m *MockProvider) SetName(name string) {}
+
+func (m *MockProvider) UnmarshalSession(data string) (goth.Session, error) {
+	if data == "valid_session_data" {
+		return m.Session, nil
+	}
+	return nil, errors.New("invalid session")
+}
 
 type MockSession struct {
 	AuthURL string
 }
 
-func (s *MockSession) GetAuthURL() (string, error) { return s.AuthURL, nil }
-func (s *MockSession) Marshal() string             { return "valid_session_data" }
 func (s *MockSession) Authorize(provider goth.Provider, params goth.Params) (string, error) {
 	return "mock_token_123", nil
 }
+
+func (s *MockSession) GetAuthURL() (string, error) { return s.AuthURL, nil }
+
+func (s *MockSession) Marshal() string { return "valid_session_data" }
 
 // createSignedSessionCookie mirrors signSessionCookie exactly so tests stay
 // in sync with the production format: <base64(token)>.<expiry_unix>.<base64(hmac)>

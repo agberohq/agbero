@@ -283,7 +283,7 @@ Configures reverse proxy backends.
 |-------|------|---------|-------------|
 | `address` | `Address` | *(attr)* | **Required.** Backend address. Schemes: `http://`, `https://`, `tcp://`. |
 | `weight` | `int` | `weight` | Relative weight (default: `1`) |
-| `max_connections` | `int64` | `max_connections` | Maximum concurrent connections to this server |
+| `max_connections` | `int64` | `max_connections` | Maximum concurrent connections to this server. Independently of it, each route of each host serves at most 1024 requests at once; WebSockets, event streams and `streaming` routes do not count. A request that gets no slot within 500 ms is answered with 503 |
 | `criteria` | `Criteria` | `criteria` block | Routing criteria for selective targeting |
 | `streaming` | `Streaming` | `streaming` block | HTTP streaming configuration |
 
@@ -688,7 +688,7 @@ Same as `rule` but named (via label) for reuse across routes via `use_policy`.
 | Field | Type | Description |
 |-------|------|-------------|
 | `rules` | `[]Rule` | Firewall rules |
-| `defaults` | `Defaults` | Default actions for dynamic/static matches |
+| `defaults` | `Defaults` | `dynamic` and `static` blocks: default `action` and `duration` for rules of that type |
 
 ### Route-level (`route.firewall`)
 
@@ -705,7 +705,7 @@ Same as `rule` but named (via label) for reuse across routes via `use_policy`.
 | `description` | `string` | `description` | Human-readable description |
 | `type` | `string` | `type` | `static`, `dynamic`, or `whitelist` |
 | `action` | `string` | `action` | `block`, `throttle`, or `allow` |
-| `duration` | `Duration` | `duration` | Block duration (for dynamic rules) |
+| `duration` | `Duration` | `duration` | How long a match bans the client. `"0"` = permanent. Unset: the default for the rule type, else 24h |
 | `priority` | `int` | `priority` | Lower number = higher priority |
 | `match` | `Match` | `match` block | Match conditions |
 

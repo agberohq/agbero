@@ -12,6 +12,14 @@ type Serverless struct {
 	Workers []Work        `hcl:"work,block" json:"workers"`
 }
 
+func (s Serverless) IsZero() bool {
+	return s.Enabled.IsZero() &&
+		s.Root == "" &&
+		s.Git.IsZero() &&
+		len(s.Replay) == 0 &&
+		len(s.Workers) == 0
+}
+
 // Validate ensures all sub-components of the serverless engine are valid.
 // It iterates through grouped Replay and Work blocks to verify individual settings.
 // NOTE: git-backed serverless is gated at server startup via Security.AllowServerlessGit,
@@ -31,12 +39,4 @@ func (s *Serverless) Validate() error {
 		}
 	}
 	return s.Git.Validate()
-}
-
-func (s Serverless) IsZero() bool {
-	return s.Enabled.IsZero() &&
-		s.Root == "" &&
-		s.Git.IsZero() &&
-		len(s.Replay) == 0 &&
-		len(s.Workers) == 0
 }

@@ -38,6 +38,13 @@ func New() *Controller {
 	return c
 }
 
+// Active returns the number of admitted units still running.
+func (c *Controller) Active() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active
+}
+
 // Admit admits one unit of work. It returns false after Close.
 func (c *Controller) Admit() bool {
 	c.mu.Lock()
@@ -47,6 +54,13 @@ func (c *Controller) Admit() bool {
 	}
 	c.active++
 	return true
+}
+
+// Close rejects future admissions. It does not wait for existing work.
+func (c *Controller) Close() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
 }
 
 // Release marks one admitted unit complete.
@@ -61,20 +75,6 @@ func (c *Controller) Release() {
 		c.cond.Broadcast()
 	}
 	c.mu.Unlock()
-}
-
-// Close rejects future admissions. It does not wait for existing work.
-func (c *Controller) Close() {
-	c.mu.Lock()
-	c.closed = true
-	c.mu.Unlock()
-}
-
-// Active returns the number of admitted units still running.
-func (c *Controller) Active() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.active
 }
 
 // Wait blocks until all admitted work has been released or ctx expires.

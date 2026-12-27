@@ -2,14 +2,27 @@ package zulu
 
 import (
 	"io"
-	mrand "math/rand/v2"
+	"math/rand/v2"
 	"sync"
 	"time"
 
 	"github.com/olekukonko/mappo"
 	"github.com/olekukonko/tablewriter"
+
 	"github.com/olekukonko/tablewriter/tw"
 )
+
+var rngPool = sync.Pool{
+	New: func() any {
+		// Use PCG with seeds from the global random source
+		return rand.New(rand.NewPCG(
+			rand.Uint64(),
+			rand.Uint64(),
+		))
+	},
+}
+
+var ModTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func GetCache[T any](it *mappo.Item) (T, bool) {
 	var zero T
@@ -20,22 +33,12 @@ func GetCache[T any](it *mappo.Item) (T, bool) {
 	return v, ok
 }
 
-var rngPool = sync.Pool{
-	New: func() any {
-		// Use PCG with seeds from the global random source
-		return mrand.New(mrand.NewPCG(
-			mrand.Uint64(),
-			mrand.Uint64(),
-		))
-	},
-}
-
-func Rand() *mrand.Rand {
-	r := rngPool.Get().(*mrand.Rand)
+func Rand() *rand.Rand {
+	r := rngPool.Get().(*rand.Rand)
 	return r
 }
 
-func RandPut(r *mrand.Rand) {
+func RandPut(r *rand.Rand) {
 	rngPool.Put(r)
 }
 
@@ -52,5 +55,3 @@ func Table(output io.Writer) *tablewriter.Table {
 
 	return table
 }
-
-var ModTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

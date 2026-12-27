@@ -3,9 +3,27 @@ package alaye
 import (
 	"html/template"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
+
+type FirewallDefaults struct {
+	Dynamic FirewallDefaultAction `hcl:"dynamic,block" json:"dynamic"`
+	Static  FirewallDefaultAction `hcl:"static,block" json:"static"`
+}
+
+type FirewallDefaultAction struct {
+	Action   string          `hcl:"action,attr" json:"action"`
+	Duration expect.Lifetime `hcl:"duration,attr" json:"duration"`
+}
+
+type FirewallAction struct {
+	Name       string   `hcl:"name,label" json:"name"`
+	Mitigation string   `hcl:"mitigation,attr" json:"mitigation"`
+	Response   Response `hcl:"response,block" json:"response"`
+	Logging    Logging  `hcl:"logging,block" json:"logging"`
+}
 
 type Firewall struct {
 	Status              expect.Toggle    `hcl:"enabled,attr" json:"enabled"`
@@ -61,21 +79,4 @@ func (f FirewallRoute) IsZero() bool {
 		!f.IgnoreGlobal &&
 		len(f.ApplyRules) == 0 &&
 		len(f.Rules) == 0
-}
-
-type FirewallDefaults struct {
-	Dynamic FirewallDefaultAction `hcl:"dynamic,block" json:"dynamic"`
-	Static  FirewallDefaultAction `hcl:"static,block" json:"static"`
-}
-
-type FirewallDefaultAction struct {
-	Action   string          `hcl:"action,attr" json:"action"`
-	Duration expect.Duration `hcl:"duration,attr" json:"duration"`
-}
-
-type FirewallAction struct {
-	Name       string   `hcl:"name,label" json:"name"`
-	Mitigation string   `hcl:"mitigation,attr" json:"mitigation"`
-	Response   Response `hcl:"response,block" json:"response"`
-	Logging    Logging  `hcl:"logging,block" json:"logging"`
 }

@@ -4,8 +4,7 @@
 import { notify } from '../lib/oja.full.esm.js';
 
 export default async function({ find, on, onUnmount, ready, inject }) {
-    const { store, api, utils, oja } = inject('app');
-    const { isOn } = utils;
+    const { store, api, oja } = inject('app');
     const { emit, auth } = oja;
 
     let _pendingSecret = '', _secretRevealed = false, _username = 'admin';
@@ -14,8 +13,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         find('#totpSetupPanel').style.display      = state === 'setup'      ? '' : 'none';
         find('#totpQRPanel').style.display         = state === 'qr'         ? '' : 'none';
         find('#totpConfiguredPanel').style.display = state === 'configured' ? '' : 'none';
-        const badge = find('#totpStatusBadge');
-        if (badge) { badge.textContent = state === 'configured' ? 'Active' : 'Not set up'; badge.className = 'badge ' + (state === 'configured' ? 'success' : ''); }
         const rc = find('#totpResetConfirm'); if (rc) rc.style.display = 'none';
     }
 
@@ -28,7 +25,10 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         }
         const secretEl = find('#totpSecretText');
         if (secretEl) { secretEl.textContent = _pendingSecret; secretEl.style.filter = 'blur(5px)'; }
-        showTOTPState('qr'); find('#totpVerifyCode')?.focus();
+        showTOTPState('qr');
+        const code = find('#totpVerifyCode');
+        if (code) { code.value = ''; code.focus(); }
+        find('#totpVerifyError').style.display = 'none';
     }
 
     function boot() {
@@ -37,13 +37,23 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         const uptime = store.get('lastUptime');
         if (uptime?.system?.uptime) find('#profileSession').textContent = 'Active · ' + uptime.system.uptime;
         find('#profileAuthMethod').textContent = 'Basic Auth + JWT';
-        const cfg  = store.get('lastConfig');
-        const totp = cfg?.global?.admin?.totp;
-        // totp.enabled tells us if TOTP is configured globally.
-        // We can't tell per-user status from config alone — show "configured" if
-        // global TOTP is enabled (meaning it is in use), otherwise show setup option.
-        const totpGlobalEnabled = isOn(totp?.enabled);
-        showTOTPState(totpGlobalEnabled ? 'configured' : 'setup');
+    }
+
+    async function loadTOTP() {
+        const st = await api.fetchTOTPStatus();
+        const enabled = st?.enabled === true, configured = st?.configured === true;
+        showTOTPState(configured ? 'configured' : 'setup');
+        const badge = find('#totpStatusBadge');
+        if (!st || typeof st !== 'object') { badge.textContent = 'Unavailable'; badge.className = 'badge'; return; }
+        badge.textContent = configured ? (enabled ? 'Active' : 'Ready, not enforced') : 'Not set up';
+        badge.className   = 'badge ' + (configured ? (enabled ? 'success' : 'warning') : '');
+        find('#totpConfiguredTitle').textContent = enabled ? 'Login asks for a code' : 'Your authenticator is set up';
+        find('#totpConfiguredText').textContent  = enabled
+            ? 'Every login to your account needs a code from your app.'
+            : 'Login does not ask for a code yet, because two-factor login is off on this server.';
+        // Enforcement is a server-wide config switch, so say so instead of implying
+        // that setting up an app is enough.
+        find('#totpEnforceNote').style.display = enabled ? 'none' : '';
     }
 
     // Revocation boot
@@ -57,6 +67,7 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         } catch {}
     }
     boot();
+    loadTOTP();
 
     on('#revokeCurrentBtn', 'click', async (e, btn) => {
         const errEl = find('#revokeError'); if (errEl) errEl.style.display = 'none';
@@ -76,7 +87,7 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         btn.disabled = true; btn.textContent = 'Generating…';
         const res = await api.setupTOTP();
         btn.disabled = false; btn.textContent = 'Set Up Authenticator';
-        if (!res?.uri) { notify.show(res?.error || 'Failed to generate secret', 'error'); return; }
+        if (!res?.uri) { notify.show(api.hostOpError(res, 'Failed to generate secret'), 'error'); return; }
         _showQR(res);
     });
 
@@ -91,24 +102,31 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         if (el.value.length === 6) find('#totpVerifyBtn')?.click();
     });
 
-    on('#totpVerifyBtn', 'click', () => {
+    on('#totpVerifyBtn', 'click', async (e, btn) => {
         const code = find('#totpVerifyCode').value.trim();
         const errEl = find('#totpVerifyError'); errEl.style.display = 'none';
         if (code.length !== 6) { errEl.textContent = 'Enter the 6-digit code from your app'; errEl.style.display = 'block'; return; }
-        notify.show('TOTP saved — will be required on your next login', 'success');
-        showTOTPState('configured');
+        btn.disabled = true;
+        const res = await api.confirmTOTP(code);
+        btn.disabled = false;
+        if (!api.hostOpOK(res)) { errEl.textContent = api.hostOpError(res, 'Could not verify the code'); errEl.style.display = 'block'; return; }
+        _pendingSecret = '';
+        notify.show('Authenticator set up', 'success');
+        loadTOTP();
     });
 
     on('#totpCopySecret', 'click', () => { navigator.clipboard?.writeText(_pendingSecret).then(() => notify.show('Secret key copied', 'success')).catch(() => notify.show('Copy failed — select the key manually', 'error')); });
-    on('#totpCancelBtn',       'click', () => { showTOTPState('setup'); _pendingSecret = ''; });
-    on('#totpResetBtn',        'click', () => { find('#totpResetConfirm').style.display = ''; });
+    on('#totpCancelBtn',       'click', () => { _pendingSecret = ''; loadTOTP(); });
+    on('#totpResetBtn',        'click', () => { find('#totpResetConfirm').style.display = ''; find('#totpResetCode').value = ''; find('#totpResetCode').focus(); });
     on('#totpResetCancelBtn',  'click', () => { find('#totpResetConfirm').style.display = 'none'; });
     on('#totpResetConfirmBtn', 'click', async (e, btn) => {
-        btn.disabled = true; btn.textContent = 'Resetting…';
-        const res = await api.setupTOTP();
-        btn.disabled = false; btn.textContent = 'Yes, Reset Now';
-        if (res?.uri) { _showQR(res); notify.show('New TOTP secret generated — scan the QR code and verify it', 'success'); }
-        else { notify.show(res?.error || 'Reset failed', 'error'); find('#totpResetConfirm').style.display = 'none'; }
+        const code = find('#totpResetCode').value.trim();
+        if (!code) { notify.show('Enter a current code from your app', 'error'); return; }
+        btn.disabled = true;
+        const res = await api.setupTOTP(code);
+        btn.disabled = false;
+        if (res?.uri) _showQR(res);
+        else notify.show(api.hostOpError(res, 'Could not start the change'), 'error');
     });
 
     onUnmount(() => {});

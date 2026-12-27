@@ -26,14 +26,12 @@ import (
 
 const dnsMinLen = 12
 
-// dnsMatcher implements Matcher for DNS queries.
-type dnsMatcher struct{}
-
 func init() {
 	registerMatcher(&dnsMatcher{})
 }
 
-func (d *dnsMatcher) Name() string { return "dns" }
+// dnsMatcher implements Matcher for DNS queries.
+type dnsMatcher struct{}
 
 // Match extracts the first query domain from a DNS question section.
 // Returns ("", false) for responses (QR=1) and malformed packets.
@@ -61,6 +59,15 @@ func (d *dnsMatcher) Match(data []byte) (string, bool) {
 	}
 
 	return strings.ToLower(domain), true
+}
+
+func (d *dnsMatcher) Name() string { return "dns" }
+
+// IsDNSQuery returns true if data looks like a DNS query datagram.
+// Exported for tests and health executor.
+func IsDNSQuery(data []byte) bool {
+	_, ok := (&dnsMatcher{}).Match(data)
+	return ok
 }
 
 // parseDNSName reads a DNS name from data starting at offset.
@@ -113,11 +120,4 @@ func parseDNSName(data []byte, offset int) (string, bool) {
 	}
 
 	return strings.Join(labels, "."), true
-}
-
-// IsDNSQuery returns true if data looks like a DNS query datagram.
-// Exported for tests and health executor.
-func IsDNSQuery(data []byte) bool {
-	_, ok := (&dnsMatcher{}).Match(data)
-	return ok
 }

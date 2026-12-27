@@ -11,9 +11,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 const (
@@ -34,33 +35,6 @@ type VerifiedToken struct {
 type PPK struct {
 	privateKey ed25519.PrivateKey
 	publicKey  ed25519.PublicKey
-}
-
-func PPKLoad(path string) (*PPK, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	block, _ := pem.Decode(data)
-	if block == nil || block.Type != pemTypePrivateKey {
-		return nil, errors.New("invalid PEM: missing PRIVATE KEY block")
-	}
-
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse private key: %w", err)
-	}
-
-	edKey, ok := key.(ed25519.PrivateKey)
-	if !ok {
-		return nil, errors.New("key is not Ed25519")
-	}
-
-	return &PPK{
-		privateKey: edKey,
-		publicKey:  edKey.Public().(ed25519.PublicKey),
-	}, nil
 }
 
 func NewPPK(path string) error {
@@ -152,14 +126,6 @@ func GeneratePPK() (*PPK, []byte, error) {
 	}, buf.Bytes(), nil
 }
 
-func generateJTI() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
-}
-
 func LoadPPKFromPEM(pemData []byte) (*PPK, error) {
 	block, _ := pem.Decode(pemData)
 	if block == nil || block.Type != pemTypePrivateKey {
@@ -180,4 +146,39 @@ func LoadPPKFromPEM(pemData []byte) (*PPK, error) {
 		privateKey: edKey,
 		publicKey:  edKey.Public().(ed25519.PublicKey),
 	}, nil
+}
+
+func PPKLoad(path string) (*PPK, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != pemTypePrivateKey {
+		return nil, errors.New("invalid PEM: missing PRIVATE KEY block")
+	}
+
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+
+	edKey, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("key is not Ed25519")
+	}
+
+	return &PPK{
+		privateKey: edKey,
+		publicKey:  edKey.Public().(ed25519.PublicKey),
+	}, nil
+}
+
+func generateJTI() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }

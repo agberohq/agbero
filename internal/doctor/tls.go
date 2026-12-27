@@ -52,8 +52,8 @@ func (r *Report) checkTLS(g *alaye.Global, hosts map[string]*alaye.Host, p Paths
 		count     int
 		earliest  time.Time
 		expired   int
-		soon      int
 		parseErrs int
+		soon      int
 	)
 	_ = filepath.WalkDir(p.CertsDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

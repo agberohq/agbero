@@ -12,6 +12,8 @@ type PHP struct {
 	Address string        `hcl:"address,optional" json:"address"` // unix:/path/to.sock OR 127.0.0.1:9000
 }
 
+func (p PHP) IsZero() bool { return p.Enabled.IsZero() && p.Address == "" }
+
 func (p *PHP) Validate() error {
 	if p.Enabled.Inactive() {
 		return nil
@@ -37,5 +39,3 @@ func (p *PHP) Validate() error {
 
 	return nil
 }
-
-func (p PHP) IsZero() bool { return p.Enabled.IsZero() && p.Address == "" }

@@ -40,28 +40,6 @@ func NewIPManager(trustedCIDRs []string) *IPManager {
 	return &IPManager{trusted: cidrs}
 }
 
-func extractIP(addr string) string {
-	idx := strings.LastIndexByte(addr, ':')
-	if idx == -1 {
-		return addr
-	}
-	ip := addr[:idx]
-	if len(ip) > 0 && ip[0] == '[' && ip[len(ip)-1] == ']' {
-		ip = ip[1 : len(ip)-1]
-	}
-
-	// Normalize IPv4-mapped IPv6 addresses so ::ffff:127.0.0.1 becomes 127.0.0.1
-	// This ensures exact string matching works in the firewall and rate limiters.
-	if parsedIP := net.ParseIP(ip); parsedIP != nil {
-		if v4 := parsedIP.To4(); v4 != nil {
-			return v4.String()
-		}
-		return parsedIP.String()
-	}
-
-	return ip
-}
-
 func (m *IPManager) ClientIP(r *http.Request) string {
 	remoteIP := extractIP(r.RemoteAddr)
 
@@ -115,4 +93,26 @@ func (m *IPManager) ClientIP(r *http.Request) string {
 	}
 
 	return remoteIP
+}
+
+func extractIP(addr string) string {
+	idx := strings.LastIndexByte(addr, ':')
+	if idx == -1 {
+		return addr
+	}
+	ip := addr[:idx]
+	if len(ip) > 0 && ip[0] == '[' && ip[len(ip)-1] == ']' {
+		ip = ip[1 : len(ip)-1]
+	}
+
+	// Normalize IPv4-mapped IPv6 addresses so ::ffff:127.0.0.1 becomes 127.0.0.1
+	// This ensures exact string matching works in the firewall and rate limiters.
+	if parsedIP := net.ParseIP(ip); parsedIP != nil {
+		if v4 := parsedIP.To4(); v4 != nil {
+			return v4.String()
+		}
+		return parsedIP.String()
+	}
+
+	return ip
 }

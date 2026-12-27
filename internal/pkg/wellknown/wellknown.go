@@ -7,18 +7,21 @@ import (
 	"github.com/olekukonko/mappo"
 )
 
-// Type represents different types of well-known URIs
-type Type string
-
 const (
 	ACMEChallenge       Type = "acme-challenge"
-	SecurityTXT         Type = "security.txt"
+	Agbero              Type = "agbero"
 	ChangePassword      Type = "change-password"
-	OpenIDConfiguration Type = "openid-configuration"
 	HostMeta            Type = "host-meta"
 	NodeInfo            Type = "nodeinfo"
-	Agbero              Type = "agbero"
+	OpenIDConfiguration Type = "openid-configuration"
+	SecurityTXT         Type = "security.txt"
 )
+
+// concurrent sharded cache storing parsed paths for hot lookups
+var pathPool = mappo.NewSharded[string, *Path]()
+
+// Type represents different types of well-known URIs
+type Type string
 
 // Path represents a parsed .well-known path
 type Path struct {
@@ -27,9 +30,6 @@ type Path struct {
 	SubPath  string   // remaining path after the type
 	Segments []string // split path segments
 }
-
-// concurrent sharded cache storing parsed paths for hot lookups
-var pathPool = mappo.NewSharded[string, *Path]()
 
 // NewPathInfo parses a given path and returns a structured Path object.
 // Uses caching so repeated hot paths avoid re-parsing.
@@ -70,32 +70,12 @@ func NewPathInfo(path string) *Path {
 	return info
 }
 
-// HasPrefix checks if the Path type starts with the given prefix.
-func (p *Path) HasPrefix(prefix string) bool {
-	return strings.HasPrefix(string(p.Type), prefix)
-}
-
-// IsType checks whether the path matches a specific well-known type.
-func (p *Path) IsType(t Type) bool {
-	return p.Type == t
-}
-
-// IsACMEChallenge checks whether the path is an ACME challenge endpoint.
-func (p *Path) IsACMEChallenge() bool {
-	return p.Type == ACMEChallenge
-}
-
 // GetACMEToken extracts the ACME challenge token from the path if present.
 func (p *Path) GetACMEToken() (string, bool) {
 	if p.IsACMEChallenge() && p.SubPath != "" {
 		return p.SubPath, true
 	}
 	return "", false
-}
-
-// IsAgberoWebhook checks whether the path is an Agbero git webhook.
-func (p *Path) IsAgberoWebhook() bool {
-	return p.Type == Agbero && strings.HasPrefix(p.SubPath, "webhook/git/")
 }
 
 // GetWebhookRouteKey extracts the route key from a webhook path.
@@ -106,15 +86,24 @@ func (p *Path) GetWebhookRouteKey() (string, bool) {
 	return "", false
 }
 
-// BuildPath constructs a .well-known path from a type and optional subpaths.
-func BuildPath(t Type, subPath ...string) string {
-	components := []string{".well-known", string(t)}
-	for _, s := range subPath {
-		if s != "" {
-			components = append(components, s)
-		}
-	}
-	return "/" + strings.Join(components, "/")
+// HasPrefix checks if the Path type starts with the given prefix.
+func (p *Path) HasPrefix(prefix string) bool {
+	return strings.HasPrefix(string(p.Type), prefix)
+}
+
+// IsACMEChallenge checks whether the path is an ACME challenge endpoint.
+func (p *Path) IsACMEChallenge() bool {
+	return p.Type == ACMEChallenge
+}
+
+// IsAgberoWebhook checks whether the path is an Agbero git webhook.
+func (p *Path) IsAgberoWebhook() bool {
+	return p.Type == Agbero && strings.HasPrefix(p.SubPath, "webhook/git/")
+}
+
+// IsType checks whether the path matches a specific well-known type.
+func (p *Path) IsType(t Type) bool {
+	return p.Type == t
 }
 
 // Builder provides a fluent API for constructing .well-known paths.
@@ -127,10 +116,14 @@ func NewBuilder() *Builder {
 	return &Builder{pathSegments: []string{".well-known"}}
 }
 
-// WithType adds the well-known resource type to the builder.
-func (b *Builder) WithType(t Type) *Builder {
-	b.pathSegments = append(b.pathSegments, string(t))
-	return b
+// Build generates the final well-known path string.
+func (b *Builder) Build() string {
+	return "/" + strings.Join(b.pathSegments, "/")
+}
+
+// String returns the built path (implements fmt.Stringer).
+func (b *Builder) String() string {
+	return b.Build()
 }
 
 // WithSegment appends a single path segment if it is not empty.
@@ -151,28 +144,10 @@ func (b *Builder) WithSegments(segments ...string) *Builder {
 	return b
 }
 
-// Build generates the final well-known path string.
-func (b *Builder) Build() string {
-	return "/" + strings.Join(b.pathSegments, "/")
-}
-
-// String returns the built path (implements fmt.Stringer).
-func (b *Builder) String() string {
-	return b.Build()
-}
-
-// IsPath checks whether a given path starts with ".well-known/".
-func IsPath(path string) bool {
-	return strings.HasPrefix(strings.TrimPrefix(path, "/"), ".well-known/")
-}
-
-// GetType extracts the well-known type from a path.
-func GetType(path string) (Type, bool) {
-	info := NewPathInfo(path)
-	if info == nil {
-		return "", false
-	}
-	return info.Type, true
+// WithType adds the well-known resource type to the builder.
+func (b *Builder) WithType(t Type) *Builder {
+	b.pathSegments = append(b.pathSegments, string(t))
+	return b
 }
 
 // ACMEChallengePath builds a valid ACME challenge path with a token.
@@ -180,13 +155,15 @@ func ACMEChallengePath(token string) string {
 	return BuildPath(ACMEChallenge, token)
 }
 
-// ParseACMEChallengePath parses an ACME challenge path and returns the token.
-func ParseACMEChallengePath(path string) (string, bool) {
-	info := NewPathInfo(path)
-	if info == nil {
-		return "", false
+// BuildPath constructs a .well-known path from a type and optional subpaths.
+func BuildPath(t Type, subPath ...string) string {
+	components := []string{".well-known", string(t)}
+	for _, s := range subPath {
+		if s != "" {
+			components = append(components, s)
+		}
 	}
-	return info.GetACMEToken()
+	return "/" + strings.Join(components, "/")
 }
 
 // GetACMETokenRaw extracts the raw token from an ACME challenge path.
@@ -198,7 +175,30 @@ func GetACMETokenRaw(path string) (string, bool) {
 	return info.SubPath, true
 }
 
+// GetType extracts the well-known type from a path.
+func GetType(path string) (Type, bool) {
+	info := NewPathInfo(path)
+	if info == nil {
+		return "", false
+	}
+	return info.Type, true
+}
+
 // IsACMEChallengePrefix checks if the path begins with the ACME challenge prefix.
 func IsACMEChallengePrefix(path string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(path, "/"), ".well-known/acme-challenge")
+}
+
+// IsPath checks whether a given path starts with ".well-known/".
+func IsPath(path string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(path, "/"), ".well-known/")
+}
+
+// ParseACMEChallengePath parses an ACME challenge path and returns the token.
+func ParseACMEChallengePath(path string) (string, bool) {
+	info := NewPathInfo(path)
+	if info == nil {
+		return "", false
+	}
+	return info.GetACMEToken()
 }

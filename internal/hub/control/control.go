@@ -15,8 +15,8 @@ import (
 )
 
 var (
-	ErrUnavailable = errors.New("control: daemon is not running")
 	ErrClosed      = errors.New("control: server closed")
+	ErrUnavailable = errors.New("control: daemon is not running")
 )
 
 // Handler executes one named operation.
@@ -53,6 +53,22 @@ func NewServer(path string) *Server {
 		handlers: make(map[string]Handler),
 		quit:     make(chan struct{}),
 	}
+}
+
+// Close stops the server and removes its socket.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		close(s.quit)
+		if s.ln != nil {
+			_ = s.ln.Close()
+		}
+		s.wg.Wait()
+		_ = removeControlPath(s.path)
+	})
+	return nil
 }
 
 // Handle registers an operation. It must be called before Start.
@@ -146,57 +162,11 @@ func (s *Server) serveConn(conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
-// Close stops the server and removes its socket.
-func (s *Server) Close() error {
-	if s == nil {
-		return nil
-	}
-	s.closeOnce.Do(func() {
-		close(s.quit)
-		if s.ln != nil {
-			_ = s.ln.Close()
-		}
-		s.wg.Wait()
-		_ = removeControlPath(s.path)
-	})
-	return nil
-}
-
 // Client is a local control client.
 type Client struct {
 	conn net.Conn
 	enc  *json.Encoder
 	dec  *json.Decoder
-}
-
-// Dial connects to a running control server.
-func Dial(path string) (*Client, error) {
-	if path == "" {
-		return nil, ErrUnavailable
-	}
-	conn, err := dialControl(path, def.DefaultControlDialTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	return &Client{conn: conn, enc: json.NewEncoder(conn), dec: json.NewDecoder(conn)}, nil
-}
-
-// DialRetry waits for the coordinator socket to appear, bounded by ctx.
-func DialRetry(ctx context.Context, path string) (*Client, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		c, err := Dial(path)
-		if err == nil {
-			return c, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
-		case <-time.After(def.DefaultControlRetryDelay):
-		}
-	}
 }
 
 // Call performs one operation and decodes its result into out.
@@ -238,4 +208,34 @@ func (c *Client) Close() error {
 		return nil
 	}
 	return c.conn.Close()
+}
+
+// Dial connects to a running control server.
+func Dial(path string) (*Client, error) {
+	if path == "" {
+		return nil, ErrUnavailable
+	}
+	conn, err := dialControl(path, def.DefaultControlDialTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return &Client{conn: conn, enc: json.NewEncoder(conn), dec: json.NewDecoder(conn)}, nil
+}
+
+// DialRetry waits for the coordinator socket to appear, bounded by ctx.
+func DialRetry(ctx context.Context, path string) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c, err := Dial(path)
+		if err == nil {
+			return c, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
+		case <-time.After(def.DefaultControlRetryDelay):
+		}
+	}
 }

@@ -1,23 +1,29 @@
 package cluster
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"net"
 	"os"
+	"slices"
+	"sync"
 	"time"
+
+	"github.com/hashicorp/memberlist"
+	"github.com/olekukonko/ll"
 
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/hashicorp/memberlist"
-	"github.com/olekukonko/ll"
 )
 
 const (
-	pruneInterval   = 30 * time.Second
 	fullSyncDelay   = 2 * time.Second
 	leaveTimeout    = 5 * time.Second
+	pruneInterval   = 30 * time.Second
 	shutdownTimeout = 5 * time.Second
 )
 
@@ -52,29 +58,23 @@ type Manager struct {
 	cipher    *security.Cipher
 	configMgr *Distributor
 	nodeName  string
+	seeds     []string
 }
-
-type eventDelegate struct {
-	logger  *ll.Logger
-	metrics Metrics
-}
-
-func (e *eventDelegate) NotifyJoin(n *memberlist.Node) {
-	e.metrics.IncJoin()
-	e.logger.Info("node joined cluster", "node", n.Name, "addr", n.Addr, "port", n.Port)
-}
-
-func (e *eventDelegate) NotifyLeave(n *memberlist.Node) {
-	e.metrics.IncLeave()
-	e.logger.Info("node left cluster", "node", n.Name, "port", n.Port)
-}
-
-func (e *eventDelegate) NotifyUpdate(n *memberlist.Node) {}
 
 func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager, error) {
 	mConfig := memberlist.DefaultLANConfig()
+	if cfg.BindAddr != "" {
+		mConfig.BindAddr = cfg.BindAddr
+	} else {
+		mConfig.AdvertiseAddr = advertiseAddress(cfg.Seeds)
+		mConfig.AdvertisePort = cfg.BindPort
+	}
+	if cfg.Name == "" {
+		// The address keeps machines apart that share a host name, such as clones.
+		hostname, _ := os.Hostname()
+		cfg.Name = fmt.Sprintf("agbero-%s-%s:%d", hostname, cmp.Or(mConfig.AdvertiseAddr, cfg.BindAddr), cfg.BindPort)
+	}
 	mConfig.Name = cfg.Name
-	mConfig.BindAddr = cfg.BindAddr
 	mConfig.BindPort = cfg.BindPort
 	if len(cfg.Secret) > 0 {
 		mConfig.SecretKey = cfg.Secret
@@ -96,6 +96,7 @@ func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager,
 	events := &eventDelegate{logger: logger, metrics: metrics}
 	mConfig.Delegate = del
 	mConfig.Events = events
+	mConfig.Conflict = events
 
 	list, err := memberlist.Create(mConfig)
 	if err != nil {
@@ -133,109 +134,9 @@ func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager,
 		}
 	}
 
+	mgr.seeds = cfg.Seeds
 	go mgr.maintenanceLoop()
 	return mgr, nil
-}
-
-// maintenanceLoop runs periodically to trigger state pruning.
-// Ensures memory isn't leaked over time by expired records.
-func (m *Manager) maintenanceLoop() {
-	ticker := time.NewTicker(pruneInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-m.stopCh:
-			return
-		case <-ticker.C:
-			m.delegate.pruneTombstones()
-		}
-	}
-}
-
-// BroadcastReliable sends a payload to currently connected peers over TCP.
-// Delivery is best-effort: an offline peer receives the state from a join
-// snapshot when it returns. This is not durable delivery or a consensus log.
-func (m *Manager) BroadcastReliable(op OpType, key string, value []byte) error {
-	env := Envelope{
-		Op:        op,
-		Key:       key,
-		Value:     value,
-		Owner:     m.nodeName,
-		Timestamp: time.Now().UnixNano(),
-	}
-	m.delegate.apply(env, true)
-	data, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
-
-	if m.list == nil {
-		return nil
-	}
-	for _, node := range m.list.Members() {
-		if node.Name != m.nodeName {
-			_ = m.list.SendReliable(node, data)
-		}
-	}
-	return nil
-}
-
-// BroadcastSecret encrypts plaintext with the cluster cipher and broadcasts
-// it to all peers as an OpSecret envelope. Peers handle it in apply() and
-// write it to their local keeper via keeperWrite.
-// This is called by the keeper API handler after any write or delete so that
-// runtime secret changes propagate to all cluster nodes.
-func (m *Manager) BroadcastSecret(key string, plaintext []byte) error {
-	if m.delegate.cipher == nil {
-		return fmt.Errorf("cluster: no cipher configured — secret_key missing from gossip block")
-	}
-	var value []byte
-	if len(plaintext) > 0 {
-		encrypted, err := m.delegate.cipher.Encrypt(plaintext)
-		if err != nil {
-			return fmt.Errorf("cluster: encrypt secret %q: %w", key, err)
-		}
-		value = encrypted
-	}
-	m.BroadcastGossip(OpSecret, key, value)
-	return nil
-}
-
-func (m *Manager) BroadcastGossip(op OpType, key string, value []byte) {
-	env := Envelope{
-		Op:        op,
-		Key:       key,
-		Value:     value,
-		Owner:     m.nodeName,
-		Timestamp: time.Now().UnixNano(),
-	}
-	m.delegate.apply(env, true)
-}
-
-// TryAcquireLock attempts a best-effort lock over gossip. It is useful for
-// reducing duplicate work (such as ACME issuance), but it is not a consensus
-// lock and does not provide mutual exclusion during a network partition.
-func (m *Manager) TryAcquireLock(key string) bool {
-	lockKey := "lock:" + key
-	myID := m.nodeName
-	if myID == "" {
-		myID, _ = os.Hostname()
-	}
-
-	// Reject immediately if another node holds a live lock.
-	if env, ok := m.delegate.getEnvelope(lockKey); ok {
-		if env.Owner != myID && time.Since(time.Unix(0, env.Timestamp)) < lockTTL {
-			return false
-		}
-	}
-
-	m.BroadcastGossip(OpLock, lockKey, []byte("claimed"))
-	time.Sleep(2 * time.Second)
-
-	if env, ok := m.delegate.getEnvelope(lockKey); ok {
-		return env.Owner == myID
-	}
-	return false
 }
 
 // BroadcastCert encrypts and disseminates new SSL certificates reliably.
@@ -264,6 +165,17 @@ func (m *Manager) BroadcastCert(domain string, certPEM, keyPEM []byte) error {
 	return m.BroadcastReliable(OpCert, "cert:"+domain, data)
 }
 
+// BroadcastChallenge disseminates ACME tokens for HTTP-01 verification.
+// Allows any node behind the load balancer to answer validation requests.
+func (m *Manager) BroadcastChallenge(token, keyAuth string, deleted bool) {
+	key := "acme:" + token
+	if deleted {
+		m.BroadcastGossip(OpDel, key, nil)
+	} else {
+		m.BroadcastGossip(OpChallenge, key, []byte(keyAuth))
+	}
+}
+
 // BroadcastConfig propagates a host configuration file to the cluster.
 // It utilizes TCP to bypass standard gossip UDP payload limits.
 func (m *Manager) BroadcastConfig(domain string, rawHCL []byte, deleted bool) error {
@@ -279,21 +191,68 @@ func (m *Manager) BroadcastConfig(domain string, rawHCL []byte, deleted bool) er
 	return m.BroadcastReliable(OpConfig, "config:"+domain, data)
 }
 
-// BroadcastChallenge disseminates ACME tokens for HTTP-01 verification.
-// Allows any node behind the load balancer to answer validation requests.
-func (m *Manager) BroadcastChallenge(token, keyAuth string, deleted bool) {
-	key := "acme:" + token
-	if deleted {
-		m.BroadcastGossip(OpDel, key, nil)
-	} else {
-		m.BroadcastGossip(OpChallenge, key, []byte(keyAuth))
+// BroadcastGossip applies a change locally and passes it on to all peers, over UDP
+// gossip or, when it does not fit into a packet, over TCP.
+func (m *Manager) BroadcastGossip(op OpType, key string, value []byte) {
+	env := Envelope{
+		Op:        op,
+		Key:       key,
+		Value:     value,
+		Owner:     m.nodeName,
+		Timestamp: time.Now().UnixNano(),
 	}
+	m.delegate.apply(env, true)
+	if data := (&peerUpdate{env: env}).Message(); len(data) > maxGossipMessage {
+		m.sendToPeers(data)
+	}
+}
+
+// BroadcastReliable sends a payload to currently connected peers over TCP.
+// Delivery is best-effort: an offline peer receives the state from a join
+// snapshot when it returns. This is not durable delivery or a consensus log.
+func (m *Manager) BroadcastReliable(op OpType, key string, value []byte) error {
+	env := Envelope{
+		Op:        op,
+		Key:       key,
+		Value:     value,
+		Owner:     m.nodeName,
+		Timestamp: time.Now().UnixNano(),
+	}
+	m.delegate.apply(env, true)
+	data, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+
+	m.sendToPeers(data)
+	return nil
 }
 
 // BroadcastRoute distributes ephemeral routing logic over UDP.
 // Commonly used for temporary webhook or API-created paths.
 func (m *Manager) BroadcastRoute(key string, value []byte) {
 	m.BroadcastGossip(OpRoute, key, value)
+}
+
+// BroadcastSecret encrypts plaintext with the cluster cipher and broadcasts
+// it to all peers as an OpSecret envelope. Peers handle it in apply() and
+// write it to their local keeper via keeperWrite.
+// This is called by the keeper API handler after any write or delete so that
+// runtime secret changes propagate to all cluster nodes.
+func (m *Manager) BroadcastSecret(key string, plaintext []byte) error {
+	if m.delegate.cipher == nil {
+		return fmt.Errorf("cluster: no cipher configured — secret_key missing from gossip block")
+	}
+	var value []byte
+	if len(plaintext) > 0 {
+		encrypted, err := m.delegate.cipher.Encrypt(plaintext)
+		if err != nil {
+			return fmt.Errorf("cluster: encrypt secret %q: %w", key, err)
+		}
+		value = encrypted
+	}
+	m.BroadcastGossip(OpSecret, key, value)
+	return nil
 }
 
 // BroadcastStatus shares health and readiness states across peers.
@@ -303,9 +262,8 @@ func (m *Manager) BroadcastStatus(status string) {
 	m.BroadcastGossip(OpStatus, key, []byte(status))
 }
 
-// Set persists a generic key-value pair into the gossip mesh.
-func (m *Manager) Set(key string, value []byte) {
-	m.BroadcastGossip(OpSet, key, value)
+func (m *Manager) ConfigManager() *Distributor {
+	return m.configMgr
 }
 
 // Delete removes a key from the gossip mesh globally.
@@ -333,8 +291,9 @@ func (m *Manager) Metrics() map[string]uint64 {
 	return m.metrics.Snapshot()
 }
 
-func (m *Manager) ConfigManager() *Distributor {
-	return m.configMgr
+// Set persists a generic key-value pair into the gossip mesh.
+func (m *Manager) Set(key string, value []byte) {
+	m.BroadcastGossip(OpSet, key, value)
 }
 
 // Shutdown safely disconnects the node and alerts peers before exit.
@@ -346,4 +305,162 @@ func (m *Manager) Shutdown() error {
 		m.logger.Warn("cluster leave failed", "err", err)
 	}
 	return m.list.Shutdown()
+}
+
+// TryAcquireLock attempts a best-effort lock over gossip. It is useful for
+// reducing duplicate work (such as ACME issuance), but it is not a consensus
+// lock and does not provide mutual exclusion during a network partition.
+func (m *Manager) TryAcquireLock(key string) bool {
+	lockKey := "lock:" + key
+	myID := m.nodeName
+	if myID == "" {
+		myID, _ = os.Hostname()
+	}
+
+	// Reject immediately if another node holds a live lock.
+	if env, ok := m.delegate.getEnvelope(lockKey); ok {
+		if env.Owner != myID && time.Since(time.Unix(0, env.Timestamp)) < lockTTL {
+			return false
+		}
+	}
+
+	m.BroadcastGossip(OpLock, lockKey, []byte("claimed"))
+	time.Sleep(2 * time.Second)
+
+	if env, ok := m.delegate.getEnvelope(lockKey); ok {
+		return env.Owner == myID
+	}
+	return false
+}
+
+// maintenanceLoop runs periodically to trigger state pruning.
+// Ensures memory isn't leaked over time by expired records.
+func (m *Manager) maintenanceLoop() {
+	ticker := time.NewTicker(pruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.delegate.pruneTombstones()
+			m.rejoin()
+		}
+	}
+}
+
+// rejoin tries to reach nodes that dropped out, and the seeds while this node is
+// alone. memberlist gives up on a node soon after losing it, so without this a
+// network failure split the cluster until somebody restarted a node.
+func (m *Manager) rejoin() {
+	targets := m.events.lostNodes()
+	if m.list.NumMembers() <= 1 {
+		targets = append(targets, m.seeds...)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if n, _ := m.list.Join(targets); n > 0 && m.list.NumMembers() > 1 {
+		m.logger.Fields("nodes", n).Info("rejoined cluster")
+	}
+}
+
+// sendToPeers sends data to every connected peer over TCP. It does not wait: one
+// slow peer must not hold up the request that caused the change.
+func (m *Manager) sendToPeers(data []byte) {
+	if m.list == nil {
+		return
+	}
+	for _, node := range m.list.Members() {
+		if node.Name == m.nodeName {
+			continue
+		}
+		go func() {
+			if err := m.list.SendReliable(node, data); err != nil {
+				m.logger.Warn("failed to send change to peer", "node", node.Name, "err", err)
+			}
+		}()
+	}
+}
+
+type eventDelegate struct {
+	logger  *ll.Logger
+	metrics Metrics
+
+	mu   sync.Mutex
+	lost map[string]time.Time // address of a vanished node -> when it was lost
+}
+
+// NotifyConflict is called for a node with a name that is already in use. Such a
+// node is left out of the cluster.
+func (e *eventDelegate) NotifyConflict(existing, other *memberlist.Node) {
+	e.logger.Error("two cluster nodes have the same name, ignoring one", "node", existing.Name, "addr", existing.Addr, "ignored", other.Addr)
+}
+
+func (e *eventDelegate) NotifyJoin(n *memberlist.Node) {
+	e.metrics.IncJoin()
+	e.mu.Lock()
+	delete(e.lost, n.Address())
+	e.mu.Unlock()
+	e.logger.Info("node joined cluster", "node", n.Name, "addr", n.Addr, "port", n.Port)
+}
+
+func (e *eventDelegate) NotifyLeave(n *memberlist.Node) {
+	e.metrics.IncLeave()
+	if n.State != memberlist.StateLeft { // did not say goodbye
+		e.mu.Lock()
+		if e.lost == nil {
+			e.lost = make(map[string]time.Time)
+		}
+		e.lost[n.Address()] = time.Now()
+		e.mu.Unlock()
+	}
+	e.logger.Info("node left cluster", "node", n.Name, "port", n.Port)
+}
+
+func (e *eventDelegate) NotifyUpdate(n *memberlist.Node) {}
+
+// lostNodes lists the addresses of nodes that dropped out and may come back.
+func (e *eventDelegate) lostNodes() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	maps.DeleteFunc(e.lost, func(_ string, since time.Time) bool { return time.Since(since) > tombstoneTTL })
+	return slices.Collect(maps.Keys(e.lost))
+}
+
+// advertiseAddress returns the address at which the peers can reach this node: the
+// one it uses to talk to a seed, or else one of its interfaces. Binding to all
+// addresses without this made nodes advertise 0.0.0.0, so peers dialled themselves.
+func advertiseAddress(seeds []string) string {
+	fallback := net.IPv4(127, 0, 0, 1)
+	for _, seed := range seeds {
+		// Connecting a UDP socket sends nothing; it only picks the route.
+		conn, err := net.Dial("udp", seed)
+		if err != nil {
+			continue
+		}
+		ip := conn.LocalAddr().(*net.UDPAddr).IP
+		_ = conn.Close()
+		if ip.IsGlobalUnicast() {
+			return ip.String()
+		}
+	}
+	addrs, _ := net.InterfaceAddrs()
+	var public net.IP
+	for _, addr := range addrs {
+		network, ok := addr.(*net.IPNet)
+		if !ok || !network.IP.IsGlobalUnicast() || network.IP.To4() == nil {
+			continue
+		}
+		if network.IP.IsPrivate() {
+			return network.IP.String()
+		}
+		if public == nil {
+			public = network.IP
+		}
+	}
+	if public != nil {
+		return public.String()
+	}
+	return fallback.String()
 }

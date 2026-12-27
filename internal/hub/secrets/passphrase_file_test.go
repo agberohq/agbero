@@ -7,10 +7,28 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/ll"
 )
+
+func TestAllowLockedMissingPassphraseSource(t *testing.T) {
+	dataDir := expect.NewFolder(filepath.Join(t.TempDir(), "data"))
+	store, err := Open(Config{
+		DataDir:     dataDir,
+		Setting:     &alaye.Keeper{PassphraseFile: filepath.Join(t.TempDir(), "missing")},
+		Logger:      ll.New("test").Disable(),
+		AllowLocked: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowLocked should return a locked store: %v", err)
+	}
+	defer store.Close()
+	if !store.IsLocked() {
+		t.Fatal("store should be locked")
+	}
+}
 
 func TestReadPassphraseFile(t *testing.T) {
 	dir := t.TempDir()
@@ -37,22 +55,6 @@ func TestReadPassphraseFile(t *testing.T) {
 	}
 }
 
-func TestReadPassphraseFileRejectsSymlink(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "target")
-	if err := os.WriteFile(target, []byte("secret"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlink not supported: %v", err)
-	}
-
-	if _, err := readPassphraseFile(link); err == nil {
-		t.Fatal("expected symlink to be rejected")
-	}
-}
-
 func TestReadPassphraseFileRejectsEmptyAndNUL(t *testing.T) {
 	dir := t.TempDir()
 
@@ -70,6 +72,33 @@ func TestReadPassphraseFileRejectsEmptyAndNUL(t *testing.T) {
 	}
 	if _, err := readPassphraseFile(nul); err == nil {
 		t.Fatal("expected NUL byte to be rejected")
+	}
+}
+
+func TestReadPassphraseFileRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	if _, err := readPassphraseFile(link); err == nil {
+		t.Fatal("expected symlink to be rejected")
+	}
+}
+
+func TestReadPassphraseFileTooLarge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", maxPassphraseFileBytes+1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPassphraseFile(path); err == nil {
+		t.Fatal("expected oversized file to be rejected")
 	}
 }
 
@@ -102,17 +131,6 @@ func TestResolvePassphrasePrecedence(t *testing.T) {
 	}
 }
 
-func TestReadPassphraseFileTooLarge(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "big")
-	if err := os.WriteFile(path, []byte(strings.Repeat("x", maxPassphraseFileBytes+1)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readPassphraseFile(path); err == nil {
-		t.Fatal("expected oversized file to be rejected")
-	}
-}
-
 func TestSystemdCredentialWinsOverEnv(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "keeper_passphrase"), []byte("credential-pass\n"), 0400); err != nil {
@@ -122,22 +140,5 @@ func TestSystemdCredentialWinsOverEnv(t *testing.T) {
 	t.Setenv("AGBERO_KEEPER_PASSPHRASE", "env-pass")
 	if got := resolvePassphrase(&alaye.Keeper{}); got != "credential-pass" {
 		t.Fatalf("systemd credential precedence: got %q", got)
-	}
-}
-
-func TestAllowLockedMissingPassphraseSource(t *testing.T) {
-	dataDir := expect.NewFolder(filepath.Join(t.TempDir(), "data"))
-	store, err := Open(Config{
-		DataDir:     dataDir,
-		Setting:     &alaye.Keeper{PassphraseFile: filepath.Join(t.TempDir(), "missing")},
-		Logger:      ll.New("test").Disable(),
-		AllowLocked: true,
-	})
-	if err != nil {
-		t.Fatalf("AllowLocked should return a locked store: %v", err)
-	}
-	defer store.Close()
-	if !store.IsLocked() {
-		t.Fatal("store should be locked")
 	}
 }

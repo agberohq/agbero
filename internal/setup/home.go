@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agberohq/keeper"
 	"github.com/olekukonko/errors"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
@@ -17,15 +18,9 @@ import (
 	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/agbero/internal/pkg/ui"
-	"github.com/agberohq/keeper"
 )
 
 const name = "setup"
-
-type Home struct {
-	ctx *Context
-	u   *ui.UI
-}
 
 type session struct {
 	Step              string    `json:"step"`
@@ -40,6 +35,11 @@ type session struct {
 	SiteRoot          string    `json:"site_root,omitempty"`
 	SiteUpstream      string    `json:"site_upstream,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type Home struct {
+	ctx *Context
+	u   *ui.UI
 }
 
 func NewHome(ctx *Context) *Home {
@@ -75,6 +75,36 @@ func (h *Home) checkExistingConfig() error {
 		return fmt.Errorf("configuration already exists at %s", h.ctx.Paths.ConfigFile)
 	}
 	return nil
+}
+
+func (h *Home) displaySuccess(sess *session) {
+	bin := filepath.Base(os.Args[0])
+	siteURL := "http://web.localhost"
+	adminURL := "http://admin.localhost"
+	if sess.SiteDomain != "" && sess.SiteMode != def.SiteModeLocal {
+		siteURL = "https://" + sess.SiteDomain
+	}
+	nextSteps := []ui.ListItem{
+		{Text: "Home: " + h.ctx.Paths.BaseDir.Path()},
+		{Text: "Logs: " + h.ctx.Paths.LogsDir.Path()},
+		{Text: "Add another host: sudo " + bin + " host add"},
+		{Text: "Set the Keeper passphrase for unattended startup, or unlock manually after service start"},
+		{Text: "Unlock a waiting service: " + bin + " keeper unlock"},
+		{Text: "Install service: sudo " + bin + " service install"},
+		{Text: "Start service: sudo " + bin + " service start"},
+		{Text: "Status: sudo " + bin + " service status"},
+		{Text: fmt.Sprintf("Login with username: %s and your password", sess.AdminUsername)},
+		{Text: adminURL + " — admin UI", URL: adminURL},
+		{Text: siteURL + " — web UI", URL: siteURL},
+		{Text: "Direct admin listener: http://127.0.0.1:9090"},
+	}
+	if sess.TOTPEnabled {
+		nextSteps = append([]ui.ListItem{
+			{Text: "TOTP is enabled — you'll need your authenticator app to log in"},
+		}, nextSteps...)
+	}
+	h.u.Blank()
+	h.u.InitSuccess(h.ctx.Paths.ConfigFile, sess.AdminUsername, "", nextSteps)
 }
 
 func (h *Home) initializeKeeper() (*keeper.Keeper, *session, error) {
@@ -254,6 +284,37 @@ func (h *Home) setupKeeperSecrets(store *keeper.Keeper, sess *session) error {
 	return nil
 }
 
+func (h *Home) setupLetsEncrypt(store *keeper.Keeper, sess *session) error {
+	if !h.ctx.Interactive {
+		return nil
+	}
+	if sess.LEEmail != "" {
+		h.u.Render(func() { h.u.Step("ok", fmt.Sprintf("Let's Encrypt email: %s", sess.LEEmail)) })
+		return nil
+	}
+
+	ca := NewCAWithStore(h.ctx, h.ctx.TLSStore)
+	if err := ca.PromptAndInstall(); err != nil {
+		h.u.Render(func() { h.u.WarnLine("CA installation skipped: " + err.Error()) })
+	}
+	h.u.Blank()
+
+	leEmail, err := h.u.Input(ui.InputConfig{
+		Title:       "Let's Encrypt Email",
+		Description: "Email for automatic public certificates (optional, leave blank to skip)",
+		Placeholder: "admin@example.com",
+		Width:       60,
+	})
+	if err != nil {
+		return err
+	}
+	sess.LEEmail = leEmail
+	if leEmail != "" {
+		h.u.Render(func() { h.u.Step("ok", fmt.Sprintf("Let's Encrypt email: %s", leEmail)) })
+	}
+	return nil
+}
+
 func (h *Home) setupTOTP(store *keeper.Keeper, sess *session) error {
 	if !h.ctx.Interactive {
 		return nil
@@ -317,37 +378,6 @@ func (h *Home) setupTOTP(store *keeper.Keeper, sess *session) error {
 	sess.TOTPSecret = totpSecret
 
 	h.u.Render(func() { h.u.Step("ok", "TOTP enabled") })
-	return nil
-}
-
-func (h *Home) setupLetsEncrypt(store *keeper.Keeper, sess *session) error {
-	if !h.ctx.Interactive {
-		return nil
-	}
-	if sess.LEEmail != "" {
-		h.u.Render(func() { h.u.Step("ok", fmt.Sprintf("Let's Encrypt email: %s", sess.LEEmail)) })
-		return nil
-	}
-
-	ca := NewCAWithStore(h.ctx, h.ctx.TLSStore)
-	if err := ca.PromptAndInstall(); err != nil {
-		h.u.Render(func() { h.u.WarnLine("CA installation skipped: " + err.Error()) })
-	}
-	h.u.Blank()
-
-	leEmail, err := h.u.Input(ui.InputConfig{
-		Title:       "Let's Encrypt Email",
-		Description: "Email for automatic public certificates (optional, leave blank to skip)",
-		Placeholder: "admin@example.com",
-		Width:       60,
-	})
-	if err != nil {
-		return err
-	}
-	sess.LEEmail = leEmail
-	if leEmail != "" {
-		h.u.Render(func() { h.u.Step("ok", fmt.Sprintf("Let's Encrypt email: %s", leEmail)) })
-	}
 	return nil
 }
 
@@ -420,36 +450,6 @@ func (h *Home) writeConfigFiles(store *keeper.Keeper, sess *session) error {
 
 	h.u.Render(func() { h.u.Step("ok", "Created host configurations") })
 	return nil
-}
-
-func (h *Home) displaySuccess(sess *session) {
-	bin := filepath.Base(os.Args[0])
-	siteURL := "http://web.localhost"
-	adminURL := "http://admin.localhost"
-	if sess.SiteDomain != "" && sess.SiteMode != def.SiteModeLocal {
-		siteURL = "https://" + sess.SiteDomain
-	}
-	nextSteps := []ui.ListItem{
-		{Text: "Home: " + h.ctx.Paths.BaseDir.Path()},
-		{Text: "Logs: " + h.ctx.Paths.LogsDir.Path()},
-		{Text: "Add another host: sudo " + bin + " host add"},
-		{Text: "Set the Keeper passphrase for unattended startup, or unlock manually after service start"},
-		{Text: "Unlock a waiting service: " + bin + " keeper unlock"},
-		{Text: "Install service: sudo " + bin + " service install"},
-		{Text: "Start service: sudo " + bin + " service start"},
-		{Text: "Status: sudo " + bin + " service status"},
-		{Text: fmt.Sprintf("Login with username: %s and your password", sess.AdminUsername)},
-		{Text: adminURL + " — admin UI", URL: adminURL},
-		{Text: siteURL + " — web UI", URL: siteURL},
-		{Text: "Direct admin listener: http://127.0.0.1:9090"},
-	}
-	if sess.TOTPEnabled {
-		nextSteps = append([]ui.ListItem{
-			{Text: "TOTP is enabled — you'll need your authenticator app to log in"},
-		}, nextSteps...)
-	}
-	h.u.Blank()
-	h.u.InitSuccess(h.ctx.Paths.ConfigFile, sess.AdminUsername, "", nextSteps)
 }
 
 func isImmutablePolicyError(err error) bool {

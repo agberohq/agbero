@@ -5,67 +5,6 @@ import (
 	"testing"
 )
 
-func TestSplitEnv(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantKey string
-		wantVal string
-		wantOk  bool
-	}{
-		{
-			name:    "simple key=value",
-			input:   "KEY=value",
-			wantKey: "KEY",
-			wantVal: "value",
-			wantOk:  true,
-		},
-		{
-			name:    "empty value",
-			input:   "KEY=",
-			wantKey: "KEY",
-			wantVal: "",
-			wantOk:  true,
-		},
-		{
-			name:    "multiple equals signs",
-			input:   "KEY=value=with=equals",
-			wantKey: "KEY",
-			wantVal: "value=with=equals",
-			wantOk:  true,
-		},
-		{
-			name:    "no delimiter",
-			input:   "KEYVALUE",
-			wantKey: "",
-			wantVal: "",
-			wantOk:  false,
-		},
-		{
-			name:    "empty string",
-			input:   "",
-			wantKey: "",
-			wantVal: "",
-			wantOk:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			key, val, ok := splitEnv(tt.input)
-			if ok != tt.wantOk {
-				t.Errorf("splitEnv() ok = %v, want %v", ok, tt.wantOk)
-			}
-			if key != tt.wantKey {
-				t.Errorf("splitEnv() key = %v, want %v", key, tt.wantKey)
-			}
-			if val != tt.wantVal {
-				t.Errorf("splitEnv() val = %v, want %v", val, tt.wantVal)
-			}
-		})
-	}
-}
-
 func TestCompileEnv(t *testing.T) {
 	// Save original environment and restore after test
 	originalEnv := os.Environ()
@@ -164,9 +103,64 @@ func TestCompileEnvWithResolve(t *testing.T) {
 	}
 }
 
-func BenchmarkSplitEnv(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		splitEnv("KEY=value")
+func TestSplitEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantKey string
+		wantVal string
+		wantOk  bool
+	}{
+		{
+			name:    "simple key=value",
+			input:   "KEY=value",
+			wantKey: "KEY",
+			wantVal: "value",
+			wantOk:  true,
+		},
+		{
+			name:    "empty value",
+			input:   "KEY=",
+			wantKey: "KEY",
+			wantVal: "",
+			wantOk:  true,
+		},
+		{
+			name:    "multiple equals signs",
+			input:   "KEY=value=with=equals",
+			wantKey: "KEY",
+			wantVal: "value=with=equals",
+			wantOk:  true,
+		},
+		{
+			name:    "no delimiter",
+			input:   "KEYVALUE",
+			wantKey: "",
+			wantVal: "",
+			wantOk:  false,
+		},
+		{
+			name:    "empty string",
+			input:   "",
+			wantKey: "",
+			wantVal: "",
+			wantOk:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, val, ok := splitEnv(tt.input)
+			if ok != tt.wantOk {
+				t.Errorf("splitEnv() ok = %v, want %v", ok, tt.wantOk)
+			}
+			if key != tt.wantKey {
+				t.Errorf("splitEnv() key = %v, want %v", key, tt.wantKey)
+			}
+			if val != tt.wantVal {
+				t.Errorf("splitEnv() val = %v, want %v", val, tt.wantVal)
+			}
+		})
 	}
 }
 
@@ -184,5 +178,11 @@ func BenchmarkCompileEnv(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		CompileEnv(globalEnv, routeEnv, taskEnv)
+	}
+}
+
+func BenchmarkSplitEnv(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		splitEnv("KEY=value")
 	}
 }

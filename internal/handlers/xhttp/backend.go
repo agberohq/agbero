@@ -12,6 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/yookoala/gofast"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -21,10 +26,6 @@ import (
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/health"
 	"github.com/agberohq/agbero/internal/pkg/safedial"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/yookoala/gofast"
 )
 
 type Backend struct {
@@ -50,6 +51,12 @@ type Backend struct {
 	bulkheadPartition string
 	hedger            *jack.Hedger
 	resource          *resource.Resource
+
+	// streaming mirrors the route's `streaming { enabled = true }` setting. The
+	// listener's WriteTimeout bounds the whole response and ReadTimeout the whole
+	// request, both of which kill long-lived streams and slow uploads. When set,
+	// ServeHTTP clears those connection deadlines for this request.
+	streaming bool
 }
 
 // NewBackend constructs an HTTP reverse proxy backend from the given config.
@@ -68,376 +75,99 @@ func NewBackend(xhttpCfg ConfigBackend) (*Backend, error) {
 	return newHTTPBackend(xhttpCfg)
 }
 
-// newHTTPBackend handles http:// and https:// backends — the original path.
-func newHTTPBackend(xhttpCfg ConfigBackend) (*Backend, error) {
-	u, err := xhttpCfg.Server.Address.URL()
-	if err != nil {
-		return nil, err
-	}
-	if u.Scheme == "" {
-		return nil, errors.Newf("%w :(http or https)", def.ErrBackendMissingScheme)
-	}
-	if u.Host == "" {
-		return nil, def.ErrBackendMissingHost
-	}
-	switch u.Scheme {
-	case def.Http, def.Https:
-	default:
-		return nil, errors.Newf("%w: %q", def.ErrBackendBadScheme, u.Scheme)
-	}
-
-	cond, err := NewConditions(xhttpCfg.Server.Criteria)
-	if err != nil {
-		return nil, err
-	}
-
-	route := xhttpCfg.Route
-	if route == nil {
-		route = &alaye.Route{Path: "/"}
-	}
-
-	logger := xhttpCfg.Resource.Logger
-	if logger == nil {
-		logger = ll.New("backend").Disable()
-	}
-
-	domain := "*"
-	if len(xhttpCfg.Domains) > 0 && xhttpCfg.Domains[0] != "" {
-		domain = xhttpCfg.Domains[0]
-	}
-
-	statsKey := route.KeyBackend(domain, xhttpCfg.Server.Address.String())
-
-	cbThreshold := int64(def.DefaultCircuitBreakerThreshold)
-	if route.CircuitBreaker.Threshold > 0 {
-		cbThreshold = int64(route.CircuitBreaker.Threshold)
-	}
-
-	hasProber := route.HealthCheck.Enabled.Active() || (route.HealthCheck.Enabled == expect.Unknown && route.HealthCheck.Path != "")
-
-	baseCfg := upstream.Config{
-		Address:        xhttpCfg.Server.Address.String(),
-		Weight:         xhttpCfg.Server.Weight,
-		MaxConnections: xhttpCfg.Server.MaxConnections,
-		CBThreshold:    cbThreshold,
-		HasProber:      hasProber,
-		StatsKey:       statsKey,
-		Resource:       xhttpCfg.Resource,
-	}
-
-	base, err := upstream.NewBase(baseCfg)
-	if err != nil {
-		return nil, err
-	}
-
-	b := &Backend{
-		Base:              base,
-		Cond:              cond,
-		hcConfig:          &route.HealthCheck,
-		logger:            logger,
-		stop:              make(chan struct{}),
-		Fallback:          xhttpCfg.Fallback,
-		bulkheadPartition: xhttpCfg.BulkheadPartition,
-		resource:          xhttpCfg.Resource,
-	}
-
-	if xhttpCfg.UseHedger && xhttpCfg.Resource != nil && xhttpCfg.Resource.Hedger != nil {
-		b.hedger = xhttpCfg.Resource.Hedger
-	}
-
-	if len(xhttpCfg.Domains) > 0 {
-		b.routeDomains = make([]string, len(xhttpCfg.Domains))
-		copy(b.routeDomains, xhttpCfg.Domains)
-	}
-
-	b.Abort = health.NewEarlyAbortController(b.Weights.EarlyAbortEnabled)
-
-	rp := &httputil.ReverseProxy{
-		BufferPool: proxyBufPool,
-	}
-	t := xhttpCfg.Resource.Transport.Clone()
-	t.Proxy = nil
-	t.ExpectContinueTimeout = 0
-	// If a tunnel pool is configured, replace DialContext so all outbound
-	// connections route through the SOCKS5 proxy pool.
-	// Otherwise, install the SSRF-safe dialer unless the operator has
-	// explicitly opted out via Security.AllowPrivateBackends.
-	// Dynamic routes registered via the Auto API always use the safe dialer
-	// (AllowPrivateBackends is never set on auto-registered ConfigBackend).
-	if xhttpCfg.TunnelPool != nil {
-		t = xhttpCfg.TunnelPool.WrapTransport(t)
-	} else if xhttpCfg.EnforceSSRF {
-		t.DialContext = safedial.New(&net.Dialer{
-			Timeout:   def.DefaultTransportDialTimeout,
-			KeepAlive: def.DefaultTransportKeepAlive,
-		}, "backend")
-	}
-	if xhttpCfg.Server.Streaming.Enabled.Active() {
-		t.ResponseHeaderTimeout = 0
-		rp.FlushInterval = xhttpCfg.Server.Streaming.EffectiveFlushInterval()
-		if rp.FlushInterval <= 0 {
-			rp.FlushInterval = -1
+// Drain waits for in-flight requests to complete up to the given timeout.
+func (b *Backend) Drain(timeout time.Duration) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.Now().Add(timeout)
+	for {
+		if b.Activity.InFlight.Load() <= 0 {
+			break
 		}
-	} else {
-		rp.FlushInterval = 0
+		if time.Now().After(deadline) {
+			b.logger.Fields("backend", b.Address, "in_flight", b.Activity.InFlight.Load()).Warn("backend drain timeout, force closing")
+			break
+		}
+		<-ticker.C
 	}
-	rp.Transport = t
-
-	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		if errors.Is(err, context.Canceled) {
-			b.logger.Fields("backend", u.Host, "remote", r.RemoteAddr).Debug("client disconnected early")
-			w.WriteHeader(499)
-			return
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
-			return
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
-			return
-		}
-		if err != nil && strings.Contains(err.Error(), "request body too large") {
-			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		if state, ok := r.Context().Value(backendCtxKey{}).(*backendState); ok {
-			state.failed = true
-		}
-		b.logger.Fields("backend", u.Host, "err", err).Error("proxy dial error")
-		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
-			w.Header().Set("Content-Type", "application/grpc")
-			w.Header().Set("Grpc-Status", "14")
-			w.Header().Set("Grpc-Message", "upstream backend unavailable")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if b.Fallback != nil {
-			b.Fallback.ServeHTTP(w, r)
-			return
-		}
-		http.Error(w, "Bad Proxy", http.StatusBadGateway)
-	}
-
-	rp.Rewrite = func(pr *httputil.ProxyRequest) {
-		pr.Out.URL.Scheme = u.Scheme
-		pr.Out.URL.Host = u.Host
-		pr.Out.URL.User = u.User
-		apath := u.EscapedPath()
-		bpath := pr.In.URL.EscapedPath()
-		aslash := strings.HasSuffix(apath, "/")
-		bslash := strings.HasPrefix(bpath, "/")
-		switch {
-		case aslash && bslash:
-			pr.Out.URL.Path = u.Path + pr.In.URL.Path[1:]
-			pr.Out.URL.RawPath = apath + bpath[1:]
-		case !aslash && !bslash:
-			pr.Out.URL.Path = u.Path + "/" + pr.In.URL.Path
-			pr.Out.URL.RawPath = apath + "/" + bpath
-		default:
-			pr.Out.URL.Path = u.Path + pr.In.URL.Path
-			pr.Out.URL.RawPath = apath + bpath
-		}
-		targetQuery := u.RawQuery
-		inQuery := pr.In.URL.RawQuery
-		if targetQuery == "" || inQuery == "" {
-			pr.Out.URL.RawQuery = targetQuery + inQuery
-		} else {
-			pr.Out.URL.RawQuery = targetQuery + "&" + inQuery
-		}
-		if _, ok := pr.Out.Header["User-Agent"]; !ok {
-			pr.Out.Header.Set("User-Agent", "")
-		}
-		pr.Out.Host = u.Host
-		pr.SetXForwarded()
-		isWebSocket := strings.EqualFold(pr.In.Header.Get("Upgrade"), "websocket")
-		if isWebSocket {
-			pr.Out.Header.Set("Upgrade", "websocket")
-			pr.Out.Header.Set("Connection", "Upgrade")
-			for _, h := range hopHeaders {
-				if h != def.HeaderKeyUpgrade && h != def.HeaderKeyConnection {
-					pr.Out.Header.Del(h)
-				}
-			}
-		} else {
-			for _, h := range hopHeaders {
-				pr.Out.Header.Del(h)
-			}
-		}
-		proto := def.Http
-		if pr.In.TLS != nil {
-			proto = def.Https
-		}
-		pr.Out.Header.Set(def.HeaderXForwardedHost, pr.In.Host)
-		pr.Out.Header.Set(def.HeaderXForwardedProto, proto)
-		pr.Out.Header.Set(def.HeaderXForwardedServer, def.Name)
-		if lctx, ok := pr.Out.Context().Value(woos.ListenerCtxKey).(woos.ListenerCtx); ok && lctx.Port != "" {
-			pr.Out.Header.Set("X-Forwarded-Port", lctx.Port)
-		}
-	}
-
-	b.Proxy = rp
-
-	if err := b.initHealth(xhttpCfg.Resource, u.ResolveReference(&url.URL{Path: b.hcConfig.Path}).String()); err != nil {
-		b.logger.Fields("backend", b.Address, "err", err).Warn("failed to initialize health check")
-	}
-
-	return b, nil
 }
 
-// newFastCGIBackend handles cgi:// backends.
-//
-// FastCGI provides two security properties that HTTP reverse proxying cannot:
-//
-// Explicit message framing — no request-smuggling / desync attacks.
-// Structural parameter separation — proxy-injected values (REMOTE_ADDR,
-//
-//	HTTPS, SERVER_NAME, …) are sent as plain FastCGI params; client-supplied
-//	HTTP headers are always prefixed with HTTP_, making header injection
-//	structurally impossible rather than something to be blocked by a blocklist.
-//
-// The gofast session chain used here mirrors the PHP chain in the web handler
-// (BasicParamsMap → MapHeader → MapRemoteHost) but intentionally omits
-// NewPHPFS: there is no filesystem mapping for a generic application backend.
-//
-// WebSockets are rejected at connection time — the FastCGI protocol has no
-// mechanism to tunnel them.
-func newFastCGIBackend(xhttpCfg ConfigBackend) (*Backend, error) {
-	network, address := xhttpCfg.Server.FastCGINetwork()
-	if network == "" || strings.TrimSpace(address) == "" {
-		return nil, def.ErrFastCGIMissingHost
+// RouteDomains returns the domains this backend serves.
+func (b *Backend) RouteDomains() []string {
+	return b.routeDomains
+}
+
+// ServeHTTP proxies the request to the upstream backend.
+// Applies circuit breaker and early abort checks before forwarding.
+// For cgi:// backends, WebSocket upgrade requests are rejected immediately
+// with 501 Not Implemented — the FastCGI protocol cannot tunnel WebSockets.
+func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if b.streaming {
+		// http.Server.WriteTimeout is a deadline on the entire response write, and
+		// ReadTimeout on the entire request read — neither can be outlasted by a
+		// media pull, SSE feed or long upload even when the route's own request
+		// timeout allows it. Clear both for opted-in streaming routes; the route
+		// timeout still bounds the handler context. ResponseController walks the
+		// wrapper chain, so every ResponseWriter wrapper must implement Unwrap().
+		// Errors are expected when an enclosing wrapper (notably the Coraza WAF
+		// middleware) does not implement Unwrap(); wrapHandler clears the same
+		// deadlines above every wrapper, so a failure here is not fatal. This call
+		// still covers direct Backend callers that have no route chain.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 
-	cond, err := NewConditions(xhttpCfg.Server.Criteria)
-	if err != nil {
-		return nil, err
+	// FastCGI does not support WebSocket upgrades.
+	if b.FastCGI != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "WebSocket upgrades are not supported on FastCGI backends", http.StatusNotImplemented)
+		return
 	}
 
-	route := xhttpCfg.Route
-	if route == nil {
-		route = &alaye.Route{Path: "/"}
-	}
-
-	logger := xhttpCfg.Resource.Logger
-	if logger == nil {
-		logger = ll.New("backend").Disable()
-	}
-
-	domain := "*"
-	if len(xhttpCfg.Domains) > 0 && xhttpCfg.Domains[0] != "" {
-		domain = xhttpCfg.Domains[0]
-	}
-
-	statsKey := route.KeyBackend(domain, xhttpCfg.Server.Address.String())
-
-	cbThreshold := int64(def.DefaultCircuitBreakerThreshold)
-	if route.CircuitBreaker.Threshold > 0 {
-		cbThreshold = int64(route.CircuitBreaker.Threshold)
-	}
-
-	hasProber := route.HealthCheck.Enabled.Active() || (route.HealthCheck.Enabled == expect.Unknown && route.HealthCheck.Path != "")
-
-	baseCfg := upstream.Config{
-		Address:        xhttpCfg.Server.Address.String(),
-		Weight:         xhttpCfg.Server.Weight,
-		MaxConnections: xhttpCfg.Server.MaxConnections,
-		CBThreshold:    cbThreshold,
-		HasProber:      hasProber,
-		StatsKey:       statsKey,
-		Resource:       xhttpCfg.Resource,
-	}
-
-	base, err := upstream.NewBase(baseCfg)
-	if err != nil {
-		return nil, err
-	}
-
-	b := &Backend{
-		Base:     base,
-		Cond:     cond,
-		hcConfig: &route.HealthCheck,
-		logger:   logger,
-		stop:     make(chan struct{}),
-		Fallback: xhttpCfg.Fallback,
-	}
-
-	if len(xhttpCfg.Domains) > 0 {
-		b.routeDomains = make([]string, len(xhttpCfg.Domains))
-		copy(b.routeDomains, xhttpCfg.Domains)
-	}
-
-	b.Abort = health.NewEarlyAbortController(b.Weights.EarlyAbortEnabled)
-
-	// Build the gofast client factory for this backend's network/address.
-	// Unix-socket FastCGI backends (network == "unix") never go through the
-	// network stack's DNS/IP path, so SSRF protection is not applicable there.
-	// TCP FastCGI backends use the same safedial dialer as HTTP backends when
-	// EnforceSSRF is set (always true for Auto-API-registered routes).
-	var connFactory gofast.ConnFactory
-	if xhttpCfg.EnforceSSRF && network == "tcp" {
-		safeDialer := safedial.New(&net.Dialer{Timeout: def.BackendDialTimeout}, "fastcgi")
-		connFactory = func() (net.Conn, error) {
-			return safeDialer(context.Background(), network, address)
+	if b.Abort.ShouldAbort(b.HealthScore) {
+		if b.Fallback != nil {
+			b.Fallback.ServeHTTP(w, r)
+		} else {
+			http.Error(w, "Service Unavailable (Health)", http.StatusServiceUnavailable)
 		}
-	} else {
-		connFactory = gofast.SimpleConnFactory(network, address)
+		return
 	}
-	clientFactory := gofast.SimpleClientFactory(connFactory)
 
-	// b.FastCGI is a thin http.Handler wrapper around gofast. The session
-	// chain (BasicParamsMap → MapHeader → MapRemoteHost) is rebuilt per
-	// request so that fcgiBuildSession can capture the live *http.Request and
-	// inject trusted proxy params (HTTPS, SERVER_PORT, SERVER_SOFTWARE) that
-	// have no HTTP-header equivalent, before the chain reads from r.
-	//
-	// NewPHPFS is deliberately absent — it maps SCRIPT_FILENAME from the
-	// filesystem and is only meaningful for PHP-FPM file serving.
-	b.FastCGI = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Acquire a bulkhead slot for this route partition when configured.
+	// This gives per-route concurrency isolation — a slow backend can only
+	// consume its own partition budget, not the entire proxy's connections.
+	// Long-lived connections are mostly idle and must not use the budget up.
+	if b.bulkheadPartition != "" && b.resource != nil && b.resource.Bulkhead != nil && !b.streaming && !isLongLived(r) {
+		slots := b.resource.Bulkhead.Gate(b.bulkheadPartition)
+		if err := slots.Enter(r.Context()); err != nil {
+			if b.Fallback != nil {
+				b.Fallback.ServeHTTP(w, r)
+			} else {
+				http.Error(w, "Service Unavailable (Bulkhead Full)", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		defer slots.Leave()
+	}
 
-		// Resolve the true client IP from the original request BEFORE header
-		// sanitization strips X-Forwarded-For and X-Real-IP.
-		clientIP := zulu.IP.ClientIP(r)
+	b.serveInner(w, r)
+}
 
-		// Strip headers that gofast.MapHeader would convert into dangerous CGI
-		// environment variables. Most critically, this prevents CVE-2016-5385
-		// (HTTPoxy): a client-sent "Proxy" header becomes HTTP_PROXY, which many
-		// runtimes use as their outbound proxy — letting an attacker intercept all
-		// backend outbound traffic. See def.DangerousFastCGIHeaders for the full list.
-		safeReq := r.Clone(r.Context())
-		safeReq.Header = woos.SanitizeFastCGIHeaders(r)
-		sess := gofast.Chain(
-			gofast.BasicParamsMap,
-			gofast.MapHeader,
-			gofast.MapRemoteHost,
-			fcgiBuildTrusted(r, clientIP),
-		)(gofast.BasicSession)
-		gofast.NewHandler(sess, clientFactory).ServeHTTP(w, safeReq)
+// Stop closes the backend and drains the transport idle connections.
+func (b *Backend) Stop() {
+	b.stopOnce.Do(func() {
+		close(b.stop)
+		if b.HasProber {
+			if doc, ok := b.Doctor().(*jack.Doctor); ok && doc != nil {
+				doc.Stop(b.PatientID)
+			}
+		}
+		if b.Proxy != nil {
+			if tp, ok := b.Proxy.Transport.(*http.Transport); ok {
+				tp.CloseIdleConnections()
+			}
+		}
 	})
-
-	logger.Fields(
-		"backend", xhttpCfg.Server.Address.String(),
-		"network", network,
-		"address", address,
-	).Info("FastCGI backend configured")
-
-	// Register the health check prober if configured. This was missing from
-	// the original implementation — without it, any health_check block on a
-	// cgi:// backend is silently ignored and the backend permanently stays in
-	// the Healthy state until passive failures trip the circuit breaker.
-	//
-	// For TCP FastCGI backends the probe URL is constructed as
-	// http://address/<hcPath>. For UNIX socket backends the address is not
-	// a usable HTTP target, so the probe is only registered when an explicit
-	// health check path is configured that can be formed into a URL.
-	if b.HasProber {
-		hcURL := (&url.URL{Scheme: "http", Host: address}).ResolveReference(&url.URL{Path: b.hcConfig.Path}).String()
-		if err := b.initHealth(xhttpCfg.Resource, hcURL); err != nil {
-			b.logger.Fields("backend", b.Address, "err", err).Warn("failed to initialize health check")
-		}
-	}
-
-	return b, nil
 }
 
 func (b *Backend) initHealth(res *resource.Resource, targetURL string) error {
@@ -505,54 +235,13 @@ func (b *Backend) initHealth(res *resource.Resource, targetURL string) error {
 	}, nil)
 }
 
-// ServeHTTP proxies the request to the upstream backend.
-// Applies circuit breaker and early abort checks before forwarding.
-// For cgi:// backends, WebSocket upgrade requests are rejected immediately
-// with 501 Not Implemented — the FastCGI protocol cannot tunnel WebSockets.
-func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// FastCGI does not support WebSocket upgrades.
-	if b.FastCGI != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		http.Error(w, "WebSocket upgrades are not supported on FastCGI backends", http.StatusNotImplemented)
-		return
-	}
-
-	if b.Abort.ShouldAbort(b.HealthScore) {
-		if b.Fallback != nil {
-			b.Fallback.ServeHTTP(w, r)
-		} else {
-			http.Error(w, "Service Unavailable (Health)", http.StatusServiceUnavailable)
-		}
-		return
-	}
-
-	// Acquire a bulkhead slot for this route partition when configured.
-	// This gives per-route concurrency isolation — a slow backend can only
-	// consume its own partition budget, not the entire proxy's connections.
-	if b.bulkheadPartition != "" && b.resource != nil && b.resource.Bulkhead != nil {
-		if err := b.resource.Bulkhead.Call(r.Context(), b.bulkheadPartition, jack.PriorityHigh, func(ctx context.Context) error {
-			b.serveInner(w, r.WithContext(ctx))
-			return nil
-		}); err != nil {
-			if b.Fallback != nil {
-				b.Fallback.ServeHTTP(w, r)
-			} else {
-				http.Error(w, "Service Unavailable (Bulkhead Full)", http.StatusServiceUnavailable)
-			}
-			return
-		}
-		return
-	}
-
-	b.serveInner(w, r)
-}
-
 // serveInner executes the actual proxied request, wrapped in the circuit
 // breaker and optional hedger. Separated from ServeHTTP so the bulkhead
 // callback can call it cleanly without nesting closures.
 // WrapWithBreaker handles the circuit check internally via AcquireCircuit —
 // no need for a separate pre-check here.
 func (b *Backend) serveInner(w http.ResponseWriter, r *http.Request) {
-	release, err := b.AcquireSem(r.Context(), jack.PriorityHigh)
+	release, err := b.AcquireSem(r.Context())
 	if err != nil {
 		if b.Fallback != nil {
 			b.Fallback.ServeHTTP(w, r)
@@ -732,45 +421,6 @@ func (b *Backend) serveInner(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Drain waits for in-flight requests to complete up to the given timeout.
-func (b *Backend) Drain(timeout time.Duration) {
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.Now().Add(timeout)
-	for {
-		if b.Activity.InFlight.Load() <= 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			b.logger.Fields("backend", b.Address, "in_flight", b.Activity.InFlight.Load()).Warn("backend drain timeout, force closing")
-			break
-		}
-		<-ticker.C
-	}
-}
-
-// Stop closes the backend and drains the transport idle connections.
-func (b *Backend) Stop() {
-	b.stopOnce.Do(func() {
-		close(b.stop)
-		if b.HasProber {
-			if doc, ok := b.Doctor().(*jack.Doctor); ok && doc != nil {
-				doc.Stop(b.PatientID)
-			}
-		}
-		if b.Proxy != nil {
-			if tp, ok := b.Proxy.Transport.(*http.Transport); ok {
-				tp.CloseIdleConnections()
-			}
-		}
-	})
-}
-
-// RouteDomains returns the domains this backend serves.
-func (b *Backend) RouteDomains() []string {
-	return b.routeDomains
-}
-
 // fcgiBuildTrusted returns a gofast Middleware (func(SessionHandler) SessionHandler)
 // that injects proxy-controlled FastCGI parameters which have no safe
 // HTTP-header equivalent. It is constructed per-request, capturing the live
@@ -819,4 +469,383 @@ func fcgiBuildTrusted(r *http.Request, clientIP string) gofast.Middleware {
 			return inner(client, req)
 		}
 	}
+}
+
+// isLongLived reports whether the client asks for a WebSocket or an event stream.
+func isLongLived(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get(def.HeaderKeyUpgrade), "websocket") ||
+		strings.Contains(r.Header.Get("Accept"), "text/event-stream")
+}
+
+// newFastCGIBackend handles cgi:// backends.
+//
+// FastCGI provides two security properties that HTTP reverse proxying cannot:
+//
+// Explicit message framing — no request-smuggling / desync attacks.
+// Structural parameter separation — proxy-injected values (REMOTE_ADDR,
+//
+//	HTTPS, SERVER_NAME, …) are sent as plain FastCGI params; client-supplied
+//	HTTP headers are always prefixed with HTTP_, making header injection
+//	structurally impossible rather than something to be blocked by a blocklist.
+//
+// The gofast session chain used here mirrors the PHP chain in the web handler
+// (BasicParamsMap → MapHeader → MapRemoteHost) but intentionally omits
+// NewPHPFS: there is no filesystem mapping for a generic application backend.
+//
+// WebSockets are rejected at connection time — the FastCGI protocol has no
+// mechanism to tunnel them.
+func newFastCGIBackend(xhttpCfg ConfigBackend) (*Backend, error) {
+	network, address := xhttpCfg.Server.FastCGINetwork()
+	if network == "" || strings.TrimSpace(address) == "" {
+		return nil, def.ErrFastCGIMissingHost
+	}
+
+	cond, err := NewConditions(xhttpCfg.Server.Criteria)
+	if err != nil {
+		return nil, err
+	}
+
+	route := xhttpCfg.Route
+	if route == nil {
+		route = &alaye.Route{Path: "/"}
+	}
+
+	logger := xhttpCfg.Resource.Logger
+	if logger == nil {
+		logger = ll.New("backend").Disable()
+	}
+
+	domain := "*"
+	if len(xhttpCfg.Domains) > 0 && xhttpCfg.Domains[0] != "" {
+		domain = xhttpCfg.Domains[0]
+	}
+
+	statsKey := route.KeyBackend(domain, xhttpCfg.Server.Address.String())
+
+	cbThreshold := int64(def.DefaultCircuitBreakerThreshold)
+	if route.CircuitBreaker.Threshold > 0 {
+		cbThreshold = int64(route.CircuitBreaker.Threshold)
+	}
+
+	hasProber := route.HealthCheck.Enabled.Active() || (route.HealthCheck.Enabled == expect.Unknown && route.HealthCheck.Path != "")
+
+	baseCfg := upstream.Config{
+		Address:        xhttpCfg.Server.Address.String(),
+		Weight:         xhttpCfg.Server.Weight,
+		MaxConnections: xhttpCfg.Server.MaxConnections,
+		CBThreshold:    cbThreshold,
+		HasProber:      hasProber,
+		StatsKey:       statsKey,
+		Resource:       xhttpCfg.Resource,
+	}
+
+	base, err := upstream.NewBase(baseCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	b := &Backend{
+		Base:     base,
+		Cond:     cond,
+		hcConfig: &route.HealthCheck,
+		logger:   logger,
+		stop:     make(chan struct{}),
+		Fallback: xhttpCfg.Fallback,
+	}
+
+	if len(xhttpCfg.Domains) > 0 {
+		b.routeDomains = make([]string, len(xhttpCfg.Domains))
+		copy(b.routeDomains, xhttpCfg.Domains)
+	}
+
+	b.Abort = health.NewEarlyAbortController(b.Weights.EarlyAbortEnabled)
+
+	// Build the gofast client factory for this backend's network/address.
+	// Unix-socket FastCGI backends (network == "unix") never go through the
+	// network stack's DNS/IP path, so SSRF protection is not applicable there.
+	// TCP FastCGI backends use the same safedial dialer as HTTP backends when
+	// EnforceSSRF is set (always true for Auto-API-registered routes).
+	var connFactory gofast.ConnFactory
+	if xhttpCfg.EnforceSSRF && network == "tcp" {
+		safeDialer := safedial.New(&net.Dialer{Timeout: def.BackendDialTimeout}, "fastcgi")
+		connFactory = func() (net.Conn, error) {
+			return safeDialer(context.Background(), network, address)
+		}
+	} else {
+		connFactory = gofast.SimpleConnFactory(network, address)
+	}
+	clientFactory := gofast.SimpleClientFactory(connFactory)
+
+	// b.FastCGI is a thin http.Handler wrapper around gofast. The session
+	// chain (BasicParamsMap → MapHeader → MapRemoteHost) is rebuilt per
+	// request so that fcgiBuildSession can capture the live *http.Request and
+	// inject trusted proxy params (HTTPS, SERVER_PORT, SERVER_SOFTWARE) that
+	// have no HTTP-header equivalent, before the chain reads from r.
+	//
+	// NewPHPFS is deliberately absent — it maps SCRIPT_FILENAME from the
+	// filesystem and is only meaningful for PHP-FPM file serving.
+	b.FastCGI = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		// Resolve the true client IP from the original request BEFORE header
+		// sanitization strips X-Forwarded-For and X-Real-IP.
+		clientIP := zulu.IP.ClientIP(r)
+
+		// Strip headers that gofast.MapHeader would convert into dangerous CGI
+		// environment variables. Most critically, this prevents CVE-2016-5385
+		// (HTTPoxy): a client-sent "Proxy" header becomes HTTP_PROXY, which many
+		// runtimes use as their outbound proxy — letting an attacker intercept all
+		// backend outbound traffic. See def.DangerousFastCGIHeaders for the full list.
+		safeReq := r.Clone(r.Context())
+		safeReq.Header = woos.SanitizeFastCGIHeaders(r)
+		sess := gofast.Chain(
+			gofast.BasicParamsMap,
+			gofast.MapHeader,
+			gofast.MapRemoteHost,
+			fcgiBuildTrusted(r, clientIP),
+		)(gofast.BasicSession)
+		gofast.NewHandler(sess, clientFactory).ServeHTTP(w, safeReq)
+	})
+
+	logger.Fields(
+		"backend", xhttpCfg.Server.Address.String(),
+		"network", network,
+		"address", address,
+	).Info("FastCGI backend configured")
+
+	// Register the health check prober if configured. This was missing from
+	// the original implementation — without it, any health_check block on a
+	// cgi:// backend is silently ignored and the backend permanently stays in
+	// the Healthy state until passive failures trip the circuit breaker.
+	//
+	// For TCP FastCGI backends the probe URL is constructed as
+	// http://address/<hcPath>. For UNIX socket backends the address is not
+	// a usable HTTP target, so the probe is only registered when an explicit
+	// health check path is configured that can be formed into a URL.
+	if b.HasProber {
+		hcURL := (&url.URL{Scheme: "http", Host: address}).ResolveReference(&url.URL{Path: b.hcConfig.Path}).String()
+		if err := b.initHealth(xhttpCfg.Resource, hcURL); err != nil {
+			b.logger.Fields("backend", b.Address, "err", err).Warn("failed to initialize health check")
+		}
+	}
+
+	return b, nil
+}
+
+// newHTTPBackend handles http:// and https:// backends — the original path.
+func newHTTPBackend(xhttpCfg ConfigBackend) (*Backend, error) {
+	u, err := xhttpCfg.Server.Address.URL()
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" {
+		return nil, errors.Newf("%w :(http or https)", def.ErrBackendMissingScheme)
+	}
+	if u.Host == "" {
+		return nil, def.ErrBackendMissingHost
+	}
+	switch u.Scheme {
+	case def.Http, def.Https:
+	default:
+		return nil, errors.Newf("%w: %q", def.ErrBackendBadScheme, u.Scheme)
+	}
+
+	cond, err := NewConditions(xhttpCfg.Server.Criteria)
+	if err != nil {
+		return nil, err
+	}
+
+	route := xhttpCfg.Route
+	if route == nil {
+		route = &alaye.Route{Path: "/"}
+	}
+
+	logger := xhttpCfg.Resource.Logger
+	if logger == nil {
+		logger = ll.New("backend").Disable()
+	}
+
+	domain := "*"
+	if len(xhttpCfg.Domains) > 0 && xhttpCfg.Domains[0] != "" {
+		domain = xhttpCfg.Domains[0]
+	}
+
+	statsKey := route.KeyBackend(domain, xhttpCfg.Server.Address.String())
+
+	cbThreshold := int64(def.DefaultCircuitBreakerThreshold)
+	if route.CircuitBreaker.Threshold > 0 {
+		cbThreshold = int64(route.CircuitBreaker.Threshold)
+	}
+
+	hasProber := route.HealthCheck.Enabled.Active() || (route.HealthCheck.Enabled == expect.Unknown && route.HealthCheck.Path != "")
+
+	baseCfg := upstream.Config{
+		Address:        xhttpCfg.Server.Address.String(),
+		Weight:         xhttpCfg.Server.Weight,
+		MaxConnections: xhttpCfg.Server.MaxConnections,
+		CBThreshold:    cbThreshold,
+		HasProber:      hasProber,
+		StatsKey:       statsKey,
+		Resource:       xhttpCfg.Resource,
+	}
+
+	base, err := upstream.NewBase(baseCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	b := &Backend{
+		Base:              base,
+		Cond:              cond,
+		hcConfig:          &route.HealthCheck,
+		logger:            logger,
+		stop:              make(chan struct{}),
+		Fallback:          xhttpCfg.Fallback,
+		bulkheadPartition: xhttpCfg.BulkheadPartition,
+		resource:          xhttpCfg.Resource,
+		streaming:         xhttpCfg.Server.Streaming.Enabled.Active(),
+	}
+
+	if xhttpCfg.UseHedger && xhttpCfg.Resource != nil && xhttpCfg.Resource.Hedger != nil {
+		b.hedger = xhttpCfg.Resource.Hedger
+	}
+
+	if len(xhttpCfg.Domains) > 0 {
+		b.routeDomains = make([]string, len(xhttpCfg.Domains))
+		copy(b.routeDomains, xhttpCfg.Domains)
+	}
+
+	b.Abort = health.NewEarlyAbortController(b.Weights.EarlyAbortEnabled)
+
+	rp := &httputil.ReverseProxy{
+		BufferPool: proxyBufPool,
+	}
+	t := xhttpCfg.Resource.Transport.Clone()
+	t.Proxy = nil
+	t.ExpectContinueTimeout = 0
+	// If a tunnel pool is configured, replace DialContext so all outbound
+	// connections route through the SOCKS5 proxy pool.
+	// Otherwise, install the SSRF-safe dialer unless the operator has
+	// explicitly opted out via Security.AllowPrivateBackends.
+	// Dynamic routes registered via the Auto API always use the safe dialer
+	// (AllowPrivateBackends is never set on auto-registered ConfigBackend).
+	if xhttpCfg.TunnelPool != nil {
+		t = xhttpCfg.TunnelPool.WrapTransport(t)
+	} else if xhttpCfg.EnforceSSRF {
+		t.DialContext = safedial.New(&net.Dialer{
+			Timeout:   def.DefaultTransportDialTimeout,
+			KeepAlive: def.DefaultTransportKeepAlive,
+		}, "backend")
+	}
+	if xhttpCfg.Server.Streaming.Enabled.Active() {
+		t.ResponseHeaderTimeout = 0
+		rp.FlushInterval = xhttpCfg.Server.Streaming.EffectiveFlushInterval()
+		if rp.FlushInterval <= 0 {
+			rp.FlushInterval = -1
+		}
+	} else {
+		rp.FlushInterval = 0
+	}
+	rp.Transport = t
+
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if errors.Is(err, context.Canceled) {
+			b.logger.Fields("backend", u.Host, "remote", r.RemoteAddr).Debug("client disconnected early")
+			w.WriteHeader(499)
+			return
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
+			return
+		}
+		if err != nil && strings.Contains(err.Error(), "request body too large") {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if state, ok := r.Context().Value(backendCtxKey{}).(*backendState); ok {
+			state.failed = true
+		}
+		b.logger.Fields("backend", u.Host, "err", err).Error("proxy dial error")
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "14")
+			w.Header().Set("Grpc-Message", "upstream backend unavailable")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if b.Fallback != nil {
+			b.Fallback.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "Bad Proxy", http.StatusBadGateway)
+	}
+
+	rp.Rewrite = func(pr *httputil.ProxyRequest) {
+		pr.Out.URL.Scheme = u.Scheme
+		pr.Out.URL.Host = u.Host
+		pr.Out.URL.User = u.User
+		apath := u.EscapedPath()
+		bpath := pr.In.URL.EscapedPath()
+		aslash := strings.HasSuffix(apath, "/")
+		bslash := strings.HasPrefix(bpath, "/")
+		switch {
+		case aslash && bslash:
+			pr.Out.URL.Path = u.Path + pr.In.URL.Path[1:]
+			pr.Out.URL.RawPath = apath + bpath[1:]
+		case !aslash && !bslash:
+			pr.Out.URL.Path = u.Path + "/" + pr.In.URL.Path
+			pr.Out.URL.RawPath = apath + "/" + bpath
+		default:
+			pr.Out.URL.Path = u.Path + pr.In.URL.Path
+			pr.Out.URL.RawPath = apath + bpath
+		}
+		targetQuery := u.RawQuery
+		inQuery := pr.In.URL.RawQuery
+		if targetQuery == "" || inQuery == "" {
+			pr.Out.URL.RawQuery = targetQuery + inQuery
+		} else {
+			pr.Out.URL.RawQuery = targetQuery + "&" + inQuery
+		}
+		if _, ok := pr.Out.Header["User-Agent"]; !ok {
+			pr.Out.Header.Set("User-Agent", "")
+		}
+		pr.Out.Host = u.Host
+		pr.SetXForwarded()
+		isWebSocket := strings.EqualFold(pr.In.Header.Get("Upgrade"), "websocket")
+		if isWebSocket {
+			pr.Out.Header.Set("Upgrade", "websocket")
+			pr.Out.Header.Set("Connection", "Upgrade")
+			for _, h := range hopHeaders {
+				if h != def.HeaderKeyUpgrade && h != def.HeaderKeyConnection {
+					pr.Out.Header.Del(h)
+				}
+			}
+		} else {
+			for _, h := range hopHeaders {
+				pr.Out.Header.Del(h)
+			}
+		}
+		proto := def.Http
+		if pr.In.TLS != nil {
+			proto = def.Https
+		}
+		pr.Out.Header.Set(def.HeaderXForwardedHost, pr.In.Host)
+		pr.Out.Header.Set(def.HeaderXForwardedProto, proto)
+		pr.Out.Header.Set(def.HeaderXForwardedServer, def.Name)
+		if lctx, ok := pr.Out.Context().Value(woos.ListenerCtxKey).(woos.ListenerCtx); ok && lctx.Port != "" {
+			pr.Out.Header.Set("X-Forwarded-Port", lctx.Port)
+		}
+	}
+
+	b.Proxy = rp
+
+	if err := b.initHealth(xhttpCfg.Resource, u.ResolveReference(&url.URL{Path: b.hcConfig.Path}).String()); err != nil {
+		b.logger.Fields("backend", b.Address, "err", err).Warn("failed to initialize health check")
+	}
+
+	return b, nil
 }

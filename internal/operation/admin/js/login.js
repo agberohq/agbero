@@ -23,7 +23,6 @@
  *   Adding a new challenge type is adding one entry to that map.
  */
 import { listen, auth } from '../lib/oja.full.esm.js';
-import { storeLocal, getHost, setHost } from './store.js';
 import { login, loginChallenge, fetchStatus } from './api.js';
 
 const $ = id => document.getElementById(id);
@@ -66,129 +65,12 @@ const CHALLENGE_SEGMENTS = {
     // Each is self-contained: render its own field, collect its own value.
 };
 
-// Node storage
-
-const NODES_KEY = 'ag_nodes';
-const _getNodes  = ()      => storeLocal.get(NODES_KEY) || [];
-const _saveNodes = nodes   => storeLocal.set(NODES_KEY, nodes);
-
-function _addNode(url, label) {
-    const clean = (url || '').replace(/\/+$/, '');
-    if (!clean) return;
-    const nodes = _getNodes();
-    const name  = (label || '').trim() || clean;
-    const idx   = nodes.findIndex(n => n.url === clean);
-    if (idx >= 0) { nodes[idx].label = name; }
-    else           { nodes.push({ url: clean, label: name }); }
-    _saveNodes(nodes);
-}
-
-function _removeNode(url) {
-    _saveNodes(_getNodes().filter(n => n.url !== url));
-}
-
-// Per-node connectivity probe
-
-const _probeCache = new Map();
-
-async function _probe(url) {
-    const hit = _probeCache.get(url);
-    if (hit && Date.now() - hit.ts < 8000) return hit.ok;
-    try {
-        const res = await fetch((url || window.location.origin) + '/healthz', {
-            method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(4000),
-        });
-        _probeCache.set(url, { ok: res.ok, ts: Date.now() });
-        return res.ok;
-    } catch {
-        _probeCache.set(url, { ok: false, ts: Date.now() });
-        return false;
-    }
-}
-
-// Node display
-
-export function _syncNodeDisplay() {
-    const h     = getHost();
-    const match = _getNodes().find(n => n.url === h);
-    const nd    = $('loginNodeDisplay');
-    if (nd) nd.textContent = match?.label || h || 'local';
-}
-
-export const updateNodeDisplay = _syncNodeDisplay;
-
-// Node list
-
-function _renderNodeList() {
-    const listEl  = $('loginNodeList');
-    if (!listEl) return;
-    const nodes   = _getNodes();
-    const current = getHost();
-
-    if (!nodes.length) {
-        listEl.innerHTML = `<div style="font-size:11px;color:var(--text-mute);padding:2px 0 4px;">
-            No saved nodes — add one below.</div>`;
-        return;
-    }
-
-    listEl.innerHTML = nodes.map(n => {
-        const active = n.url === current;
-        const label  = n.label && n.label !== n.url ? n.label : null;
-        return `<div class="login-node-row${active ? ' active' : ''}" data-node="${n.url}">
-            <span class="ndot" data-url="${n.url}"
-                  style="width:7px;height:7px;border-radius:50%;flex-shrink:0;
-                         background:var(--text-mute);transition:background .25s;"></span>
-            <div class="login-node-row-info">
-                <span class="login-node-row-label">${label || n.url}</span>
-                ${label ? `<span class="login-node-row-url">${n.url}</span>` : ''}
-            </div>
-            ${active
-                ? `<span style="font-size:10px;color:var(--accent);font-weight:600;flex-shrink:0;">active</span>`
-                : `<button type="button" data-connect="${n.url}" class="btn small"
-                           style="font-size:11px;padding:2px 8px;">use</button>`}
-            <button type="button" data-remove="${n.url}" class="btn small"
-                    style="color:var(--danger);border-color:rgba(255,59,48,.3);padding:2px 7px;">✕</button>
-        </div>`;
-    }).join('');
-
-    listEl.querySelectorAll('[data-connect]').forEach(btn =>
-        btn.addEventListener('click', () => {
-            setHost(btn.dataset.connect);
-            _syncNodeDisplay();
-            _probeCache.clear();
-            _probeStatus();       // immediately re-probe on node switch
-            _renderNodeList();
-        })
-    );
-
-    listEl.querySelectorAll('[data-remove]').forEach(btn =>
-        btn.addEventListener('click', () => {
-            const url = btn.dataset.remove;
-            if (getHost() === url) { setHost(''); _syncNodeDisplay(); }
-            _removeNode(url);
-            _probeCache.delete(url);
-            _renderNodeList();
-        })
-    );
-
-    // Probe all nodes in parallel, update dots
-    nodes.forEach(n =>
-        _probe(n.url).then(ok =>
-            listEl.querySelectorAll(`[data-url="${CSS.escape(n.url)}"]`).forEach(dot => {
-                dot.style.background = ok ? 'var(--success)' : 'var(--danger)';
-            })
-        )
-    );
-}
-
 // Views
 
 const VIEWS = ['loginViewProbing', 'loginViewLocked', 'loginViewCreds', 'loginViewChallenge'];
 
 function _showView(id) {
     VIEWS.forEach(v => { const e = $(v); if (e) e.style.display = v === id ? '' : 'none'; });
-    const panel   = $('loginNodeEdit');   if (panel)   panel.style.display = 'none';
-    const editBtn = $('loginEditNodeBtn'); if (editBtn) editBtn.textContent  = 'change';
     _clearErr();
 }
 
@@ -230,27 +112,9 @@ function _updateRetryLabel() {
 
 // Status probe
 
-export async function checkServerStatus() {
-    const circle = $('loginServerDotCircle');
-    const label  = $('loginServerDotLabel');
-    if (circle) circle.style.background = 'var(--text-mute)';
-    if (label)  label.textContent = '';
-    const ok = await _probe(getHost());
-    if (circle) circle.style.background = ok ? 'var(--success)' : 'var(--danger)';
-}
-
 async function _probeStatus() {
     _stopRetryTimer();
     _showView('loginViewProbing');
-
-    const probingLabel = $('loginProbingLabel');
-    if (probingLabel) probingLabel.textContent = 'Checking node…';
-
-    // Update top-row dot
-    const circle = $('loginServerDotCircle');
-    const dotLabel = $('loginServerDotLabel');
-    if (circle) circle.style.background = 'var(--text-mute)';
-    if (dotLabel) dotLabel.textContent = '';
 
     let status;
     try {
@@ -260,13 +124,14 @@ async function _probeStatus() {
     }
 
     const reachable = status?.status === 'ok';
-    if (circle) circle.style.background = reachable ? 'var(--success)' : 'var(--danger)';
-    if (dotLabel) dotLabel.textContent = reachable ? 'reachable' : 'unreachable';
+    const title = $('loginLockedTitle'), msg = $('loginLockedMsg');
+    if (title) title.textContent = reachable ? 'Secret store is locked' : 'Server is unreachable';
+    if (msg) msg.textContent = reachable
+        ? 'An administrator must unlock the secret store before login is available.'
+        : 'agbero is not answering. It may be restarting.';
 
     if (!reachable) {
         _showView('loginViewLocked');
-        const msgEl = $('loginViewLocked')?.querySelector('div:nth-child(3)');
-        if (msgEl) msgEl.textContent = 'Node is unreachable. Check the address and try again.';
         _startRetryTimer();
         return;
     }
@@ -278,7 +143,11 @@ async function _probeStatus() {
     }
 
     _showView('loginViewCreds');
-    setTimeout(() => $('username')?.focus(), 60);
+    // Never move the focus away from a field someone is already filling in: the
+    // password would end up in the readable username field.
+    setTimeout(() => {
+        if (!$('loginViewCreds')?.contains(document.activeElement)) $('username')?.focus();
+    }, 60);
 }
 
 // Login state
@@ -293,7 +162,6 @@ export function _loginReset() {
     const u = $('username'); if (u) u.value = '';
     const p = $('password'); if (p) p.value = '';
     const s = $('challengeSegments'); if (s) s.innerHTML = '';
-    const panel = $('loginNodeEdit'); if (panel) panel.style.display = 'none';
     _probeStatus();
 }
 
@@ -371,56 +239,9 @@ async function _submitChallenge() {
 
 export function initLogin() {
 
-    // Node panel toggle
-    const _editBtn = $('loginEditNodeBtn');
-    function _toggleNodePanel() {
-        const panel = $('loginNodeEdit');
-        if (!panel) return;
-        const open = panel.style.display === 'flex';
-        if (open) {
-            panel.style.display = 'none';
-            if (_editBtn) _editBtn.textContent = 'change';
-            _probeStatus();
-        } else {
-            VIEWS.forEach(v => { const e = $(v); if (e) e.style.display = 'none'; });
-            const err = $('loginError'); if (err) err.style.display = 'none';
-            panel.style.display = 'flex';
-            if (_editBtn) _editBtn.textContent = 'cancel';
-            _renderNodeList();
-        }
-    }
-    _editBtn?.addEventListener('click', _toggleNodePanel);
-
-    // Add node — reads label + url
-    function _addAndRefresh() {
-        const urlInp   = $('loginTargetHost');
-        const labelInp = $('loginNodeLabel');
-        const url      = (urlInp?.value   || '').trim();
-        const label    = (labelInp?.value || '').trim();
-        if (!url) return;
-        _addNode(url, label);
-        if (urlInp)   urlInp.value   = '';
-        if (labelInp) labelInp.value = '';
-        _syncNodeDisplay();
-        _renderNodeList();
-    }
-
-    $('loginSaveHostBtn')?.addEventListener('click', _addAndRefresh);
-    $('loginTargetHost')?.addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); _addAndRefresh(); }
-    });
-    $('loginNodeLabel')?.addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); $('loginTargetHost')?.focus(); }
-    });
-
-    $('loginResetHostBtn')?.addEventListener('click', () => {
-        setHost(''); _syncNodeDisplay();
-        _probeCache.clear(); _renderNodeList();
-    });
-
     // Retry button (locked view)
     $('loginRetryBtn')?.addEventListener('click', () => {
-        _probeCache.clear(); _probeStatus();
+        _probeStatus();
     });
 
     // Credentials submit
@@ -453,7 +274,7 @@ export function initLogin() {
             if (btn) { btn.disabled = false; btn.textContent = 'Sign In'; }
             if (err.status === 503) {
                 // Keeper just locked — race condition
-                _probeCache.clear(); _probeStatus();
+                _probeStatus();
             } else {
                 _err(err.message || 'Login failed');
             }
@@ -469,11 +290,6 @@ export function initLogin() {
     // Start probing when modal opens
     listen('modal:open', ({ id }) => {
         if (id !== 'loginModal') return;
-        // Explicitly reset panel state before probing — inline styles from
-        // previous sessions persist across modal open/close cycles
-        const panel = $('loginNodeEdit');
-        if (panel) panel.style.display = 'none';
-        _syncNodeDisplay();
         _probeStatus();
     });
 

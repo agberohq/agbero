@@ -4,43 +4,14 @@
 export default async function({ find, on, onUnmount, ready, inject }) {
     const { store, api, utils, oja } = inject('app');
     const { validateKeeperKey, composeKeeperRef, splitKeeperKey, decodeKeeperValue } = utils;
-    const { notify, ui, countdown, modal } = oja;
+    const { notify, ui, modal } = oja;
 
     const _revealed = new Map();
-    let _autoLockCd = null;
 
     // Icons
     const _svgCopy   = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>`;
     const _eyeOpen   = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
     const _eyeClosed = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
-
-    // Auto-lock countdown
-    function _parseDuration(s) {
-        if (!s) return 0;
-        let ms = 0;
-        for (const m of (s.match(/(\d+(?:\.\d+)?)([hms])/g) || [])) {
-            const num = parseFloat(m), unit = m.slice(-1);
-            ms += unit === 'h' ? num*3_600_000 : unit === 'm' ? num*60_000 : num*1_000;
-        }
-        return ms || 1_800_000;
-    }
-
-    function _startAutoLockTimer() {
-        if (_autoLockCd) { _autoLockCd.stop(); _autoLockCd = null; }
-        const cfg    = store.get('lastConfig')?.global?.security?.keep?.auto_lock || '30m0s';
-        const totalMs = _parseDuration(cfg);
-        const bar    = find('#keeperTimerBar');
-        if (bar) bar.style.display = '';
-        _autoLockCd = countdown.start(Date.now() + totalMs, {
-            onTick(msLeft) {
-                const textEl = find('#keeperTimerText');
-                if (!textEl) return;
-                const m = Math.floor(msLeft / 60_000), s = Math.floor((msLeft % 60_000) / 1_000);
-                textEl.textContent = `Auto-locks in ${m}m ${s}s`;
-            },
-            async onExpire() { showLocked(); },
-        });
-    }
 
     // State transitions
     function showNotConfigured() {
@@ -53,7 +24,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
     function showLocked() {
         _revealed.forEach(({ timerId }) => clearTimeout(timerId));
         _revealed.clear();
-        if (_autoLockCd) { _autoLockCd.stop(); _autoLockCd = null; }
         find('#keeperNotConfiguredPanel').style.display = 'none';
         find('#keeperLockedPanel').style.display        = '';
         find('#keeperUnlockedPanel').style.display      = 'none';
@@ -65,7 +35,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
         find('#keeperLockedPanel').style.display        = 'none';
         find('#keeperUnlockedPanel').style.display      = '';
         find('#keeperAddBtn').style.display             = '';
-        _startAutoLockTimer();
         loadKeys();
     }
 
@@ -336,7 +305,6 @@ export default async function({ find, on, onUnmount, ready, inject }) {
     onUnmount(() => {
         _revealed.forEach(({ timerId }) => clearTimeout(timerId));
         _revealed.clear();
-        if (_autoLockCd) { _autoLockCd.stop(); _autoLockCd = null; }
     });
     ready();
 }

@@ -11,6 +11,22 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/parser"
 )
 
+func TestGeneratedAdminTemplateParses(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "admin.hcl")
+	if err := os.WriteFile(path, TplAdminHcl, def.ConfigFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	h, err := parser.ParseHostConfig(path)
+	if err != nil {
+		t.Fatalf("generated admin host config does not parse: %v", err)
+	}
+	woos.DefaultHost(h)
+	if err := h.Validate(); err != nil {
+		t.Fatalf("generated admin host config is invalid: %v", err)
+	}
+}
+
 func TestGeneratedGlobalTemplateParses(t *testing.T) {
 	dir := t.TempDir()
 	replacements := map[string]string{
@@ -69,21 +85,5 @@ func TestGeneratedWebTemplateParses(t *testing.T) {
 	woos.DefaultHost(h)
 	if err := h.Validate(); err != nil {
 		t.Fatalf("generated web host config is invalid: %v", err)
-	}
-}
-
-func TestGeneratedAdminTemplateParses(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "admin.hcl")
-	if err := os.WriteFile(path, TplAdminHcl, def.ConfigFilePerm); err != nil {
-		t.Fatal(err)
-	}
-	h, err := parser.ParseHostConfig(path)
-	if err != nil {
-		t.Fatalf("generated admin host config does not parse: %v", err)
-	}
-	woos.DefaultHost(h)
-	if err := h.Validate(); err != nil {
-		t.Fatalf("generated admin host config is invalid: %v", err)
 	}
 }

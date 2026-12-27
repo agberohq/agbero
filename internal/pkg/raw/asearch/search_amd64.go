@@ -4,14 +4,6 @@ package asearch
 
 import "unsafe"
 
-// linearSearchAsm is implemented in highly optimized assembly language.
-// Leverages SIMD instructions to process multiple array elements simultaneously.
-func linearSearchAsm(p unsafe.Pointer, length int, target uint64) int
-
-// sortedSearchAsm is implemented in highly optimized assembly language.
-// Leverages SIMD instructions to process multiple array elements simultaneously.
-func sortedSearchAsm(p unsafe.Pointer, length int, target uint64) int
-
 // linearSearch selects the hardware-accelerated scanning routine if AVX2 is present.
 // Protects against zero-length arrays and unsupported CPU architectures automatically.
 func linearSearch(cumul []uint64, target uint64) int {
@@ -21,6 +13,10 @@ func linearSearch(cumul []uint64, target uint64) int {
 	return linearSearchFallback(cumul, target)
 }
 
+// linearSearchAsm is implemented in highly optimized assembly language.
+// Leverages SIMD instructions to process multiple array elements simultaneously.
+func linearSearchAsm(p unsafe.Pointer, length int, target uint64) int
+
 // sortedSearch selects the hardware-accelerated search routine if AVX2 is present.
 // Protects against zero-length arrays and unsupported CPU architectures automatically.
 func sortedSearch(ring []uint64, key uint64) int {
@@ -29,3 +25,7 @@ func sortedSearch(ring []uint64, key uint64) int {
 	}
 	return sortedSearchFallback(ring, key)
 }
+
+// sortedSearchAsm is implemented in highly optimized assembly language.
+// Leverages SIMD instructions to process multiple array elements simultaneously.
+func sortedSearchAsm(p unsafe.Pointer, length int, target uint64) int

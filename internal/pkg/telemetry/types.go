@@ -2,6 +2,13 @@ package telemetry
 
 import "time"
 
+var KnownRanges = map[string]QueryRange{
+	"30m": {30 * time.Minute, time.Minute, "30 minutes"},
+	"1h":  {time.Hour, time.Minute, "1 hour"},
+	"6h":  {6 * time.Hour, 5 * time.Minute, "6 hours"},
+	"24h": {24 * time.Hour, 15 * time.Minute, "24 hours"},
+}
+
 // Sample is one point-in-time snapshot captured every CollectInterval.
 // Kept intentionally small — only what the UI actually graphs.
 type Sample struct {
@@ -24,13 +31,6 @@ type QueryRange struct {
 	Duration   time.Duration
 	Resolution time.Duration // how we down-sample when returning data
 	Label      string
-}
-
-var KnownRanges = map[string]QueryRange{
-	"30m": {30 * time.Minute, time.Minute, "30 minutes"},
-	"1h":  {time.Hour, time.Minute, "1 hour"},
-	"6h":  {6 * time.Hour, 5 * time.Minute, "6 hours"},
-	"24h": {24 * time.Hour, 15 * time.Minute, "24 hours"},
 }
 
 // prevState is held in memory to compute deltas between samples.

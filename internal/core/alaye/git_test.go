@@ -29,6 +29,28 @@ func TestGit_EffectiveMode_AutoDerives(t *testing.T) {
 	}
 }
 
+func TestGit_IsPullIsPush(t *testing.T) {
+	cases := []struct {
+		mode string
+		pull bool
+		push bool
+	}{
+		{def.GitModePull, true, false},
+		{def.GitModePush, false, true},
+		{def.GitModeBoth, true, true},
+		{def.GitModeAuto, false, false},
+	}
+	for _, tc := range cases {
+		g := Git{Mode: tc.mode}
+		if got := g.IsPull(); got != tc.pull {
+			t.Errorf("%s IsPull() = %v, want %v", tc.mode, got, tc.pull)
+		}
+		if got := g.IsPush(); got != tc.push {
+			t.Errorf("%s IsPush() = %v, want %v", tc.mode, got, tc.push)
+		}
+	}
+}
+
 func TestGit_Validate_Modes(t *testing.T) {
 	base := func(mode string) Git {
 		return Git{
@@ -88,27 +110,5 @@ func TestGit_Validate_Modes(t *testing.T) {
 				t.Fatal("Validate() accepted an invalid mode configuration")
 			}
 		})
-	}
-}
-
-func TestGit_IsPullIsPush(t *testing.T) {
-	cases := []struct {
-		mode string
-		pull bool
-		push bool
-	}{
-		{def.GitModePull, true, false},
-		{def.GitModePush, false, true},
-		{def.GitModeBoth, true, true},
-		{def.GitModeAuto, false, false},
-	}
-	for _, tc := range cases {
-		g := Git{Mode: tc.mode}
-		if got := g.IsPull(); got != tc.pull {
-			t.Errorf("%s IsPull() = %v, want %v", tc.mode, got, tc.pull)
-		}
-		if got := g.IsPush(); got != tc.push {
-			t.Errorf("%s IsPush() = %v, want %v", tc.mode, got, tc.push)
-		}
 	}
 }

@@ -8,13 +8,13 @@ import (
 	"github.com/tetratelabs/wazero/api"
 )
 
-type contextKey string
-
 const (
-	CtxKeyResponseWriter contextKey = "w"
-	CtxKeyRequest        contextKey = "rc"
 	CtxKeyContext        contextKey = "req"
+	CtxKeyRequest        contextKey = "rc"
+	CtxKeyResponseWriter contextKey = "w"
 )
+
+type contextKey string
 
 type Instance struct {
 	m   *Manager

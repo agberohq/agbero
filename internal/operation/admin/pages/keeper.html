@@ -21,7 +21,6 @@
   keeper {
     enabled    = "on"
     passphrase = env.KEEPER_PASS
-    auto_lock  = "30m"
     audit      = "on"
   }
 }</pre>
@@ -36,7 +35,6 @@
                 <div style="font-size:15px;font-weight:500;margin-bottom:8px;">Keeper is locked</div>
                 <div style="font-size:12px;color:var(--text-mute);line-height:1.7;margin-bottom:20px;">
                     Secrets referenced as <code>ss://namespace/key</code> cannot be resolved until the keeper is unlocked.
-                    The keeper auto-locks after the timeout set in <code>security.keeper.auto_lock</code>.
                 </div>
                 <div style="background:var(--hover-bg);border:1px solid var(--border);border-radius:6px;padding:10px 14px;font-size:11px;color:var(--text-mute);text-align:left;">
                     To unlock, restart agbero with the correct passphrase set in the environment, or use the CLI.
@@ -47,10 +45,9 @@
 
     <!-- State C: unlocked -->
     <div id="keeperUnlockedPanel" style="display:none;">
-        <!-- Auto-lock timer -->
-        <div id="keeperTimerBar" class="keeper-timer-bar">
+        <div class="keeper-timer-bar">
             <span class="keeper-timer-dot"></span>
-            <span id="keeperTimerText">Unlocked</span>
+            <span>Unlocked. agbero needs its secrets while it runs, so the store stays open until it stops.</span>
         </div>
         <!-- Secrets list grouped by namespace -->
         <div id="keeperList" style="margin-top:16px;">

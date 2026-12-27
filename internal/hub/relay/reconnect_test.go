@@ -10,8 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/hashicorp/yamux"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 func newTestSession(agent string) *session {
@@ -20,48 +21,6 @@ func newTestSession(agent string) *session {
 		done:   make(chan struct{}),
 		reg:    registration{},
 		remote: "test",
-	}
-}
-
-// TestReconnectTakesOverRoute covers the reconnect race: the new control
-// connection registers while the previous session still owns the route. The
-// route must follow the live session instead of staying bound to the dead one
-// (which answered 502) or being removed by its cleanup (which answered 404).
-func TestReconnectTakesOverRoute(t *testing.T) {
-	srv := NewServer(ServerConfig{Name: "agents", BaseDomain: "relay.test", Policy: alaye.RelayPolicy{AllowHTTP: true}})
-	reg := registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}
-
-	old := newTestSession("alice")
-	if err := srv.applyRegistration(old, reg); err != nil {
-		t.Fatal(err)
-	}
-
-	next := newTestSession("alice")
-	if err := srv.applyRegistration(next, reg); err != nil {
-		t.Fatal(err)
-	}
-
-	srv.mu.RLock()
-	rt := srv.routes["/show"]
-	srv.mu.RUnlock()
-	if rt == nil {
-		t.Fatal("route disappeared during reconnect")
-	}
-	if rt.session != next {
-		t.Fatal("route is still bound to the previous session")
-	}
-
-	// The previous session's cleanup runs afterwards and must not disturb the
-	// route now owned by the live session.
-	srv.mu.Lock()
-	for key, r := range srv.routes {
-		if r.session == old {
-			delete(srv.routes, key)
-		}
-	}
-	srv.mu.Unlock()
-	if srv.routes["/show"] == nil {
-		t.Fatal("cleanup of the previous session removed the live route")
 	}
 }
 
@@ -147,24 +106,6 @@ func TestAgentTakesOverExposureAfterReconnect(t *testing.T) {
 	}
 	if len(snap.Routes) != 1 || !snap.Routes[0].Live || snap.Routes[0].Agent != "alice" {
 		t.Fatalf("routes = %+v, want one live route owned by alice", snap.Routes)
-	}
-}
-
-func TestSnapshotMarksDeadRoutes(t *testing.T) {
-	srv := NewServer(ServerConfig{Name: "agents", BaseDomain: "relay.test", Policy: alaye.RelayPolicy{AllowHTTP: true}})
-	sess := newTestSession("alice")
-	srv.mu.Lock()
-	srv.sessions["alice"] = sess
-	srv.mu.Unlock()
-	if err := srv.applyRegistration(sess, registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}); err != nil {
-		t.Fatal(err)
-	}
-	if snap := srv.Snapshot(); len(snap.Routes) != 1 || !snap.Routes[0].Live {
-		t.Fatalf("routes = %+v, want one live route", snap.Routes)
-	}
-	sess.close()
-	if snap := srv.Snapshot(); len(snap.Routes) != 1 || snap.Routes[0].Live {
-		t.Fatalf("routes = %+v, a closed session must not be reported live", snap.Routes)
 	}
 }
 
@@ -261,5 +202,65 @@ func TestClientHeartbeatsControlConn(t *testing.T) {
 	}
 	if res.pings < 2 {
 		t.Fatalf("heartbeats received = %d, want at least 2", res.pings)
+	}
+}
+
+// TestReconnectTakesOverRoute covers the reconnect race: the new control
+// connection registers while the previous session still owns the route. The
+// route must follow the live session instead of staying bound to the dead one
+// (which answered 502) or being removed by its cleanup (which answered 404).
+func TestReconnectTakesOverRoute(t *testing.T) {
+	srv := NewServer(ServerConfig{Name: "agents", BaseDomain: "relay.test", Policy: alaye.RelayPolicy{AllowHTTP: true}})
+	reg := registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}
+
+	old := newTestSession("alice")
+	if err := srv.applyRegistration(old, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	next := newTestSession("alice")
+	if err := srv.applyRegistration(next, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.mu.RLock()
+	rt := srv.routes["/show"]
+	srv.mu.RUnlock()
+	if rt == nil {
+		t.Fatal("route disappeared during reconnect")
+	}
+	if rt.session != next {
+		t.Fatal("route is still bound to the previous session")
+	}
+
+	// The previous session's cleanup runs afterwards and must not disturb the
+	// route now owned by the live session.
+	srv.mu.Lock()
+	for key, r := range srv.routes {
+		if r.session == old {
+			delete(srv.routes, key)
+		}
+	}
+	srv.mu.Unlock()
+	if srv.routes["/show"] == nil {
+		t.Fatal("cleanup of the previous session removed the live route")
+	}
+}
+
+func TestSnapshotMarksDeadRoutes(t *testing.T) {
+	srv := NewServer(ServerConfig{Name: "agents", BaseDomain: "relay.test", Policy: alaye.RelayPolicy{AllowHTTP: true}})
+	sess := newTestSession("alice")
+	srv.mu.Lock()
+	srv.sessions["alice"] = sess
+	srv.mu.Unlock()
+	if err := srv.applyRegistration(sess, registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := srv.Snapshot(); len(snap.Routes) != 1 || !snap.Routes[0].Live {
+		t.Fatalf("routes = %+v, want one live route", snap.Routes)
+	}
+	sess.close()
+	if snap := srv.Snapshot(); len(snap.Routes) != 1 || snap.Routes[0].Live {
+		t.Fatalf("routes = %+v, a closed session must not be reported live", snap.Routes)
 	}
 }
