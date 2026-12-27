@@ -429,13 +429,13 @@ func buildBinary(goos, goarch, version, commit, date string, dry bool) (string, 
 	if goos == "windows" {
 		out += ".exe"
 	}
-	ld := fmt.Sprintf("-s -w -X github.com/agberohq/agbero/internal/core/woos.Version=%s -X github.com/agberohq/agbero/internal/core/woos.Commit=%s -X github.com/agberohq/agbero/internal/core/woos.Date=%s", version, commit, date)
+	args := []string{"build", "OUT=" + out, "VERSION=" + version, "COMMIT=" + commit, "DATE=" + date}
 	fmt.Printf("Building %s/%s %s…\n", goos, goarch, version)
 	if dry {
-		fmt.Printf("[dry-run] CGO_ENABLED=0 GOOS=%s GOARCH=%s go build -trimpath -ldflags=%q -o %s ./cmd/agbero\n", goos, goarch, ld, out)
+		fmt.Printf("[dry-run] CGO_ENABLED=0 GOOS=%s GOARCH=%s make %s\n", goos, goarch, strings.Join(args, " "))
 		return out, nil
 	}
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", ld, "-o", out, "./cmd/agbero")
+	cmd := exec.Command("make", args...)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {

@@ -31,6 +31,8 @@ make build
 # The binary will be output to bin/agbero
 ```
 
+This is the only way to build a binary; releases and `make deploy` use it too. It minifies the admin UI's scripts and styles, with a fixed version of the `minify` tool, which Go fetches by itself; there is nothing to install. `make run` serves the UI sources unminified.
+
 ---
 
 ## Project Architecture
