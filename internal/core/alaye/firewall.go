@@ -70,7 +70,7 @@ type FirewallDefaults struct {
 
 type FirewallDefaultAction struct {
 	Action   string          `hcl:"action,attr" json:"action"`
-	Duration expect.Duration `hcl:"duration,attr" json:"duration"`
+	Duration expect.Lifetime `hcl:"duration,attr" json:"duration"`
 }
 
 type FirewallAction struct {

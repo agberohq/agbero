@@ -14,7 +14,7 @@ type Rule struct {
 	Priority    int             `hcl:"priority,attr" json:"priority"`
 	Type        string          `hcl:"type,attr" json:"type"`
 	Action      string          `hcl:"action,attr" json:"action"`
-	Duration    expect.Duration `hcl:"duration,attr" json:"duration"`
+	Duration    expect.Lifetime `hcl:"duration,attr" json:"duration"`
 	Match       Match           `hcl:"match,block" json:"match"`
 }
 

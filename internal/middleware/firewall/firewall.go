@@ -169,8 +169,12 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 			next.ServeHTTP(w, r)
 			return
 		}
-		if ban, err := e.store.GetBan(ip); err == nil && !ban.IsExpired() {
-			e.blockRequest(w, r, "banned_ip", ban.Reason)
+		if ban, err := e.store.GetBan(ip); err == nil {
+			if e.observeOnly(r, "banned_ip") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			e.rejectBanned(w, ban)
 			return
 		}
 		if e.checkRanger(e.whitelistRanger, ip) {
@@ -178,7 +182,14 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 			return
 		}
 		if e.checkRanger(e.blacklistRanger, ip) {
-			e.handleAction(w, r, alaye.Rule{}, "static_blacklist", "blocked_ip")
+			if e.observeOnly(r, "static_blacklist") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			// The config is the record here: storing a ban as well would keep the
+			// address blocked after it is taken off the list.
+			e.logger.Fields("ip", ip, "rule", "static_blacklist").Debug("listed address rejected")
+			e.sendResponse(w, e.resolveAction(alaye.Rule{Type: ruleTypeStatic}).Response, "static_blacklist")
 			return
 		}
 		var bodySample []byte
@@ -206,7 +217,7 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 		}
 		if runGlobal && e.cfg.Rules != nil {
 			if matched, rule := e.evaluateRules(e.cfg.Rules, inspector); matched {
-				if rule.Type == "whitelist" {
+				if rule.Type == "whitelist" || e.observeOnly(r, rule.Name) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -216,7 +227,7 @@ func (e *Engine) Handler(next http.Handler, contextRoute *alaye.FirewallRoute) h
 		}
 		if contextRoute != nil && contextRoute.Status.Active() && contextRoute.Rules != nil {
 			if matched, rule := e.evaluateRules(contextRoute.Rules, inspector); matched {
-				if rule.Type == "whitelist" {
+				if rule.Type == "whitelist" || e.observeOnly(r, rule.Name) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -316,18 +327,28 @@ func (e *Engine) checkRanger(ranger cidranger.Ranger, ip string) bool {
 	return contains
 }
 
-// Unblock removes an IP from the persistent ban store.
-func (e *Engine) Unblock(ip string) error { return e.store.Remove(ip) }
+// Unblock removes an IP or CIDR range from the persistent ban store.
+func (e *Engine) Unblock(ip string) error {
+	key, _ := normalizeTarget(ip)
+	if key != ip {
+		// Bans written before keys were normalized keep their original spelling.
+		if err := e.store.Remove(ip); err != nil {
+			return err
+		}
+	}
+	return e.store.Remove(key)
+}
 
-// Block adds an IP to the persistent ban store with a reason and expiry duration.
+// Block adds an IP or CIDR range to the persistent ban store. A duration of zero
+// or less means the ban never expires.
 func (e *Engine) Block(ip, reason string, duration time.Duration) error {
-	return e.store.Add(Rule{
-		IP:        ip,
-		Type:      BlockTypeSingle,
-		Reason:    reason,
-		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(duration),
-	})
+	key, kind := normalizeTarget(ip)
+	now := time.Now()
+	rule := Rule{IP: key, Type: kind, Reason: reason, CreatedAt: now}
+	if duration > 0 {
+		rule.ExpiresAt = now.Add(duration)
+	}
+	return e.store.Add(rule)
 }
 
 func (e *Engine) evaluateRules(rules []alaye.Rule, in *Inspector) (bool, alaye.Rule) {

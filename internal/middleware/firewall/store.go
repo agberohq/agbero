@@ -2,8 +2,11 @@ package firewall
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,10 +15,14 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/mappo"
+	"github.com/yl2chen/cidranger"
 	"go.etcd.io/bbolt"
 )
 
-var bucketName = []byte("firewall_rules")
+var (
+	bucketName     = []byte("firewall_rules")
+	errBanNotFound = errors.New("not found")
+)
 
 type RuleIterator func(Rule) bool
 
@@ -41,6 +48,12 @@ type Store struct {
 	once   sync.Once
 
 	cache *mappo.Sharded[string, Rule]
+
+	// networks indexes the CIDR keys of cache, which an exact lookup by client
+	// IP can never hit. networkCount lets GetBan skip the lock when there are none.
+	networksMu   sync.RWMutex
+	networks     cidranger.Ranger
+	networkCount atomic.Int64
 
 	writeCh chan operation
 	quit    chan struct{}
@@ -76,11 +89,12 @@ func NewStore(dataDir expect.Folder, logger *ll.Logger) (*Store, error) {
 	}
 
 	s := &Store{
-		db:      db,
-		logger:  logger,
-		cache:   mappo.NewSharded[string, Rule](),
-		writeCh: make(chan operation, 1000),
-		quit:    make(chan struct{}),
+		db:       db,
+		logger:   logger,
+		cache:    mappo.NewSharded[string, Rule](),
+		networks: cidranger.NewPCTrieRanger(),
+		writeCh:  make(chan operation, 1000),
+		quit:     make(chan struct{}),
 	}
 	s.refs.Store(1)
 
@@ -88,6 +102,7 @@ func NewStore(dataDir expect.Folder, logger *ll.Logger) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	s.reindexNetworks()
 
 	s.wg.Add(1)
 	go s.persistLoop()
@@ -144,6 +159,7 @@ func (s *Store) Close() error {
 
 func (s *Store) Add(r Rule) error {
 	s.cache.Set(r.IP, r)
+	s.indexNetwork(r.IP)
 	select {
 	case s.writeCh <- operation{Type: opAdd, Key: r.IP, Rule: r}:
 	default:
@@ -154,6 +170,7 @@ func (s *Store) Add(r Rule) error {
 
 func (s *Store) Remove(ip string) error {
 	s.cache.Delete(ip)
+	s.dropNetwork(ip)
 	select {
 	case s.writeCh <- operation{Type: opRemove, Key: ip}:
 	default:
@@ -175,10 +192,89 @@ func (s *Store) Sync() error {
 }
 
 func (s *Store) GetBan(ip string) (*Rule, error) {
-	if r, ok := s.cache.Get(ip); ok {
+	if r, ok := s.cache.Get(ip); ok && !r.IsExpired() {
 		return &r, nil
 	}
-	return nil, fmt.Errorf("not found")
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return nil, errBanNotFound
+	}
+	// Forwarded addresses arrive as the client's proxy spelled them; bans are
+	// stored in canonical form.
+	if canonical := parsed.String(); canonical != ip {
+		if r, ok := s.cache.Get(canonical); ok && !r.IsExpired() {
+			return &r, nil
+		}
+	}
+	if s.networkCount.Load() == 0 {
+		return nil, errBanNotFound
+	}
+
+	s.networksMu.RLock()
+	entries, err := s.networks.ContainingNetworks(parsed)
+	s.networksMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		network := e.Network()
+		if r, ok := s.cache.Get(network.String()); ok && !r.IsExpired() {
+			return &r, nil
+		}
+	}
+	return nil, errBanNotFound
+}
+
+func (s *Store) indexNetwork(key string) {
+	_, network, err := net.ParseCIDR(key)
+	if err != nil {
+		return
+	}
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	if err := s.networks.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
+		s.logger.Fields("cidr", key, "err", err).Error("failed to index firewall range")
+		return
+	}
+	s.networkCount.Store(int64(s.networks.Len()))
+}
+
+func (s *Store) dropNetwork(key string) {
+	_, network, err := net.ParseCIDR(key)
+	if err != nil {
+		return
+	}
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	_, _ = s.networks.Remove(*network)
+	s.networkCount.Store(int64(s.networks.Len()))
+}
+
+// reindexNetworks rebuilds the range index from the cache.
+func (s *Store) reindexNetworks() {
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	s.networks = cidranger.NewPCTrieRanger()
+	s.cache.Range(func(key string, _ Rule) bool {
+		if _, network, err := net.ParseCIDR(key); err == nil {
+			_ = s.networks.Insert(cidranger.NewBasicRangerEntry(*network))
+		}
+		return true
+	})
+	s.networkCount.Store(int64(s.networks.Len()))
+}
+
+// normalizeTarget returns the canonical key and type for an IP or CIDR, so that
+// a ban, its lookup and its removal always agree on the spelling.
+func normalizeTarget(target string) (string, BlockType) {
+	target = strings.TrimSpace(target)
+	if _, network, err := net.ParseCIDR(target); err == nil {
+		return network.String(), BlockTypeCIDR
+	}
+	if ip := net.ParseIP(target); ip != nil {
+		return ip.String(), BlockTypeSingle
+	}
+	return target, BlockTypeSingle
 }
 
 func (s *Store) IterateActive(iter RuleIterator) error {
@@ -202,6 +298,7 @@ func (s *Store) LoadAll() ([]Rule, error) {
 
 func (s *Store) Clear() error {
 	s.cache.Clear()
+	s.reindexNetworks()
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		if err := tx.DeleteBucket(bucketName); err != nil {
 			if err == bbolt.ErrBucketNotFound {
@@ -218,6 +315,7 @@ func (s *Store) PruneExpired() (int, error) {
 	removed := s.cache.ClearIf(func(key string, r Rule) bool {
 		return r.IsExpired()
 	})
+	s.reindexNetworks()
 
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketName)
