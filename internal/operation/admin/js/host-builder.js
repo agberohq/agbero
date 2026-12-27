@@ -27,45 +27,76 @@
  *   - error_pages (route), route env map, serverless root + git auth
  */
 
+// Names that get a local certificate or none; Let's Encrypt cannot serve them.
+const LOCAL_SUFFIXES = ['.localhost', '.local', '.internal', '.test', '.example'];
+
+export function isLocalDomain(domain) {
+    const h = String(domain || '').trim().toLowerCase();
+    return h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h) ||
+        LOCAL_SUFFIXES.some(s => h === s.slice(1) || h.endsWith(s));
+}
+
+// The API shows a placeholder for every stored credential and puts the real one
+// back when the host is saved.
+export function isHidden(value) {
+    const s = String(value ?? '').trim();
+    return s === '***' || s === '[REDACTED]' || s.endsWith(':***');
+}
+
+// splitCommand splits a command line into arguments; quotes keep spaces together.
+export function splitCommand(line) {
+    return [...String(line || '').matchAll(/(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s"']+))+/g)].map(m =>
+        m[0].replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, d, q) => (d !== undefined ? d.replace(/\\(["\\])/g, '$1') : q)));
+}
+
+export function joinCommand(args) {
+    return (Array.isArray(args) ? args : splitCommand(args))
+        .map(a => (/^[^\s"'\\]+$/.test(a) ? a : '"' + String(a).replace(/(["\\])/g, '\\$1') + '"')).join(' ');
+}
+
+// buildTLS returns the tls block, or null to leave it to the server. "auto" (or
+// no choice yet) means Let's Encrypt on public names and a local certificate on
+// local ones, which is what the server does by itself.
+function buildTLS(data, domain) {
+    const mode = data.tls_mode || 'auto';
+    const tls = {};
+    if (mode === 'local') {
+        tls.mode = 'local';
+        tls.local = { enabled: 'on', cert_file: (data.tls_cert || '').trim(), key_file: (data.tls_key || '').trim() };
+    } else if (mode === 'custom_ca') {
+        tls.mode = 'custom_ca';
+        tls.custom_ca = { enabled: 'on', root: (data.tls_ca_root || '').trim() };
+    } else if (mode === 'none') {
+        tls.mode = 'none';
+    } else if (!isLocalDomain(domain)) {
+        tls.mode = 'letsencrypt';
+        // Without an email the host uses the account of the global configuration.
+        const email = (data.tls_le_email || '').trim();
+        const staging = data.tls_le_staging === 'on';
+        if (staging && !email) throw new Error("The Let's Encrypt staging option needs an email address on this host.");
+        if (email) tls.lets_encrypt = { enabled: 'on', email };
+        if (staging) tls.lets_encrypt.staging = 'on';
+    }
+    if (mode !== 'none') {
+        if (data.tls_client_auth?.trim()) tls.client_auth = data.tls_client_auth.trim();
+        const cas = (Array.isArray(data.tls_client_cas) ? data.tls_client_cas : []).filter(Boolean);
+        if (cas.length) tls.client_cas = cas;
+    }
+    if (!Object.keys(tls).length) return null;
+    if (!tls.mode) tls.mode = 'auto';
+    return tls;
+}
+
+// buildHostConfig throws when the draft holds something that cannot be saved as
+// entered; nothing the user typed is left out silently.
 export function buildHostConfig(data) {
     const domain  = (data.domain || '').trim().toLowerCase();
-    const tlsMode = data.tls_mode || '';
 
-    const isLocalDomain = (d) => {
-        const h = (d || '').trim().toLowerCase();
-        if (!h) return true;
-        if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return true;
-        const exact = ['localhost'];
-        const suffixes = ['.localhost', '.local', '.internal', '.test', '.example'];
-        return exact.includes(h) || suffixes.some(s => h === s.slice(1) || h.endsWith(s));
-    };
+    const tls = buildTLS(data, domain);
 
-    let tls = null;
-    if (!isLocalDomain(domain) && tlsMode && tlsMode !== '') {
-        const resolvedMode = tlsMode === 'auto' ? 'letsencrypt' : tlsMode;
-        tls = { mode: resolvedMode };
-        if (tlsMode === 'local') {
-            tls.local = {
-                enabled:   'on',
-                cert_file: (data.tls_cert || '').trim(),
-                key_file:  (data.tls_key  || '').trim(),
-            };
-        }
-        if (resolvedMode === 'letsencrypt') {
-            // JSON key is lets_encrypt (alaye/tls.go: json:"lets_encrypt"); the
-            // HCL block is `lets_encrypt`, so the builder keeps the two in sync.
-            tls.lets_encrypt = { enabled: 'on', email: (data.tls_le_email || '').trim() };
-            if (data.tls_le_staging === 'on') tls.lets_encrypt.staging = 'on';
-        }
-        if (tlsMode === 'custom_ca') {
-            tls.custom_ca = { enabled: 'on', root: (data.tls_ca_root || '').trim() };
-        }
-        if (data.tls_client_auth?.trim()) tls.client_auth = data.tls_client_auth.trim();
-        if (Array.isArray(data.tls_client_cas) && data.tls_client_cas.length)
-            tls.client_cas = data.tls_client_cas.filter(Boolean);
-    }
-
-    const host = { domains: [domain] };
+    const extraDomains = (Array.isArray(data.extra_domains) ? data.extra_domains : [])
+        .map(d => String(d || '').trim().toLowerCase()).filter(d => d && d !== domain);
+    const host = { domains: [domain, ...extraDomains] };
     const acceptAliases = (Array.isArray(data.accept) ? data.accept : [])
         .map(a => String(a || '').trim()).filter(Boolean)
         .map(line => {
@@ -179,11 +210,19 @@ function buildTcpProxy(tcp) {
 }
 
 function buildRoute(r, hostType) {
+    try {
+        return buildRouteBlocks(r, hostType);
+    } catch (err) {
+        throw new Error(`Route "${r.path || '/'}": ${err.message}`);
+    }
+}
+
+function buildRouteBlocks(r, hostType) {
     const route  = { enabled: 'on', path: (r.path || '/').trim() || '/' };
     const ed     = r.engineData || {};
     const engine = hostType || 'proxy';
     if      (engine === 'web')        route.web        = buildWebBlock(ed);
-    else if (engine === 'proxy')      { const be = buildBackendBlock(ed); if (be) route.backends = be; }
+    else if (engine === 'proxy')      route.backends   = buildBackendBlock(ed);
     else if (engine === 'serverless') route.serverless = buildServerlessBlock(ed);
     applyExtras (route, r.extras   || {});
     applyAuth   (route, r.authData || {});
@@ -273,7 +312,8 @@ function buildWebBlock(data) {
     }
     if (data.nonce_enabled) {
         const endpoints = (data.nonce_endpoints || '').split(',').map(s => s.trim()).filter(Boolean);
-        if (endpoints.length) web.nonce = { enabled: 'on', endpoints };
+        if (!endpoints.length) throw new Error('Nonce is enabled but no endpoint is set.');
+        web.nonce = { enabled: 'on', endpoints };
     }
     return web;
 }
@@ -300,7 +340,7 @@ function buildBackendBlock(data) {
             'Define shared tunnels globally and reference them by name.');
     }
     // A tunnelled backend needs no server list: the tunnel is the upstream.
-    if (!servers.length && !via && !tunnel) return null;
+    if (!servers.length && !via && !tunnel) throw new Error('Add at least one backend address.');
     const block = { enabled: 'on', strategy, servers };
     if (via)          block.via        = via;
     else if (tunnel)  block.tunnel     = tunnel;   // mutually exclusive in alaye
@@ -345,13 +385,15 @@ function buildServerlessBlock(data) {
         const raw = data.serverless_rests;  // internal draft key keeps "rests" for backwards compat
         replays = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []);
     } catch { replays = []; }
-    const builtReplay = replays.filter(r => r.name?.trim()).map(r => {
+    const builtReplay = replays.map(r => {
+        if (!r.name?.trim()) throw new Error('Every REST proxy needs a name.');
         const entry = { name: r.name.trim(), enabled: 'on' };
         if (r.url?.trim()) {
             entry.url = r.url.trim();
-        } else if ((r.allowed_domains || []).length) {
-            // Relay mode
-            entry.allowed_domains = r.allowed_domains.filter(Boolean);
+        } else {
+            // Relay mode: the client names the URL, within these domains.
+            entry.allowed_domains = (r.allowed_domains || []).map(d => String(d).trim()).filter(Boolean);
+            if (!entry.allowed_domains.length) throw new Error(`REST proxy "${entry.name}" needs a URL or allowed domains.`);
         }
         if ((r.methods || []).length) entry.methods = r.methods;
         if (r.timeout?.trim())        entry.timeout = r.timeout.trim();
@@ -374,18 +416,14 @@ function buildServerlessBlock(data) {
     } catch { workers = []; }
     const builtWorkers = workers.map(w => {
         const name = String(w.name || '').trim();
-        if (!name) return null;
+        if (!name) throw new Error('Every worker needs a name.');
         let command;
         if (Array.isArray(w.command)) {
             command = w.command.map(v => String(v).trim()).filter(Boolean);
         } else {
-            const cmdRaw = String(w.command || '').trim();
-            if (!cmdRaw) return null;
-            command = cmdRaw.startsWith('[')
-                ? (() => { try { return JSON.parse(cmdRaw); } catch { return cmdRaw.split(/\s+/); } })()
-                : cmdRaw.split(/\s+/);
+            command = splitCommand(w.command);
         }
-        if (!command || !command.length) return null;
+        if (!command.length) throw new Error(`Worker "${name}" needs a command.`);
         const entry = { name, command };
         if (w.landlock !== false)    entry.landlock  = 'on';
         if (w.background)       entry.background = true;
@@ -404,7 +442,7 @@ function buildServerlessBlock(data) {
 function applyExtras(route, data) {
     // Route-level env map — injected into worker processes (and available to
     // serverless replay proxies).
-    const envVars = _kvNL(data.env_vars);
+    const envVars = _kvNL(data.env_vars, 'Environment variables');
     if (Object.keys(envVars).length) route.env = envVars;
     if (data.cache_enabled) {
         route.cache = { enabled: 'on', driver: data.cache_driver || 'memory', ttl: data.cache_ttl || '5m' };
@@ -478,11 +516,11 @@ function applyExtras(route, data) {
         if (dirs.length) route.waf.directives = dirs;
     }
     if (data.errorpages_enabled) {
-        const pages = _kvLines(data.errorpages_pages);
+        const pages = _kvLines(data.errorpages_pages, 'Error pages');
         route.error_pages = {};
         if (Object.keys(pages).length) route.error_pages.pages = pages;
         if (data.errorpages_default?.trim()) route.error_pages.default = data.errorpages_default.trim();
-        if (!Object.keys(route.error_pages).length) delete route.error_pages;
+        if (!Object.keys(route.error_pages).length) throw new Error('Error pages are enabled but no page is set.');
     }
     if (data.health_enabled) {
         route.health_check = { enabled: 'on', path: (data.health_path || '/health').trim(), interval: (data.health_interval || '10s').trim(), timeout: (data.health_timeout || '5s').trim() };
@@ -499,10 +537,13 @@ function applyExtras(route, data) {
     }
     if (data.allowed_ips?.trim())
         route.allowed_ips = data.allowed_ips.split(',').map(s => s.trim()).filter(Boolean);
-    if (data.strip_prefixes?.trim())
-        route.strip_prefixes = data.strip_prefixes.split(',').map(s => s.trim()).filter(s => s.startsWith('/'));
+    const prefixes = _csv(data.strip_prefixes);
+    const badPrefix = prefixes.find(p => !p.startsWith('/'));
+    if (badPrefix) throw new Error(`Strip prefix "${badPrefix}" must start with /.`);
+    if (prefixes.length) route.strip_prefixes = prefixes;
     if (Array.isArray(data.rewrites) && data.rewrites.length) {
-        const rw = data.rewrites.filter(r => r.pattern?.trim() && r.target?.trim());
+        const rw = data.rewrites.filter(r => r.pattern?.trim() || r.target?.trim());
+        if (rw.some(r => !r.pattern?.trim() || !r.target?.trim())) throw new Error('Every rewrite needs both a pattern and a target.');
         if (rw.length) route.rewrites = rw.map(r => ({ pattern: r.pattern.trim(), target: r.target.trim() }));
     }
     // Fallback — alaye.Fallback{Enabled, Type, StatusCode, Body, ContentType,
@@ -559,12 +600,12 @@ function applyAuth(route, data) {
         if (data.jwt_audience?.trim()) route.jwt_auth.audience = data.jwt_audience.trim();
         // JSON tag is `claim_map` (alaye/auth_jwt.go); `claims_to_headers` is the
         // HCL attribute name only — using it in JSON dropped the whole map.
-        const claims = _kvLines(data.jwt_claims);
+        const claims = _kvLines(data.jwt_claims, 'Claims to headers');
         if (Object.keys(claims).length) route.jwt_auth.claim_map = claims;
     }
     if (data.forward_enabled) {
         const forwardURL = (data.forward_url || '').trim();
-        if (!/^https?:\/\//i.test(forwardURL)) {
+        if (!isHidden(forwardURL) && !/^https?:\/\//i.test(forwardURL)) {
             throw new Error('Forward Auth URL must start with http:// or https://');
         }
         route.forward_auth = {
@@ -599,10 +640,12 @@ function applyAuth(route, data) {
 }
 
 function applyHeaders(route, data) {
-    const req  = data.request  || {};
-    const resp = data.response || {};
-    const hasReq  = Object.keys(req.set  || {}).length || Object.keys(req.add  || {}).length || (req.remove  || []).length;
-    const hasResp = Object.keys(resp.set || {}).length || Object.keys(resp.add || {}).length || (resp.remove || []).length;
+    // A row that was added but never filled in has an empty name.
+    const named  = m => Object.fromEntries(Object.entries(m || {}).map(([k, v]) => [k.trim(), v]).filter(([k]) => k));
+    const clean  = side => ({ set: named(side?.set), add: named(side?.add), remove: (side?.remove || []).map(n => n.trim()).filter(Boolean) });
+    const req    = clean(data.request), resp = clean(data.response);
+    const filled = side => Object.keys(side.set).length || Object.keys(side.add).length || side.remove.length;
+    const hasReq = filled(req), hasResp = filled(resp);
     if (!hasReq && !hasResp) return;
     route.headers = { enabled: 'on' };
     if (hasReq) {
@@ -623,39 +666,12 @@ function buildLegacyRoute(data) {
     const route = { enabled: 'on', path: (data.route_path || '/').trim() || '/' };
     const hostType = data.host_type || 'proxy';
     if      (hostType === 'web')        route.web        = buildWebBlock(data);
-    else if (hostType === 'proxy')      { const be = buildBackendBlock(data); if (be) route.backends = be; }
+    else if (hostType === 'proxy')      route.backends   = buildBackendBlock(data);
     else if (hostType === 'serverless') route.serverless = buildServerlessBlock(data);
     applyExtras (route, data);
     applyAuth   (route, data);
     applyHeaders(route, data);
     return route;
-}
-
-// HCL SERIALISER
-// Converts a buildHostConfig() output object → HCL string the server can parse.
-//
-// HCL format rules (from _hclTemplate, live .hcl files, and parser source):
-//   - Top-level scalars:  key = "value"  or  key = true  or  key = 123
-//   - Top-level arrays:   key = ["a", "b"]
-//   - Named blocks:       block_type "label" { ... }
-//   - Unnamed blocks:     block_type { ... }
-//   - route paths are block labels:  route "/" { ... }
-//   - proxy name is a block label:   proxy "name" { ... }
-//   - server address is a block label: server "http://..." { weight = 1 }
-
-export function buildHostHCL(data) {
-    const config = buildHostConfig(data);
-    return _hostToHCL(config);
-}
-
-// Escape a string for HCL double-quoted strings
-function _hq(s) {
-    return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r') + '"';
-}
-
-// Render a string list as HCL array literal
-function _strList(arr) {
-    return '[' + arr.map(_hq).join(', ') + ']';
 }
 
 // _csv splits a comma/newline separated string into trimmed non-empty parts.
@@ -665,11 +681,12 @@ function _csv(s) {
 
 // _kvNL parses "key=value" pairs separated by newlines only (values may contain
 // commas). Used for env maps.
-function _kvNL(s) {
+function _kvNL(s, label) {
     const out = {};
     String(s || '').split('\n').forEach(pair => {
+        if (!pair.trim()) return;
         const i = pair.indexOf('=');
-        if (i < 1) return;
+        if (i < 1) throw new Error(`${label}: "${pair.trim()}" is not a name=value pair.`);
         const k = pair.slice(0, i).trim();
         const v = pair.slice(i + 1).trim();
         if (k) out[k] = v;
@@ -679,546 +696,15 @@ function _kvNL(s) {
 
 // _kvLines is _kvNL but also accepts comma-separated pairs — used for claim and
 // error-page maps, which are short and comma-friendly.
-function _kvLines(s) {
+function _kvLines(s, label) {
     const out = {};
     String(s || '').split(/[\n,]+/).forEach(pair => {
+        if (!pair.trim()) return;
         const i = pair.indexOf('=');
-        if (i < 1) return;
+        if (i < 1) throw new Error(`${label}: "${pair.trim()}" is not a name=value pair.`);
         const k = pair.slice(0, i).trim();
         const v = pair.slice(i + 1).trim();
         if (k) out[k] = v;
     });
     return out;
-}
-
-// Indent every line of a block body
-function _indent(s, n = 2) {
-    const pad = ' '.repeat(n);
-    return s.split('\n').map(l => (l.trim() ? pad + l : '')).join('\n');
-}
-
-// Render a simple scalar value
-function _scalar(v) {
-    if (v === true  || v === 'on')  return '"on"';
-    if (v === false || v === 'off') return '"off"';
-    if (typeof v === 'number')      return String(v);
-    return _hq(v);
-}
-
-function _hostToHCL(host) {
-    const lines = [];
-
-    // domains = [...]
-    if (Array.isArray(host.domains) && host.domains.length)
-        lines.push(`domains = ${_strList(host.domains)}`);
-
-    // accept "alias" {} — routing-only Host aliases
-    if (Array.isArray(host.accept) && host.accept.length) {
-        for (const alias of host.accept) {
-            const name = typeof alias === 'string' ? alias : alias.host;
-            const prefix = typeof alias === 'object' && alias ? (alias.path || '') : '';
-            if (!name) continue;
-            if (prefix && prefix !== '/') {
-                lines.push(`accept ${_hq(name)} {`);
-                lines.push(`  path  = ${_hq(prefix)}`);
-                if (alias.strip !== false) lines.push(`  strip = true`);
-                lines.push(`}`);
-            } else {
-                lines.push(`accept ${_hq(name)} {}`);
-            }
-        }
-    }
-
-    // protected / not_found_page / compression / bind
-    if (host.protected && host.protected !== 'unknown')
-        lines.push(`protected = ${_scalar(host.protected)}`);
-    if (host.not_found_page)
-        lines.push(`not_found_page = ${_hq(host.not_found_page)}`);
-    if (host.compression === true)
-        lines.push(`compression = true`);
-    if (Array.isArray(host.bind) && host.bind.length)
-        lines.push(`bind = ${_strList(host.bind)}`);
-
-    // limits block
-    if (host.limits?.max_body_size > 0) {
-        lines.push('', 'limits {', `  max_body_size = ${host.limits.max_body_size}`, '}');
-    }
-
-    // tls block
-    if (host.tls) lines.push('', _tlsBlock(host.tls));
-
-    // route blocks
-    for (const route of (host.routes || [])) {
-        lines.push('', _routeBlock(route));
-    }
-
-    // proxy blocks (TCP/UDP)
-    for (const proxy of (host.proxies || [])) {
-        lines.push('', _proxyBlock(proxy));
-    }
-
-    // relay server and agent blocks
-    for (const relay of (host.relays || [])) lines.push('', _relayBlock(relay));
-    for (const agent of (host.agents || [])) lines.push('', _agentBlock(agent));
-
-    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimStart() + '\n';
-}
-
-function _tlsBlock(tls) {
-    const inner = [];
-    if (tls.mode) inner.push(`mode = ${_hq(tls.mode)}`);
-    if (tls.client_auth) inner.push(`client_auth = ${_hq(tls.client_auth)}`);
-    if (Array.isArray(tls.client_cas) && tls.client_cas.length)
-        inner.push(`client_cas = ${_strList(tls.client_cas)}`);
-    if (tls.lets_encrypt) {
-        const le = tls.lets_encrypt;
-        const sub = [`enabled = "on"`, `email   = ${_hq(le.email || '')}`];
-        if (le.staging === 'on') sub.push(`staging = "on"`);
-        // HCL block name is `letsencrypt`; only the JSON field is `lets_encrypt`.
-        inner.push('', 'letsencrypt {', ...sub.map(l => '  ' + l), '}');
-    }
-    if (tls.local) {
-        inner.push('', 'local {',
-            `  enabled   = "on"`,
-            `  cert_file = ${_hq(tls.local.cert_file || '')}`,
-            `  key_file  = ${_hq(tls.local.key_file  || '')}`,
-            '}');
-    }
-    if (tls.custom_ca) {
-        inner.push('', 'custom_ca {', `  enabled = "on"`, `  root = ${_hq(tls.custom_ca.root || '')}`, '}');
-    }
-    const body = inner.filter((l, i) => !(i === 0 && l === '')).join('\n');
-    return 'tls {\n' + _indent(body) + '\n}';
-}
-
-function _routeBlock(route) {
-    const inner = [];
-
-    // web block
-    if (route.web) {
-        const w = route.web;
-        const wb = [];
-        if (w.root)     wb.push(`root     = ${_hq(w.root)}`);
-        if (w.spa === 'on')     wb.push(`spa      = "on"`);
-        if (w.listing === 'on') wb.push(`listing  = "on"`);
-        if (w.no_cache === 'on')wb.push(`no_cache = "on"`);
-        if (Array.isArray(w.index) && w.index.length)
-            wb.push(`index    = ${_strList(w.index)}`);
-        if (w.php) {
-            wb.push('', `php {`, `  enabled = "on"`, `  address = ${_hq(w.php.address || '')}`, `}`);
-        }
-        if (w.git) {
-            const g = w.git;
-            const gb = [`enabled = "on"`, `url     = ${_hq(g.url || '')}`, `branch  = ${_hq(g.branch || 'main')}`];
-            if (g.mode)     gb.push(`mode     = ${_hq(g.mode)}`);
-            if (g.id)       gb.push(`id       = ${_hq(g.id)}`);
-            if (g.interval) gb.push(`interval = ${_hq(g.interval)}`);
-            if (g.secret)   gb.push(`secret   = ${_hq(g.secret)}`);
-            if (g.work_dir) gb.push(`work_dir = ${_hq(g.work_dir)}`);
-            if (g.sub_dir)  gb.push(`sub_dir  = ${_hq(g.sub_dir)}`);
-            if (g.auth?.type) {
-                const ab = [`type = ${_hq(g.auth.type)}`];
-                if (g.auth.username) ab.push(`username = ${_hq(g.auth.username)}`);
-                if (g.auth.password) ab.push(`password = ${_hq(g.auth.password)}`);
-                if (g.auth.ssh_key)  ab.push(`ssh_key  = ${_hq(g.auth.ssh_key)}`);
-                if (g.auth.ssh_key_passphrase) ab.push(`ssh_key_passphrase = ${_hq(g.auth.ssh_key_passphrase)}`);
-                gb.push('', 'auth {', ...ab.map(l => '  ' + l), '}');
-            }
-            wb.push('', 'git {', ...gb.map(l => '  ' + l), '}');
-        }
-        if (Array.isArray(w.mounts)) {
-            for (const m of w.mounts) {
-                if (!m?.path) continue;
-                const mb = [];
-                if (m.root) mb.push(`root = ${_hq(m.root)}`);
-                if (m.git) {
-                    const g = m.git;
-                    const gb = [`enabled = "on"`, `url     = ${_hq(g.url || '')}`, `branch  = ${_hq(g.branch || 'main')}`];
-                    if (g.mode)     gb.push(`mode     = ${_hq(g.mode)}`);
-                    if (g.id)       gb.push(`id       = ${_hq(g.id)}`);
-                    if (g.interval) gb.push(`interval = ${_hq(g.interval)}`);
-                    if (g.secret)   gb.push(`secret   = ${_hq(g.secret)}`);
-                    if (g.work_dir) gb.push(`work_dir = ${_hq(g.work_dir)}`);
-                    if (g.sub_dir)  gb.push(`sub_dir  = ${_hq(g.sub_dir)}`);
-                    if (g.auth?.type) {
-                        const ab = [`type = ${_hq(g.auth.type)}`];
-                        if (g.auth.username) ab.push(`username = ${_hq(g.auth.username)}`);
-                        if (g.auth.password) ab.push(`password = ${_hq(g.auth.password)}`);
-                        if (g.auth.ssh_key)  ab.push(`ssh_key  = ${_hq(g.auth.ssh_key)}`);
-                        if (g.auth.ssh_key_passphrase) ab.push(`ssh_key_passphrase = ${_hq(g.auth.ssh_key_passphrase)}`);
-                        gb.push('', 'auth {', ...ab.map(l => '  ' + l), '}');
-                    }
-                    mb.push('', 'git {', ...gb.map(l => '  ' + l), '}');
-                }
-                wb.push('', `mount ${_hq(m.path)} {`, ...mb.map(l => '  ' + l), '}');
-            }
-        }
-        if (w.markdown) {
-            const md = w.markdown;
-            const mb = [`enabled = "on"`];
-            if (md.view)    mb.push(`view    = ${_hq(md.view)}`);
-            if (md.unsafe === 'on') mb.push(`unsafe  = "on"`);
-            if (md.toc === 'on')    mb.push(`toc     = "on"`);
-            if (md.highlight) {
-                const hb = [`enabled = "on"`];
-                if (md.highlight.theme) hb.push(`theme = ${_hq(md.highlight.theme)}`);
-                mb.push('', 'highlight {', ...hb.map(l => '  ' + l), '}');
-            }
-            wb.push('', 'markdown {', ...mb.map(l => '  ' + l), '}');
-        }
-        inner.push('web {', ...wb.map(l => '  ' + l), '}');
-    }
-
-    // backend block — HCL block name is `backend` (singular); the JSON key is
-    // `backends`. Each server is an `address` attribute, NOT a block label.
-    if (route.backends) {
-        const be = route.backends;
-        const bb = [];
-        if (be.strategy && be.strategy !== 'round_robin') bb.push(`strategy = ${_hq(be.strategy)}`);
-        if (Array.isArray(be.keys) && be.keys.length) bb.push(`keys = ${_strList(be.keys)}`);
-        if (be.via)        bb.push(`via        = ${_hq(be.via)}`);
-        if (be.tunnel)     bb.push(`tunnel     = ${_hq(be.tunnel)}`);
-        if (be.idempotent) bb.push(`idempotent = true`);
-        for (const s of (be.servers || [])) {
-            const at = [`address = ${_hq(s.address)}`];
-            if (s.weight && s.weight !== 1) at.push(`weight  = ${s.weight}`);
-            if (s.max_connections > 0)      at.push(`max_connections = ${s.max_connections}`);
-            // HCL allows only ONE argument inside a single-line block, so a
-            // weighted server has to be rendered multi-line.
-            if (at.length === 1) bb.push(`server { ${at[0]} }`);
-            else bb.push('server {', ...at.map(l => '  ' + l), '}');
-        }
-        inner.push('backend {', ...bb.map(l => '  ' + l), '}');
-    }
-
-    // serverless block
-    if (route.serverless) {
-        const sl = route.serverless;
-        const sb = [];
-        if (sl.root) sb.push(`root = ${_hq(sl.root)}`);
-        if (sl.git) {
-            const g = sl.git;
-            const gb = [`enabled  = "on"`, `url      = ${_hq(g.url || '')}`, `id       = ${_hq(g.id || '')}`];
-            if (g.branch)   gb.push(`branch   = ${_hq(g.branch)}`);
-            if (g.interval) gb.push(`interval = ${_hq(g.interval)}`);
-            if (g.auth) {
-                const a = g.auth;
-                const ab = [`type = ${_hq(a.type || '')}`];
-                if (a.username)         ab.push(`username = ${_hq(a.username)}`);
-                if (a.password)         ab.push(`password = ${_hq(a.password)}`);
-                if (a.ssh_key)          ab.push(`ssh_key  = ${_hq(a.ssh_key)}`);
-                if (a.ssh_key_passphrase) ab.push(`ssh_key_passphrase = ${_hq(a.ssh_key_passphrase)}`);
-                gb.push('', 'auth {', ...ab.map(l => '  ' + l), '}');
-            }
-            sb.push('git {', ...gb.map(l => '  ' + l), '}');
-        }
-        for (const w of (sl.workers || [])) {
-            const wb = [`enabled  = "on"`, `command  = ${_strList(Array.isArray(w.command) ? w.command : [w.command])}`];
-            if (w.landlock === 'on') wb.push(`landlock = "on"`);
-            if (w.engine)    wb.push(`engine   = ${_hq(w.engine)}`);
-            if (w.background) wb.push(`background = true`);
-            if (w.run_once)   wb.push(`run_once   = true`);
-            if (w.restart)    wb.push(`restart    = ${_hq(w.restart)}`);
-            if (w.schedule)   wb.push(`schedule   = ${_hq(w.schedule)}`);
-            if (w.timeout)    wb.push(`timeout    = ${_hq(w.timeout)}`);
-            sb.push('', `work ${_hq(w.name)} {`, ...wb.map(l => '  ' + l), '}');
-        }
-        for (const r of (sl.replay || [])) {
-            const rb = [`enabled = "on"`];
-            if (r.url)            rb.push(`url            = ${_hq(r.url)}`);
-            if (r.timeout)        rb.push(`timeout        = ${_hq(r.timeout)}`);
-            if (r.referer_mode)   rb.push(`referer_mode   = ${_hq(r.referer_mode)}`);
-            if (r.referer_value)  rb.push(`referer_value  = ${_hq(r.referer_value)}`);
-            if (r.forward_query === 'on') rb.push(`forward_query  = "on"`);
-            if (r.strip_headers === 'on') rb.push(`strip_headers  = "on"`);
-            if (Array.isArray(r.methods) && r.methods.length)
-                rb.push(`methods = ${_strList(r.methods)}`);
-            if (Array.isArray(r.allowed_domains) && r.allowed_domains.length)
-                rb.push(`allowed_domains = ${_strList(r.allowed_domains)}`);
-            sb.push('', `replay ${_hq(r.name)} {`, ...rb.map(l => '  ' + l), '}');
-        }
-        inner.push('serverless {', ...sb.map(l => '  ' + l), '}');
-    }
-
-    // extras: health_check, circuit_breaker, rate_limit, cors, cache, timeouts, compression, firewall
-    if (route.health_check) {
-        const hc = route.health_check;
-        const hb = [`enabled  = "on"`, `path     = ${_hq(hc.path || '/health')}`, `interval = ${_hq(hc.interval || '10s')}`, `timeout  = ${_hq(hc.timeout || '5s')}`];
-        if (hc.threshold > 0)             hb.push(`threshold = ${hc.threshold}`);
-        if (hc.accelerated_probing)       hb.push(`accelerated_probing  = true`);
-        if (hc.synthetic_when_idle)       hb.push(`synthetic_when_idle  = true`);
-        inner.push('', 'health_check {', ...hb.map(l => '  ' + l), '}');
-    }
-    if (route.circuit_breaker) {
-        const cb = route.circuit_breaker;
-        inner.push('', 'circuit_breaker {',
-            `  enabled   = "on"`,
-            `  threshold = ${cb.threshold || 5}`,
-            `  duration  = ${_hq(cb.duration || '30s')}`,
-            '}');
-    }
-    if (route.rate_limit) {
-        const rl = route.rate_limit;
-        const rb = [`enabled = "on"`];
-        if (rl.ignore_global) rb.push(`ignore_global = true`);
-        if (rl.use_policy)    rb.push(`use_policy    = ${_hq(rl.use_policy)}`);
-        if (rl.rule) {
-            const r = rl.rule;
-            rb.push('', 'rule {',
-                `  enabled  = "on"`,
-                `  requests = ${r.requests || 100}`,
-                `  window   = ${_hq(r.window || '1m')}`,
-                ...(r.burst ? [`  burst    = ${r.burst}`] : []),
-                ...(r.key   ? [`  key      = ${_hq(r.key)}`] : []),
-                '}');
-        }
-        inner.push('', 'rate_limit {', ...rb.map(l => '  ' + l), '}');
-    }
-    if (route.cors) {
-        const c = route.cors;
-        const cb = [`enabled = "on"`];
-        if (Array.isArray(c.allowed_origins) && c.allowed_origins.length)
-            cb.push(`allowed_origins = ${_strList(c.allowed_origins)}`);
-        if (Array.isArray(c.allowed_methods) && c.allowed_methods.length)
-            cb.push(`allowed_methods = ${_strList(c.allowed_methods)}`);
-        if (Array.isArray(c.allowed_headers) && c.allowed_headers.length)
-            cb.push(`allowed_headers = ${_strList(c.allowed_headers)}`);
-        if (Array.isArray(c.exposed_headers) && c.exposed_headers.length)
-            cb.push(`exposed_headers = ${_strList(c.exposed_headers)}`);
-        if (c.max_age > 0)        cb.push(`max_age = ${c.max_age}`);
-        if (c.allow_credentials) cb.push(`allow_credentials = true`);
-        inner.push('', 'cors {', ...cb.map(l => '  ' + l), '}');
-    }
-    if (route.cache) {
-        const ca = route.cache;
-        const cb = [`enabled = "on"`, `driver  = ${_hq(ca.driver || 'memory')}`, `ttl     = ${_hq(ca.ttl || '5m')}`];
-        if (Array.isArray(ca.methods) && ca.methods.length) cb.push(`methods = ${_strList(ca.methods)}`);
-        if (ca.memory && ca.memory.max_items > 0) {
-            cb.push('', 'memory {', `  max_items = ${ca.memory.max_items}`, '}');
-        }
-        if (ca.redis) {
-            const r = ca.redis;
-            cb.push('', 'redis {',
-                `  host       = ${_hq(r.host || 'localhost')}`,
-                `  port       = ${r.port || 6379}`,
-                ...(r.password   ? [`  password   = ${_hq(r.password)}`]   : []),
-                `  db         = ${r.db || 0}`,
-                `  key_prefix = ${_hq(r.key_prefix || 'agbero:cache:')}`,
-                '}');
-        }
-        if (ca.policy) {
-            const p = ca.policy;
-            cb.push('', 'policy {',
-                `  enabled = "on"`,
-                ...(p.default ? [`  default = ${_hq(p.default)}`] : []),
-                ...(Array.isArray(p.key_scope) && p.key_scope.length ? [`  key_scope = ${_strList(p.key_scope)}`] : []),
-                '}');
-        }
-        inner.push('', 'cache {', ...cb.map(l => '  ' + l), '}');
-    }
-    if (route.timeouts) {
-        const tb = [`enabled = "on"`];
-        if (route.timeouts.request) tb.push(`request = ${_hq(route.timeouts.request)}`);
-        inner.push('', 'timeouts {', ...tb.map(l => '  ' + l), '}');
-    }
-    if (route.compression) {
-        const cb = [`enabled = "on"`, `type    = ${_hq(route.compression.type || 'gzip')}`];
-        if (route.compression.level > 0) cb.push(`level   = ${route.compression.level}`);
-        inner.push('', 'compression {', ...cb.map(l => '  ' + l), '}');
-    }
-    if (route.firewall) {
-        const fb = [`enabled = "on"`];
-        if (route.firewall.ignore_global) fb.push(`ignore_global = true`);
-        if (Array.isArray(route.firewall.apply_rules) && route.firewall.apply_rules.length)
-            fb.push(`apply_rules = ${_strList(route.firewall.apply_rules)}`);
-        inner.push('', 'firewall {', ...fb.map(l => '  ' + l), '}');
-    }
-    if (route.waf) {
-        const wb = [`enabled = "on"`];
-        if (route.waf.ignore_global) wb.push(`ignore_global = true`);
-        if (route.waf.mode) wb.push(`mode = ${_hq(route.waf.mode)}`);
-        const dirs = route.waf.directives || [];
-        if (dirs.length) {
-            wb.push(`directives = ${_strList(dirs)}`);
-        }
-        inner.push('', 'waf {', ...wb.map(l => '  ' + l), '}');
-    }
-    if (route.error_pages) {
-        const eb = [];
-        const pages = Object.entries(route.error_pages.pages || {});
-        if (pages.length) {
-            // `pages` is a map attribute, not labelled blocks.
-            eb.push('pages = {');
-            for (const [code, file] of pages) eb.push(`  ${_hq(code)} = ${_hq(file)}`);
-            eb.push('}');
-        }
-        if (route.error_pages.default) eb.push(`default = ${_hq(route.error_pages.default)}`);
-        // ErrorPages has no `enabled` toggle; the block is emitted only when used.
-        inner.push('', 'error_pages {', ...eb.map(l => '  ' + l), '}');
-    }
-    if (route.fallback) {
-        const fb = [`enabled = "on"`];
-        if (route.fallback.type)         fb.push(`type         = ${_hq(route.fallback.type)}`);
-        if (route.fallback.proxy_url)    fb.push(`proxy_url    = ${_hq(route.fallback.proxy_url)}`);
-        if (route.fallback.redirect_url) fb.push(`redirect_url = ${_hq(route.fallback.redirect_url)}`);
-        if (route.fallback.status_code)  fb.push(`status_code  = ${route.fallback.status_code}`);
-        if (route.fallback.content_type) fb.push(`content_type = ${_hq(route.fallback.content_type)}`);
-        if (route.fallback.cache_ttl)    fb.push(`cache_ttl    = ${route.fallback.cache_ttl}`);
-        if (route.fallback.body)         fb.push(`body         = ${_hq(route.fallback.body)}`);
-        inner.push('', 'fallback {', ...fb.map(l => '  ' + l), '}');
-    }
-    if (route.wasm) {
-        const wb = [`enabled = "on"`, `module  = ${_hq(route.wasm.module || '')}`];
-        if (route.wasm.max_body_size > 0) wb.push(`max_body_size = ${route.wasm.max_body_size}`);
-        if (Array.isArray(route.wasm.access) && route.wasm.access.length)
-            wb.push(`access = ${_strList(route.wasm.access)}`);
-        inner.push('', 'wasm {', ...wb.map(l => '  ' + l), '}');
-    }
-
-    // allowed_ips / strip_prefixes / rewrites / env
-    if (route.env && Object.keys(route.env).length) {
-        const entries = Object.entries(route.env).map(([k, v]) => `${_hq(k)} = ${_hq(v)}`);
-        inner.push(`env = { ${entries.join(', ')} }`);
-    }
-    if (Array.isArray(route.allowed_ips) && route.allowed_ips.length)
-        inner.push('', `allowed_ips = ${_strList(route.allowed_ips)}`);
-    if (Array.isArray(route.strip_prefixes) && route.strip_prefixes.length)
-        inner.push(`strip_prefixes = ${_strList(route.strip_prefixes)}`);
-    if (Array.isArray(route.rewrites) && route.rewrites.length) {
-        for (const rw of route.rewrites) {
-            inner.push('', `rewrite {`, `  pattern = ${_hq(rw.pattern)}`, `  target  = ${_hq(rw.target)}`, `}`);
-        }
-    }
-
-    // auth blocks
-    if (route.basic_auth) {
-        const users = Array.isArray(route.basic_auth.users) ? route.basic_auth.users : [];
-        inner.push('', 'basic_auth {',
-            `  enabled = "on"`,
-            ...users.map(u => `  user = ${_hq(u)}`),
-            '}');
-    }
-    if (route.jwt_auth) {
-        const jb = [`enabled = "on"`, `secret  = ${_hq(route.jwt_auth.secret || '')}`];
-        if (route.jwt_auth.issuer)   jb.push(`issuer   = ${_hq(route.jwt_auth.issuer)}`);
-        if (route.jwt_auth.audience) jb.push(`audience = ${_hq(route.jwt_auth.audience)}`);
-        const claims = route.jwt_auth.claim_map;
-        if (claims && Object.keys(claims).length) {
-            // Map attribute (hcl:"claims_to_headers,attr"), not a block.
-            const entries = Object.entries(claims).map(([k, v]) => `${_hq(k)} = ${_hq(v)}`);
-            jb.push(`claims_to_headers = { ${entries.join(', ')} }`);
-        }
-        inner.push('', 'jwt_auth {', ...jb.map(l => '  ' + l), '}');
-    }
-    if (route.forward_auth) {
-        const fa = [`enabled    = "on"`, `url        = ${_hq(route.forward_auth.url || '')}`,
-                    `on_failure = ${_hq(route.forward_auth.on_failure || 'deny')}`];
-        if (route.forward_auth.timeout)       fa.push(`timeout       = ${_hq(route.forward_auth.timeout)}`);
-        if (route.forward_auth.allow_private) fa.push(`allow_private = true`);
-        inner.push('', 'forward_auth {', ...fa.map(l => '  ' + l), '}');
-    }
-    if (route.oauth) {
-        const oa = route.oauth;
-        const ob = [`enabled       = "on"`, `provider      = ${_hq(oa.provider || '')}`, `client_id     = ${_hq(oa.client_id || '')}`, `client_secret = ${_hq(oa.client_secret || '')}`, `redirect_url  = ${_hq(oa.redirect_url || '')}`, `cookie_secret = ${_hq(oa.cookie_secret || '')}`];
-        if (oa.auth_url)     ob.push(`auth_url     = ${_hq(oa.auth_url)}`);
-        if (oa.token_url)    ob.push(`token_url    = ${_hq(oa.token_url)}`);
-        if (oa.user_api_url) ob.push(`user_api_url = ${_hq(oa.user_api_url)}`);
-        if (Array.isArray(oa.scopes) && oa.scopes.length)        ob.push(`scopes       = ${_strList(oa.scopes)}`);
-        if (Array.isArray(oa.email_domains) && oa.email_domains.length) ob.push(`email_domains = ${_strList(oa.email_domains)}`);
-        inner.push('', 'o_auth {', ...ob.map(l => '  ' + l), '}');
-    }
-
-    // headers block
-    if (route.headers) {
-        const hlines = _headersBlock(route.headers);
-        if (hlines) inner.push('', hlines);
-    }
-
-    // expose blocks (publish this route through a relay agent)
-    for (const ex of (route.exposes || [])) {
-        const eb = [`via       = ${_hq(ex.via || '')}`, `path      = ${ex.path ? 'true' : 'false'}`, `subdomain = ${ex.subdomain ? 'true' : 'false'}`];
-        if (ex.local_host) eb.push(`local_host = ${_hq(ex.local_host)}`);
-        if (ex.local_path) eb.push(`local_path = ${_hq(ex.local_path)}`);
-        inner.push('', `expose ${_hq(ex.id)} {`, ...eb.map(l => '  ' + l), '}');
-    }
-
-    // Clean up leading blank lines inside the block
-    const body = inner.join('\n').replace(/^\n+/, '');
-    return `route ${_hq(route.path || '/')} {\n${_indent(body)}\n}`;
-}
-
-function _relayBlock(r) {
-    const p = r.policy || {};
-    const pol = [`allow_http      = ${p.allow_http ? 'true' : 'false'}`, `allow_subdomain = ${p.allow_subdomain ? 'true' : 'false'}`];
-    if (p.allow_tcp_ports?.length) pol.push(`allow_tcp_ports = ${_strList(p.allow_tcp_ports)}`);
-    if (p.allow_udp_ports?.length) pol.push(`allow_udp_ports = ${_strList(p.allow_udp_ports)}`);
-    pol.push(`max_agents      = ${p.max_agents || 100}`, `max_streams     = ${p.max_streams || 1000}`);
-    const body = [
-        'listen {', `  address  = ${_hq(r.listen?.address || '0.0.0.0')}`, `  port     = ${r.listen?.port || 8443}`, `  protocol = ${_hq(r.listen?.protocol || 'https')}`, '}',
-        '', 'auth {', `  method = ${_hq(r.auth?.method || 'enrollment')}`, `  token  = ${_hq(r.auth?.token || '')}`, '}',
-        '', 'policy {', ...pol.map(l => '  ' + l), '}',
-    ].join('\n');
-    return `relay ${_hq(r.name || 'agents')} {\n${_indent(body)}\n}`;
-}
-
-function _agentBlock(a) {
-    const lines = [`relay  = ${_hq(a.relay || '')}`];
-    if (a.enroll) lines.push(`enroll = ${_hq(a.enroll)}`);
-    if (a.local)  lines.push(`local  = ${_hq(a.local)}`);
-    if (a.local_insecure) lines.push('local_insecure = true');
-    return `agent ${_hq(a.name || '')} {\n${_indent(lines.join('\n'))}\n}`;
-}
-
-function _headersBlock(h) {
-    const lines = [];
-    const _section = (title, sec) => {
-        if (!sec) return;
-        const sl = [];
-        for (const [k, v] of Object.entries(sec.set  || {})) sl.push(`set    = { ${_hq(k)}: ${_hq(v)} }`);
-        for (const [k, v] of Object.entries(sec.add  || {})) sl.push(`add    = { ${_hq(k)}: ${_hq(v)} }`);
-        for (const name    of (sec.remove || []))             sl.push(`remove = ${_hq(name)}`);
-        if (!sl.length) return;
-        lines.push(`${title} {`, ...sl.map(l => '  ' + l), '}');
-    };
-    _section('request',  h.request);
-    _section('response', h.response);
-    if (!lines.length) return '';
-    return 'headers {\n' + _indent(lines.join('\n')) + '\n}';
-}
-
-function _proxyBlock(proxy) {
-    const inner = [];
-    inner.push(`enabled  = "on"`);
-    inner.push(`listen   = ${_hq(proxy.listen || '')}`);
-    if (proxy.strategy)        inner.push(`strategy = ${_hq(proxy.strategy)}`);
-    if (proxy.protocol)        inner.push(`protocol = ${_hq(proxy.protocol)}`);
-    if (proxy.matcher)         inner.push(`matcher  = ${_hq(proxy.matcher)}`);
-    if (proxy.sni)             inner.push(`sni      = ${_hq(proxy.sni)}`);
-    if (proxy.max_connections) inner.push(`max_connections = ${proxy.max_connections}`);
-    if (proxy.proxy_protocol)  inner.push(`proxy_protocol  = true`);
-    if (proxy.session_ttl)     inner.push(`session_ttl     = ${_hq(proxy.session_ttl)}`);
-    if (proxy.max_sessions)    inner.push(`max_sessions    = ${proxy.max_sessions}`);
-    for (const s of (proxy.backends || [])) {
-        // TCP/UDP backends are `backend { address = … }` in HCL (alaye/proxy.go:
-        // Backends []Server `hcl:"backend,block"`), not `server` blocks. A
-        // weighted backend needs a multi-line block: HCL permits only one
-        // argument per single-line block.
-        const at = [`address = ${_hq(s.address)}`];
-        if (s.weight && s.weight !== 1) at.push(`weight  = ${s.weight}`);
-        if (at.length === 1) {
-            inner.push(`backend { ${at[0]} }`);
-        } else {
-            inner.push('backend {', ...at.map(l => '  ' + l), '}');
-        }
-    }
-    if (proxy.health_check) {
-        const hc = proxy.health_check;
-        const hb = [`enabled = "on"`];
-        if (hc.interval) hb.push(`interval = ${_hq(hc.interval)}`);
-        if (hc.timeout)  hb.push(`timeout  = ${_hq(hc.timeout)}`);
-        if (hc.send)     hb.push(`send     = ${_hq(hc.send)}`);
-        if (hc.expect)   hb.push(`expect   = ${_hq(hc.expect)}`);
-        inner.push('', 'health_check {', ...hb.map(l => '  ' + l), '}');
-    }
-    return `proxy ${_hq(proxy.name || '')} {\n${_indent(inner.join('\n'))}\n}`;
 }

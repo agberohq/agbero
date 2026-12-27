@@ -100,6 +100,26 @@ export function formatPercent(v) {
     return Number(v || 0).toFixed(1) + '%';
 }
 
+/** Escape a value for use in HTML text or a double-quoted attribute. */
+export function escapeHTML(v) {
+    return String(v ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/**
+ * Escape text and wrap every match of term in <mark>. Matching runs on the raw
+ * text and each piece is escaped on its own, so neither side can inject markup.
+ */
+export function highlightHTML(text, term) {
+    const raw = String(text ?? '');
+    if (!term) return escapeHTML(raw);
+    const re = new RegExp(`(${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+    return raw.split(re).map((part, i) => i % 2
+        ? `<mark style="background:var(--warning);color:#000;border-radius:2px;padding:0 1px;">${escapeHTML(part)}</mark>`
+        : escapeHTML(part)).join('');
+}
+
 export function initials(name) {
     if (!name) return '?';
     const parts = name.trim().split(/[\s._-]+/).filter(Boolean);

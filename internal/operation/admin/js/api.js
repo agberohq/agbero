@@ -15,7 +15,6 @@
  */
 
 import { Api } from '../lib/oja.full.esm.js';
-import { getHost } from './store.js';
 
 // re-export from utils — single canonical source
 export { fmtNum, formatBytes } from './utils.js';
@@ -25,7 +24,7 @@ export { fmtNum, formatBytes } from './utils.js';
 let _api = null;
 
 function _makeApi() {
-    const base = getHost() || window.location.origin;
+    const base = window.location.origin;
     return new Api({ base, timeout: 15000 });
 }
 
@@ -75,7 +74,7 @@ export async function fetchStatus() {
 // NOTE: This is intentionally a raw fetch with NO Authorization header —
 // the user is not yet authenticated when this runs.
 export async function login(username, password) {
-    const base = getHost() || window.location.origin;
+    const base = window.location.origin;
     try {
         const res = await fetch(base + '/login', {
             method:  'POST',
@@ -104,7 +103,7 @@ export async function login(username, password) {
 // INTENTIONAL: this deliberately uses preAuthToken (not the session token)
 // because the user is not yet fully authenticated. Do NOT route through getApi().
 export async function loginChallenge(preAuthToken, { keeper_passphrase = '', totp = '' } = {}) {
-    const base = getHost() || window.location.origin;
+    const base = window.location.origin;
     const body = {};
     if (keeper_passphrase) body.keeper_passphrase = keeper_passphrase;
     if (totp)              body.totp              = totp;
@@ -155,8 +154,9 @@ export async function fetchLogs(lines)   { return _safe(() => getApi().get(`/log
 
 // Host management  /api/v1/discovery
 
-// checkHostExists uses raw fetch because the oja Api client hard-returns null on 404
-// before any caller can inspect the status code — we need the actual status.
+// checkHostExists reports whether a host is configured for exactly this domain.
+// The server also answers for a domain that a wildcard host or an alias covers;
+// creating a host of its own for such a domain is fine.
 export async function checkHostExists(domain) {
     try {
         const api    = getApi();
@@ -165,20 +165,22 @@ export async function checkHostExists(domain) {
         const headers = token ? { 'Authorization': 'Bearer ' + token } : {};
         const res = await fetch(
             `${base}/api/v1/discovery/${encodeURIComponent(domain)}`,
-            { method: 'HEAD', headers }
+            { headers: { ...headers, Accept: 'application/json' } }
         );
-        // 404 = does not exist, 200/409 = exists, anything else treat as unknown (false)
-        return res.status === 200 || res.status === 409;
+        if (!res.ok) return false;
+        const host = await res.json();
+        return (host.domains || []).some(d => String(d).trim().toLowerCase() === domain);
     } catch { return false; }
 }
 
+// Both create calls refuse to replace an existing host; editing uses updateHost.
 export async function addHost(domain, config) {
-    return _safe(() => getApi().post('/api/v1/discovery', { domain, config }));
+    return _safe(() => getApi().post('/api/v1/discovery?overwrite=false', { domain, config }));
 }
 
 export async function addHostHCL(hclText, filename = '') {
-    const query = filename ? `?filename=${encodeURIComponent(filename)}` : '';
-    return _safe(() => getApi().post(`/api/v1/discovery${query}`, hclText, {
+    const query = filename ? `&filename=${encodeURIComponent(filename)}` : '';
+    return _safe(() => getApi().post(`/api/v1/discovery?overwrite=false${query}`, hclText, {
         raw:     true,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
     }));
@@ -203,9 +205,9 @@ export async function previewHost(domain, config) {
             body:    JSON.stringify({ domain, config }),
         });
         if (res.status === 422) {
-            // Validation error — server returns JSON {status, error}
+            // Validation error — server returns JSON {status, error, hcl}
             const body = await res.json().catch(() => ({}));
-            return { error: body.error || 'Validation failed', status: 'invalid' };
+            return { error: body.error || 'Validation failed', status: 'invalid', invalidHCL: body.hcl || '' };
         }
         if (!res.ok) {
             const text = await res.text().catch(() => '');
@@ -338,14 +340,14 @@ export async function deleteFirewallRule(ip) {
     return _safe(() => getApi().delete(`/api/v1/firewall?ip=${encodeURIComponent(ip)}`));
 }
 
-// Cluster  /api/v1/cluster
+// Cluster routes  /api/v1/route
 
 export async function broadcastClusterRoute(body) {
-    return _safe(() => getApi().post('/api/v1/cluster', body));
+    return _safe(() => getApi().post('/api/v1/route', body));
 }
 export async function deleteClusterRoute(host, path) {
     return _safe(() => getApi().delete(
-        `/api/v1/cluster?host=${encodeURIComponent(host)}&path=${encodeURIComponent(path || '/')}`
+        `/api/v1/route?host=${encodeURIComponent(host)}&path=${encodeURIComponent(path || '/')}`
     ));
 }
 
@@ -389,7 +391,7 @@ export async function keeperDelete(key, otpCode = '') {
 
 // Issue 6: keeperSetFile — no longer reads getApi()._token; uses getApi() fetch interceptor
 export async function keeperSetFile(key, file) {
-    const base = getHost() || window.location.origin;
+    const base = window.location.origin;
     const form = new FormData();
     form.append('key',  key);
     form.append('file', file, file.name);
@@ -416,12 +418,10 @@ export async function keeperSetFile(key, file) {
 
 // TOTP  /api/v1/totp
 
-export async function setupTOTP() { return _safe(() => getApi().post('/api/v1/totp/setup', {})); }
-export function getTOTPQRUrl(username) {
-    const base = getHost() || window.location.origin;
-    return `${base}/api/v1/totp/${encodeURIComponent(username)}/qr.svg`;
-}
-
+export async function fetchTOTPStatus()  { return _safe(() => getApi().get('/api/v1/totp/status')); }
+// Replacing an existing authenticator needs a current code from the old one.
+export async function setupTOTP(code)     { return _safe(() => getApi().post('/api/v1/totp/setup', code ? { code } : {})); }
+export async function confirmTOTP(code)   { return _safe(() => getApi().post('/api/v1/totp/confirm', { code })); }
 // Secrets utility  /api/v1/secrets
 
 export async function generateSecret(action, opts = {}) {

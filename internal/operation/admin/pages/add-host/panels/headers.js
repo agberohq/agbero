@@ -47,6 +47,13 @@ export function wireHeaders(el, route, onSync) {
     if (!route.headers.request)  route.headers.request  = { set: {}, add: {}, remove: [] };
     if (!route.headers.response) route.headers.response = { set: {}, add: {}, remove: [] };
     const h = route.headers;
+    // The rows being edited. They are kept apart from the saved map, where a
+    // half-typed name would become an entry of its own.
+    const toRows = map => Object.entries(map || {}).map(([key, value]) => ({ key, value }));
+    const rows = {
+        reqset:  toRows(h.request.set),  reqadd:  toRows(h.request.add),
+        respset: toRows(h.response.set), respadd: toRows(h.response.add),
+    };
 
     function _sync() { onSync?.(); }
 
@@ -68,34 +75,22 @@ export function wireHeaders(el, route, onSync) {
                 row.querySelector('.wz-h-rm-btn')?.addEventListener('click', () => { section.remove.splice(i, 1); _renderList(prefix, op, id); _sync(); });
             });
         } else {
-            const map = section[op] || {};
-            const entries = Object.entries(map);
-            listEl.innerHTML = entries.map(([k, v], i) => `
-                <div class="wz-item-row" data-idx="${i}" data-key="${_esc(k)}" style="gap:6px;">
-                    <input type="text" class="wz-input wz-h-key" placeholder="Header-Name" value="${_esc(k)}" style="flex:1;">
-                    <input type="text" class="wz-input wz-h-val" placeholder="value or env.VAR" value="${_esc(v)}" style="flex:2;">
+            const list = rows[prefix + op];
+            listEl.innerHTML = list.map(({ key, value }, i) => `
+                <div class="wz-item-row" data-idx="${i}" style="gap:6px;">
+                    <input type="text" class="wz-input wz-h-key" placeholder="Header-Name" value="${_esc(key)}" style="flex:1;">
+                    <input type="text" class="wz-input wz-h-val" placeholder="value" value="${_esc(value)}" style="flex:2;">
                     <button type="button" class="btn small wz-h-del-btn" style="padding:0;width:var(--btn-h-sm);color:var(--danger);border-color:var(--danger);">✕</button>
                 </div>`).join('');
+            const store = () => {
+                section[op] = Object.fromEntries(list.filter(r => r.key.trim()).map(r => [r.key.trim(), r.value]));
+                _sync();
+            };
             listEl.querySelectorAll('[data-idx]').forEach(row => {
-                const origKey = row.dataset.key;
-                row.querySelector('.wz-h-key')?.addEventListener('input', e => {
-                    const newKey = e.target.value;
-                    const val    = section[op][origKey] ?? '';
-                    delete section[op][origKey];
-                    section[op][newKey] = val;
-                    row.dataset.key = newKey;
-                    _sync();
-                });
-                row.querySelector('.wz-h-val')?.addEventListener('input', e => {
-                    const key = row.dataset.key;
-                    section[op][key] = e.target.value;
-                    _sync();
-                });
-                row.querySelector('.wz-h-del-btn')?.addEventListener('click', () => {
-                    delete section[op][origKey];
-                    _renderList(prefix, op, id);
-                    _sync();
-                });
+                const i = +row.dataset.idx;
+                row.querySelector('.wz-h-key')?.addEventListener('input', e => { list[i].key = e.target.value; store(); });
+                row.querySelector('.wz-h-val')?.addEventListener('input', e => { list[i].value = e.target.value; store(); });
+                row.querySelector('.wz-h-del-btn')?.addEventListener('click', () => { list.splice(i, 1); _renderList(prefix, op, id); store(); });
             });
         }
     }
@@ -116,8 +111,7 @@ export function wireHeaders(el, route, onSync) {
                 if (!section.remove) section.remove = [];
                 section.remove.push('');
             } else {
-                if (!section[op]) section[op] = {};
-                section[op][''] = '';
+                rows[prefix + op].push({ key: '', value: '' });
             }
             _renderList(prefix, op, id);
         });

@@ -375,11 +375,18 @@ const (
 	AdminAuthRateRequests = 10
 	AdminAuthRateBurst    = 10
 
+	// The admin page runs exactly two inline scripts, allowed by content hash
+	// rather than 'unsafe-inline', so injected markup cannot execute. Changing
+	// either one requires a new hash; TestAdminCSPAllowsOnlyKnownInlineScripts
+	// prints it.
+	AdminCSPBootHash      = "'sha256-5JXEdu5OipNI11jU+dYBVk7f7IR1tzmfBJJbjzQixT4='" // <script> in admin/index.html
+	AdminCSPStopClickHash = "'sha256-jHF5hTIlMDyGZRAsNK0HO/WFYrwPvI2I1q0o1xKKB6I='" // onclick="event.stopPropagation()"
+
 	// AdminCSPHeader is the policy served with every admin response. There is no
 	// third-party script origin: the map renders with native SVG (js/graph.js),
 	// so the admin UI works air-gapped and a compromised CDN cannot inject code.
 	AdminCSPHeader = "default-src 'self'; " +
-		"script-src 'self' 'unsafe-inline' blob:; " +
+		"script-src 'self' blob: 'unsafe-hashes' " + AdminCSPBootHash + " " + AdminCSPStopClickHash + "; " +
 		"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
 		"font-src 'self' https://fonts.gstatic.com; " +
 		"img-src 'self' data:; " +

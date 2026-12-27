@@ -24,7 +24,7 @@
             <!-- Not configured -->
             <div id="totpSetupPanel">
                 <p style="font-size:13px;color:var(--text-mute);margin:0 0 16px;line-height:1.6;">
-                    TOTP adds a second factor to every login. You'll need an authenticator app —
+                    A second factor protects your account if the password leaks. You'll need an authenticator app —
                     Google Authenticator, Authy, or 1Password all work.
                 </p>
                 <button class="btn primary" id="totpSetupBtn">Set Up Authenticator</button>
@@ -54,11 +54,6 @@
                             <button class="btn primary" id="totpVerifyBtn">Verify</button>
                         </div>
                         <div id="totpVerifyError" style="color:var(--danger);font-size:11px;margin-top:6px;display:none;"></div>
-                        <!-- Honest note: no server-side verify endpoint exists -->
-                        <div style="margin-top:8px;padding:8px 10px;background:rgba(245,166,35,0.08);border:1px solid rgba(245,166,35,0.25);border-radius:6px;font-size:11px;color:var(--text-mute);line-height:1.5;">
-                            ⚠️ Your authenticator code is not verified until your next login.
-                            If the scan fails, your next login will fail — use the manual key to re-enter.
-                        </div>
                         <button class="btn small" id="totpCancelBtn" style="margin-top:10px;color:var(--text-mute);">Cancel</button>
                     </div>
                 </div>
@@ -69,27 +64,30 @@
                 <div style="display:flex;align-items:center;gap:12px;padding:12px;background:rgba(0,199,112,0.07);border:1px solid rgba(0,199,112,0.2);border-radius:8px;">
                     <span style="font-size:22px;">✅</span>
                     <div>
-                        <div style="font-size:13px;font-weight:500;color:var(--success);">TOTP is active</div>
-                        <div style="font-size:11px;color:var(--text-mute);margin-top:2px;">
-                            Your account requires an authenticator code on every login.
-                        </div>
+                        <div style="font-size:13px;font-weight:500;color:var(--success);" id="totpConfiguredTitle"></div>
+                        <div style="font-size:11px;color:var(--text-mute);margin-top:2px;" id="totpConfiguredText"></div>
                     </div>
                 </div>
+
+                <p id="totpEnforceNote" style="display:none;font-size:12px;color:var(--text-mute);margin:12px 0 0;line-height:1.6;">
+                    To require codes, set <code>totp { enabled = "on" }</code> in the <code>admin</code> block of your config.
+                    Every admin user needs an authenticator first: once it is on, anyone without one cannot log in.
+                </p>
 
                 <!-- Inline reset confirm — no native confirm() -->
                 <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                     <button class="btn small" id="totpResetBtn"
-                            style="color:var(--warning);border-color:var(--warning);">Reset TOTP</button>
-                    <span style="font-size:11px;color:var(--text-mute);">Generates a new secret. Your current app will stop working immediately.</span>
+                            style="color:var(--warning);border-color:var(--warning);">Change authenticator</button>
+                    <span style="font-size:11px;color:var(--text-mute);">Moves your account to a new app or phone.</span>
                 </div>
                 <!-- Confirm row — hidden until Reset is clicked -->
                 <div id="totpResetConfirm" style="display:none;margin-top:10px;padding:12px;background:rgba(245,166,35,0.08);border:1px solid rgba(245,166,35,0.3);border-radius:8px;">
                     <p style="font-size:12px;color:var(--text-mute);margin:0 0 10px;line-height:1.6;">
-                        This will generate a new TOTP secret. Your existing authenticator entry for this account
-                        will stop working immediately. Make sure you can scan a new QR code before proceeding.
+                        Enter a current code from your existing app. The old one keeps working until you confirm the new one. If you lost it, run <code>agbero admin totp setup</code> on the server.
                     </p>
-                    <div style="display:flex;gap:8px;">
-                        <button class="btn small error" id="totpResetConfirmBtn">Yes, Reset Now</button>
+                    <div style="display:flex;gap:8px;align-items:center;">
+                        <input type="text" id="totpResetCode" class="wz-input" placeholder="000000" maxlength="8" inputmode="numeric" autocomplete="one-time-code" style="width:110px;">
+                        <button class="btn small primary" id="totpResetConfirmBtn">Continue</button>
                         <button class="btn small" id="totpResetCancelBtn">Cancel</button>
                     </div>
                 </div>

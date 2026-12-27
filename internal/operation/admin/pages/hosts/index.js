@@ -44,7 +44,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
 
     function routeBadges(r) {
         const t=[];
-        if(r.web){if(isOn(r.web.git?.enabled))t.push(`<span class="badge info">GIT ${effectiveGitMode(r.web.git).toUpperCase()}</span>`);if(r.web.root){if(isOn(r.web.markdown?.enabled)){t.push(`<span class="badge info">${r.web.markdown?.view==='browse'?'📖 BROWSE':'MD'}</span>`);}else{t.push('<span class="badge">STATIC</span>');}}if(r.web.listing)t.push('<span class="badge">LISTING</span>');if(isOn(r.web.php?.enabled))t.push('<span class="badge" style="background:#6a73a6;color:#fff;border-color:#6a73a6;">PHP</span>');}
+        if(r.web){if(isOn(r.web.git?.enabled))t.push(`<span class="badge info">GIT ${effectiveGitMode(r.web.git).toUpperCase()}</span>`);if(r.web.root){if(isOn(r.web.markdown?.enabled)){t.push(`<span class="badge info">${r.web.markdown?.view==='browse'?'📖 BROWSE':'MD'}</span>`);}else{t.push('<span class="badge">STATIC</span>');}}if(isOn(r.web.listing))t.push('<span class="badge">LISTING</span>');if(isOn(r.web.php?.enabled))t.push('<span class="badge" style="background:#6a73a6;color:#fff;border-color:#6a73a6;">PHP</span>');}
         if(r.serverless&&isOn(r.serverless.enabled)){const wc=(r.serverless.workers||[]).length,rc=(r.serverless.replay||[]).length;if(wc)t.push(`<span class="badge warn">WORKER (${wc})</span>`);if(rc)t.push(`<span class="badge info">REPLAY (${rc})</span>`);if(isOn(r.serverless.git?.enabled))t.push('<span class="badge info">GIT</span>');}
         const beServers=r.backends?.servers||[];if(isOn(r.backends?.enabled)&&beServers.length>0){if(beServers.length===1){t.push('<span class="badge info">PROXY</span>');}else{const s=(r.backends.strategy||'round_robin').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());t.push(`<span class="badge info">LB: ${s} (${beServers.length})</span>`);}}
         if(isOn(r.cache?.enabled))t.push('<span class="badge success">CACHE</span>');if(isOn(r.wasm?.enabled))t.push('<span class="badge transform">WASM</span>');if(isOn(r.rate_limit?.enabled))t.push('<span class="badge traffic">RATE LIMIT</span>');if(isOn(r.cors?.enabled))t.push('<span class="badge">CORS</span>');if(isOn(r.compression?.enabled))t.push('<span class="badge">GZIP</span>');if(isOn(r.firewall?.enabled))t.push('<span class="badge danger">FIREWALL</span>');if(r.allowed_ips?.length)t.push('<span class="badge warn">IP FILTER</span>');if(isOn(r.fallback?.enabled))t.push('<span class="badge">FALLBACK</span>');if(r.rewrites?.length)t.push(`<span class="badge">REWRITE (${r.rewrites.length})</span>`);if(r.strip_prefixes?.length)t.push(`<span class="badge">STRIP (${r.strip_prefixes.length})</span>`);if(r.env&&Object.keys(r.env).length)t.push('<span class="badge">ENV</span>');
@@ -132,7 +132,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
     on('#refreshHostsBtn', 'click', refresh);
     on('[data-action="open-route"]',     'click',(e,b)=>emit('drawer:open-route',{host:b.dataset.host,idx:parseInt(b.dataset.idx),type:b.dataset.type}));
     on('[data-action="open-relay"]',      'click',()=>emit('app:navigate',{path:'/relay'}));
-    on('[data-action="open-host-route"]','click',(e,b)=>{e.stopPropagation();emit('drawer:open-route',{host:b.dataset.hostname,idx:0,type:'route'});});
+    on('[data-action="open-host-route"]','click',(e,b)=>{e.stopPropagation();emit('app:navigate',{path:'/routes?host='+encodeURIComponent(b.dataset.hostname)});});
     on('[data-action="host-menu"]', 'click', async (e, btn) => {
         e.stopPropagation();
         const h          = btn?.dataset.hostname;
@@ -143,7 +143,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         items.push({ label: 'Open Focus Dashboard', icon: '🎯', action: () => {
             window.open('/#/focus?host=' + encodeURIComponent(h), '_blank');
         }});
-        items.push({ label: 'Manage Routes', icon: '🧭', action: () => {
+        items.push({ label: 'Open host page', icon: '🧭', action: () => {
             emit('app:navigate', { path: '/routes?host=' + encodeURIComponent(h) });
         }});
         items.push({ label: 'Route Auth', icon: '🔐', action: () => {
@@ -194,7 +194,12 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
                     emit('app:strict-delete', {
                         message: `Permanently delete configuration for <strong>${esc(h)}</strong>. This drops all traffic immediately.`,
                         targetText: h,
-                        onConfirm: async () => { await api.deleteHost(h); notify.show(`${h} deleted`, 'success'); refresh(); },
+                        onConfirm: async () => {
+                            const res = await api.deleteHost(h);
+                            if (!api.hostOpOK(res)) throw new Error(api.hostOpError(res, 'Not deleted'));
+                            notify.show(`${h} deleted`, 'success');
+                            refresh();
+                        },
                     });
                 }});
         } else {

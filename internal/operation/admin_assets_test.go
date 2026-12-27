@@ -267,10 +267,8 @@ func TestAdminGitModeSelector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"web.git.mode", "`mode     = ${_hq(g.mode)}`"} {
-		if !strings.Contains(string(builder), want) {
-			t.Errorf("host builder missing Git mode wiring %q", want)
-		}
+	if !strings.Contains(string(builder), "web.git.mode") {
+		t.Error("host builder is missing the Git mode wiring")
 	}
 
 	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
@@ -287,13 +285,9 @@ func TestAdminHostBuilderRendersWebMounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
-		"Array.isArray(w.mounts)",
-		"`mount ${_hq(m.path)} {`",
-		"m.git",
-	} {
+	for _, want := range []string{"web.mounts", "out.git"} {
 		if !strings.Contains(string(builder), want) {
-			t.Errorf("host builder does not render web mounts (%q)", want)
+			t.Errorf("host builder does not send web mounts (%q)", want)
 		}
 	}
 }
@@ -441,10 +435,8 @@ func TestAdminAcceptAliasUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"host.accept", "accept ${_hq(name)} {}"} {
-		if !strings.Contains(string(builder), want) {
-			t.Errorf("host builder is missing %q", want)
-		}
+	if !strings.Contains(string(builder), "host.accept") {
+		t.Error("host builder does not send accept aliases")
 	}
 	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
 	if err != nil {

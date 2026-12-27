@@ -5,7 +5,7 @@ import { Router, Out, layout, engine, auth, modal, emit, listen, keys,
     notify, query, make, hotkeys, Queue, Store, logger, progress,
     chart, countdown, clickmenu, pagination, Search, tabs, ui,
     clipboard, wizard, collapse } from '../lib/oja.full.esm.js';
-import { store, getHost, setHost } from './store.js';
+import { store } from './store.js';
 import { startMetricsPolling } from './metrics.js';
 import {
     fetchConfig, fetchUptime, fetchCerts, parseCertificates,
@@ -20,7 +20,7 @@ import {
     fetchLogs, uploadCert, deleteCert,
     keeperStatus, keeperUnlock, keeperLock, keeperList, keeperGet,
     keeperSet, keeperSetFile, keeperDelete,
-    setupTOTP, fetchTelemetry, fetchBackendTelemetry, broadcastClusterRoute,
+    fetchTOTPStatus, setupTOTP, confirmTOTP, fetchTelemetry, fetchBackendTelemetry, broadcastClusterRoute,
     fetchCacheStats, purgeCacheTag, clearCache, setRelayAgent, setRelayExpose,
     parseCertificates as _parseCertificates,
 } from './api.js';
@@ -30,9 +30,9 @@ import {
 } from './utils.js';
 import './drawer-listeners.js';
 import { initPerfListeners } from './perf.js';
-import { initLogin, updateNodeDisplay, _loginReset, checkServerStatus } from './login.js';
+import { _loginReset } from './login.js';
 import { formatHCL, highlightHCL, HCL_CSS } from './hcl.js';
-import { buildHostConfig, buildHostHCL } from './host-builder.js';
+import { buildHostConfig } from './host-builder.js';
 
 const ERR = (...a) => {
     console.error('[agbero]', ...a);
@@ -135,7 +135,7 @@ async function bootstrapApp() {
             broadcastClusterRoute,
             keeperStatus, keeperUnlock, keeperLock, keeperList,
             keeperGet, keeperSet, keeperSetFile, keeperDelete,
-            setupTOTP, fetchTelemetry, fetchBackendTelemetry, logout,
+            fetchTOTPStatus, setupTOTP, confirmTOTP, fetchTelemetry, fetchBackendTelemetry, logout,
             fetchCacheStats, purgeCacheTag, clearCache, setRelayAgent, setRelayExpose,
             parseCertificates: _parseCertificates,
         },
@@ -145,7 +145,7 @@ async function bootstrapApp() {
             splitKeeperKey, decodeKeeperValue,
         },
         hcl:         { formatHCL, highlightHCL, HCL_CSS },
-        hostBuilder: { buildHostConfig, buildHostHCL },
+        hostBuilder: { buildHostConfig },
         writeQueue,
         logger,
         progress:    (channel) => progress(channel),
@@ -170,6 +170,7 @@ async function bootstrapApp() {
 
     auth.session.OnRenew((newToken) => { apiSetToken(newToken); logger.info('auth', 'Session renewed'); });
 
+    listen('auth:end', () => { apiClearToken(); stopPolling(); });
     listen('config:reload', () => loadConfigData());
     listen('host:reload', async ({ hostname } = {}) => {
         await loadConfigData();

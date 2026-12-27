@@ -247,8 +247,9 @@ export default async function({ find, on, onUnmount, ready, inject }) {
             targetText: domain,
             onConfirm:  async (otpCode) => {
                 const res = await api.deleteCert(domain, otpCode);
-                if (res?.status === 'ok' || !res?.error) { notify.show(`Certificate for ${domain} deleted`, 'success'); refresh(); }
-                else notify.show(res?.error || 'Delete failed', 'error');
+                if (!api.hostOpOK(res)) throw new Error(api.hostOpError(res, 'Not deleted'));
+                notify.show(`Certificate for ${domain} deleted`, 'success');
+                refresh();
             },
         });
     });

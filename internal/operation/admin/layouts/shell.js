@@ -4,11 +4,10 @@
  * Receives scope: { find, findAll, on, off, provide, onUnmount, onReady, signal, ready }
  */
 import { modal, emit, listen, auth, ui, query, queryAll, notify, collapse, diffLines, renderDiff, autocomplete } from '../lib/oja.full.esm.js';
-import { storeLocal } from '../js/store.js';
-import { store, getHost, setHost } from '../js/store.js';
+import { store, storeLocal } from '../js/store.js';
 import { formatHCL, validateHCL } from '../js/hcl.js';
-import { initials, debounce } from '../js/utils.js';
-import { initLogin, updateNodeDisplay, _loginReset, checkServerStatus } from '../js/login.js';
+import { initials, escapeHTML as esc } from '../js/utils.js';
+import { initLogin, _loginReset } from '../js/login.js';
 
 export default async function({ find, findAll, on, provide, onUnmount, signal, data }) {
 
@@ -20,156 +19,141 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
     // main.js calls provide before layout.apply — this is a no-op placeholder
     // if already provided. Pages call inject('app') to get these.
 
-    // Nav config
+    // Nav config, in display order. Links with the same `group` share a menu;
+    // `iconOnly` shows the icon alone. `also` lists pages that belong to a link.
     const NAV_LINKS = [
-        { path: '/',         label: 'dashboard',    primary: true,
-            icon: '<path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>' },
-        { path: '/hosts',    label: 'hosts',        primary: true,
-            icon: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>' },
-        { path: '/logs',     label: 'logs',         primary: true,
-            icon: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>' },
-        { path: '/config',   label: 'config',       primary: true,
-            icon: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>' },
-        { path: '/search',   label: 'Search',       primary: false,
-            icon: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>' },
-        { path: '/map',      label: 'Map',          primary: false,
-            icon: '<polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>' },
-        { path: '/routes',   label: 'Routes',       primary: false,
-            icon: '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="12" r="2"/><path d="M8 6h3a3 3 0 013 3v0a3 3 0 003 3"/><path d="M8 18h3a3 3 0 003-3v0a3 3 0 013-3"/>' },
-        { path: '/firewall', label: 'Firewall',     primary: false,
-            icon: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>' },
-        { path: '/relay',    label: 'Relay',        primary: false,
-            icon: '<path d="M4 12h16"/><path d="M12 4v16"/><circle cx="12" cy="12" r="3"/>' },
-        { path: '/cluster',  label: 'Cluster',      primary: false,
-            icon: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>' },
-        { path: '/keeper',   label: 'Keeper',       primary: false,
-            icon: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/>' },
-        { path: '/certs',    label: 'Certs',        primary: false,
-            icon: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="8 13 10 15 14 11"/>' },
+        { path: '/', label: 'Dashboard',
+            svg: '<path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>' },
+        { path: '/hosts', label: 'Hosts', also: ['/routes', '/add-host'],
+            svg: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>' },
+        { path: '/logs', label: 'Logs',
+            svg: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>' },
+        { path: '/map', label: 'Map', group: 'Traffic',
+            svg: '<polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>' },
+        { path: '/relay', label: 'Relay', group: 'Traffic',
+            svg: '<path d="M4 12h16"/><path d="M12 4v16"/><circle cx="12" cy="12" r="3"/>' },
+        { path: '/cluster', label: 'Cluster', group: 'Traffic',
+            svg: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>' },
+        { path: '/firewall', label: 'Firewall', group: 'Security',
+            svg: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>' },
+        { path: '/certs', label: 'Certificates', group: 'Security',
+            svg: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="8 13 10 15 14 11"/>' },
+        { path: '/keeper', label: 'Keeper', group: 'Security',
+            svg: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/>' },
+        { path: '/config', label: 'Config',
+            svg: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>' },
+        { path: '/search', label: 'Search', iconOnly: true,
+            svg: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>' },
     ];
+
+    const _svg = (l, size) =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${l.svg}</svg>`;
 
     function buildNav() {
         const menuEl   = find('#navMenu');
         const mobileEl = find('#navMobileLinks');
         if (!menuEl) return;
-        const primaryLinks = NAV_LINKS.filter(l => l.primary);
-        const iconLinks    = NAV_LINKS.filter(l => !l.primary);
-        menuEl.innerHTML = [
-            ...primaryLinks.map(l =>
-                `<a href="#${l.path}" class="nav-link" data-page="${l.path}">${l.label}</a>`),
-            `<div class="nav-icon-group">` +
-            iconLinks.map(l =>
-                `<a href="#${l.path}" class="nav-icon-link" data-page="${l.path}" title="${l.label}">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${l.icon}</svg>
-                </a>`).join('') + `</div>`,
-        ].join('');
+        const groups = [...new Set(NAV_LINKS.map(l => l.group).filter(Boolean))];
+        const inGroup = g => NAV_LINKS.filter(l => l.group === g);
+        const seen = new Set();
+        menuEl.innerHTML = NAV_LINKS.map(l => {
+            if (l.iconOnly) return `<a href="#${l.path}" class="nav-icon-link" data-page="${l.path}" title="${l.label}" aria-label="${l.label}">${_svg(l, 15)}</a>`;
+            if (!l.group)   return `<a href="#${l.path}" class="nav-link" data-page="${l.path}">${l.label}</a>`;
+            if (seen.has(l.group)) return '';
+            seen.add(l.group);
+            return `<div class="nav-overflow">
+                <button type="button" class="nav-link nav-group" data-group="${l.group}" aria-expanded="false">${l.group}<span class="nav-caret">▾</span></button>
+                <div class="nav-overflow-menu">${inGroup(l.group).map(i =>
+                    `<a href="#${i.path}" class="nav-overflow-item" data-page="${i.path}">${i.label}</a>`).join('')}</div>
+            </div>`;
+        }).join('');
         if (mobileEl) {
-            mobileEl.innerHTML = NAV_LINKS.map(l =>
-                `<a href="#${l.path}" class="nav-mobile-link" data-page="${l.path}">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${l.icon}</svg>
-                    ${l.label}
-                </a>`
-            ).join('');
+            const link = l => `<a href="#${l.path}" class="nav-mobile-link" data-page="${l.path}">${_svg(l, 16)} ${l.label}</a>`;
+            mobileEl.innerHTML = NAV_LINKS.filter(l => !l.group).map(link).join('') +
+                groups.map(g => `<div class="nav-mobile-group">${g}</div>` + inGroup(g).map(link).join('')).join('');
         }
     }
     buildNav();
 
-    // Active nav link
-    function _updateActiveLinks(path) {
-        const current = path || window.location.hash.replace('#', '') || '/';
-        findAll('.nav-link, .nav-icon-link, .nav-mobile-link').forEach(el => {
-            const page = el.dataset.page || '';
-            el.classList.toggle('active', page === current || (page !== '/' && current.startsWith(page)));
+    // Menus: at most one is open
+    function _closeMenus() {
+        findAll('.nav-overflow.open').forEach(el => {
+            el.classList.remove('open');
+            el.querySelector('[aria-expanded]')?.setAttribute('aria-expanded', 'false');
         });
     }
-    _updateActiveLinks();
-    const unsubNav = listen('router:navigate', ({ path }) => _updateActiveLinks(path));
+    function _toggleMenu(btn) {
+        const menu = btn.closest('.nav-overflow');
+        const open = !menu.classList.contains('open');
+        _closeMenus();
+        menu.classList.toggle('open', open);
+        btn.setAttribute('aria-expanded', String(open));
+    }
+    on('.nav-group', 'click', (e, btn) => { e.stopPropagation(); _toggleMenu(btn); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') _closeMenus(); }, { signal });
 
-    // Node switcher
+    // Active nav link
+    function _updateActiveLinks(path) {
+        const current = (path || window.location.hash.replace('#', '') || '/').split('?')[0];
+        const owner   = NAV_LINKS.find(l => l.also?.includes(current));
+        const active  = NAV_LINKS.find(l => l.path === current) || owner;
+        findAll('.nav-link[data-page], .nav-icon-link, .nav-overflow-item[data-page], .nav-mobile-link').forEach(el => {
+            el.classList.toggle('active', el.dataset.page === active?.path);
+        });
+        findAll('.nav-group').forEach(el => el.classList.toggle('active', el.dataset.group === active?.group));
+        // The traffic totals belong to the dashboard; other pages get the space.
+        document.documentElement.classList.toggle('no-stats', current !== '/');
+    }
+    _updateActiveLinks();
+    const unsubNav = listen('oja:navigate:end', ({ path }) => { _closeMenus(); _updateActiveLinks(path); });
+
+    // Bookmarks for other agbero consoles. This console only ever talks to its own
+    // server: the page's security policy and the lack of CORS on the admin API rule
+    // out calling another one.
     const NODES_KEY = 'ag_nodes';
-    const _getNodes  = () => storeLocal.get(NODES_KEY) || [];
+    const _getNodes  = () => (storeLocal.get(NODES_KEY) || []).filter(n => /^https?:\/\//i.test(n?.url || ''));
     const _saveNodes = (nodes) => storeLocal.set(NODES_KEY, nodes);
 
     function _addNode(url, label) {
         const nodes = _getNodes();
         const clean = url.replace(/\/+$/, '');
-        if (!clean) return;
-        const idx = nodes.findIndex(n => n.url === clean);
-        if (idx >= 0) { nodes[idx].label = label || nodes[idx].label; }
-        else { nodes.push({ url: clean, label: label || clean }); }
+        if (!/^https?:\/\//i.test(clean)) return;
+        const known = nodes.find(n => n.url === clean);
+        if (known) known.label = label || known.label;
+        else nodes.push({ url: clean, label: label || clean });
         _saveNodes(nodes);
-        return nodes;
-    }
-
-    function _removeNode(url) {
-        const nodes = _getNodes().filter(n => n.url !== url);
-        _saveNodes(nodes);
-        return nodes;
     }
 
     function _renderNodeList() {
-        const listEl  = find('#nodeList');
+        const listEl = find('#nodeList');
         if (!listEl) return;
-        const nodes   = _getNodes();
-        const current = getHost();
-        if (!nodes.length) {
-            listEl.innerHTML = `<div style="color:var(--text-mute);font-size:12px;padding:8px 0;">No saved nodes yet. Add one below.</div>`;
-            return;
-        }
-        listEl.innerHTML = nodes.map(n => {
-            const isActive = n.url === current;
-            return `<div class="node-row${isActive ? ' active' : ''}" data-url="${n.url}">
+        const nodes = _getNodes();
+        listEl.innerHTML = nodes.length ? nodes.map(n => `<div class="node-row">
                 <div class="node-row-info">
-                    <span class="node-row-label">${n.label || n.url}</span>
-                    <span class="node-row-url">${n.url}</span>
+                    <span class="node-row-label">${esc(n.label || n.url)}</span>
+                    <span class="node-row-url">${esc(n.url)}</span>
                 </div>
                 <div class="node-row-actions">
-                    ${isActive
-                ? '<span class="badge success" style="font-size:10px;">active</span>'
-                : `<button class="btn small" data-action="switch-node" data-url="${n.url}">Switch</button>`}
-                    <button class="btn small" data-action="remove-node" data-url="${n.url}" style="color:var(--danger);border-color:rgba(255,59,48,0.3);">✕</button>
+                    <a class="btn small" href="${esc(n.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>
+                    <button type="button" class="btn small" data-remove-node="${esc(n.url)}" title="Remove bookmark" style="color:var(--danger);">✕</button>
                 </div>
-            </div>`;
-        }).join('');
-        listEl.querySelectorAll('[data-action="switch-node"]').forEach(btn => {
-            btn.addEventListener('click', () => { setHost(btn.dataset.url); modal.closeAll(); window.location.reload(); });
-        });
-        listEl.querySelectorAll('[data-action="remove-node"]').forEach(btn => {
-            btn.addEventListener('click', () => { _removeNode(btn.dataset.url); _renderNodeList(); });
-        });
+            </div>`).join('')
+            : '<div style="color:var(--text-mute);font-size:12px;padding:8px 0;">No bookmarks yet.</div>';
     }
 
-    function _syncNodeDisplay() {
-        const h     = getHost();
-        const match = _getNodes().find(n => n.url === h);
-        const label = match?.label || h || 'local';
-        const el    = find('#loginNodeDisplay');
-        if (el) el.textContent = label;
-        const btn = find('#targetHostBtn');
-        if (btn) btn.setAttribute('data-host', h || 'local');
-    }
-    _syncNodeDisplay();
-
-    on('#targetHostBtn', 'click', () => { _renderNodeList(); modal.open('targetHostModal'); });
-
-    on('#addNodeForm', 'submit', (e) => {
-        e.preventDefault();
-        const url   = (find('#addNodeUrl')?.value   || '').trim();
-        const label = (find('#addNodeLabel')?.value || '').trim();
-        if (!url) return;
-        _addNode(url, label || url);
-        if (find('#addNodeUrl'))   find('#addNodeUrl').value   = '';
-        if (find('#addNodeLabel')) find('#addNodeLabel').value = '';
+    on('#bookmarksBtn', 'click', () => { _renderNodeList(); modal.open('bookmarksModal'); });
+    on('[data-remove-node]', 'click', (e, btn) => {
+        _saveNodes(_getNodes().filter(n => n.url !== btn.dataset.removeNode));
         _renderNodeList();
     });
-
-    on('#targetHostForm', 'submit', (e) => {
+    on('#addNodeForm', 'submit', (e) => {
         e.preventDefault();
-        const val = (find('#targetHostInput')?.value || '').trim();
-        setHost(val); modal.closeAll(); window.location.reload();
+        const url = (find('#addNodeUrl')?.value || '').trim();
+        if (!url) return;
+        _addNode(url, (find('#addNodeLabel')?.value || '').trim());
+        find('#addNodeForm')?.reset();
+        _renderNodeList();
     });
-
-    on('#switchLocalBtn', 'click', () => { setHost(''); modal.closeAll(); window.location.reload(); });
 
     // Avatar
     function _updateAvatar() {
@@ -180,8 +164,8 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
     }
     _updateAvatar();
 
-    const unsubLogin   = listen('auth:login:success', () => { _setAuthIcon(true); _updateAvatar(); _syncNodeDisplay(); });
-    const unsubExpired = listen('auth:expired',       () => _setAuthIcon(false));
+    const unsubLogin   = listen('auth:start', () => { _setAuthIcon(true); _updateAvatar(); });
+    const unsubExpired = listen('auth:end',           () => _setAuthIcon(false));
     const unsubIcon    = listen('auth:icon:update',   ({ loggedIn }) => _setAuthIcon(loggedIn));
 
     // Theme
@@ -199,8 +183,8 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
     if (_savedTheme && THEMES.includes(_savedTheme)) _applyTheme(_savedTheme);
     else _applyTheme(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 
-    on('#themeToggle',    'click', (e) => { e.stopPropagation(); find('#themeOverflow')?.classList.toggle('open'); });
-    on('[data-theme-pick]', 'click', (e, btn) => { _applyTheme(btn.dataset.themePick); find('#themeOverflow')?.classList.remove('open'); });
+    on('#themeToggle',    'click', (e) => { e.stopPropagation(); _toggleMenu(find('#themeToggle')); });
+    on('[data-theme-pick]', 'click', (e, btn) => { _applyTheme(btn.dataset.themePick); _closeMenus(); });
 
     // Mobile nav
     on('#navHamburger',   'click', () => find('#navMobileDrawer')?.classList.add('open'));
@@ -208,10 +192,10 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
     on('.nav-mobile-link','click', () => find('#navMobileDrawer')?.classList.remove('open'));
     document.addEventListener('click', (e) => {
         const drawer = find('#navMobileDrawer');
-        if (drawer?.classList.contains('open') && !drawer.contains(e.target) && e.target !== find('#navHamburger')) {
+        if (drawer?.classList.contains('open') && !drawer.contains(e.target) && !e.target.closest('#navHamburger')) {
             drawer.classList.remove('open');
         }
-        findAll('.nav-overflow.open').forEach(el => el.classList.remove('open'));
+        _closeMenus();
     });
 
     // Auth icon
@@ -221,7 +205,7 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
         if (loggedIn) {
             btn.title = 'Logout';
             btn.setAttribute('data-logged-in', 'true');
-            btn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 0 9.9-1"/></svg>`;
+            btn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`;
         } else {
             btn.title = 'Login';
             btn.setAttribute('data-logged-in', 'false');
@@ -235,11 +219,9 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
             try { await api.logout(); } catch {}
             await auth.session.end();
             store.set('auth.isLoggedIn', false);
-            _setAuthIcon(false);
-            return;
         }
-        updateNodeDisplay(); _syncNodeDisplay(); _loginReset();
-        modal.open('loginModal'); checkServerStatus();
+        _loginReset();
+        modal.open('loginModal');
         requestAnimationFrame(() => find('#username')?.focus());
     });
 
@@ -298,7 +280,10 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
             const path   = (find('#rulePath')?.value   || '').trim();
             const durSec = parseInt(find('#ruleDuration')?.value || '0') || 0;
             if (!ip) throw new Error('IP address is required');
-            await api.addFirewallRule({ ip, reason, host, path, duration_sec: durSec });
+            // The client returns the error body (or null) instead of throwing, so
+            // anything but the success body means the address is NOT blocked.
+            const res = await api.addFirewallRule({ ip, reason, host, path, duration_sec: durSec });
+            if (res !== 'Blocked') throw new Error(api.hostOpError(res, 'Not blocked — is the firewall enabled?'));
             modal.closeAll(); ui.btn.reset(submitBtn);
             emit('firewall:refresh'); notify.show(`${ip} blocked`, 'success');
         } catch (err) {
@@ -316,8 +301,14 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
             const host   = (find('#clusterRouteHost')?.value   || '').trim();
             const path   = (find('#clusterRoutePath')?.value   || '/').trim();
             const target = (find('#clusterRouteTarget')?.value || '').trim();
+            const ttl    = parseInt(find('#crTTL')?.value || '0', 10) || 0;
             if (!host || !target) throw new Error('Host and target are required');
-            await api.broadcastClusterRoute({ host, path, target });
+            const res = await api.broadcastClusterRoute({
+                host,
+                route: { path, backends: { enabled: 'on', servers: [{ address: target }] } },
+                ttl_seconds: ttl,
+            });
+            if (!api.hostOpOK(res)) throw new Error(api.hostOpError(res, 'Broadcast failed'));
             modal.closeAll(); ui.btn.reset(submitBtn);
             notify.show('Route broadcast', 'success');
         } catch (err) {
@@ -332,10 +323,9 @@ export default async function({ find, findAll, on, provide, onUnmount, signal, d
     // Latency indicator
     let _latencyTimer = null;
     async function checkLatency() {
-        const base = getHost() || window.location.origin;
         try {
             const start = Date.now();
-            const res   = await fetch(base + '/healthz', { method: 'GET', cache: 'no-store', signal });
+            const res   = await fetch('/healthz', { method: 'GET', cache: 'no-store', signal });
             if (res.ok) { store.set('sys.latency', Date.now() - start); emit('sys:latency', { ms: Date.now() - start }); }
         } catch { store.set('sys.latency', null); }
         _latencyTimer = setTimeout(checkLatency, 30_000);
@@ -597,10 +587,8 @@ route "/" {
         } catch {}
     }
 
-    const unsubSessionStart = listen('auth:login:success', () => {
-        _expiryWarnFired = false;
-        _scheduleExpiryWarning();
-    });
+    const unsubSessionStart = listen('auth:start', _scheduleExpiryWarning);
+    const unsubSessionRenew = listen('auth:renew', _scheduleExpiryWarning);
     // Schedule immediately if already logged in
     _scheduleExpiryWarning();
 
@@ -610,6 +598,6 @@ route "/" {
         clearTimeout(_expiryWarnTimer);
         unsubNav(); unsubLogin(); unsubExpired(); unsubIcon();
         unsubHclOpen(); unsubDelete(); unsubFwOpen(); unsubHclCreate();
-        unsubSessionStart();
+        unsubSessionStart(); unsubSessionRenew();
     });
 }

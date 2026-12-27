@@ -219,7 +219,8 @@ export function extrasHTML(route) {
             <div class="wz-toggle-body" id="wztWAF_${id}" style="display:none;">
                 <div class="wz-inline-row">
                     <select data-wz-route-field="extras.waf_mode" class="wz-select-inline">
-                        <option value="monitor"${(ex.waf_mode||'monitor')==='monitor'?' selected':''}>Monitor (log only)</option>
+                        <option value=""${!ex.waf_mode?' selected':''}>Use the global mode</option>
+                        <option value="monitor"${ex.waf_mode==='monitor'?' selected':''}>Monitor (log only)</option>
                         <option value="active"${ex.waf_mode==='active'?' selected':''}>Active (block)</option>
                     </select>
                 </div>

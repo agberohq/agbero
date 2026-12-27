@@ -69,9 +69,18 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         const r = e.cfg;
         if (e.kind === 'proxy') return (r.protocol || 'tcp').toUpperCase() + ' proxy';
         if (r.serverless && isOn(r.serverless.enabled)) return 'Serverless';
-        if (r.web) return isOn(r.web.markdown?.enabled) ? 'Markdown' : 'Static web';
         if (r.backends?.servers?.length) return r.backends.servers.length > 1 ? 'Load balancer' : 'Reverse proxy';
+        if (r.web && (r.web.root || r.web.mounts?.length || isOn(r.web.git?.enabled))) return isOn(r.web.markdown?.enabled) ? 'Markdown' : 'Static web';
+        if (r.exposes?.length) return 'Relay only';
         return 'Route';
+    }
+    // Only the engine the route uses: the API returns every block, and the unused
+    // ones show up as rows of masked, empty secrets.
+    function httpEngine(r) {
+        const noGit = block => isOn(block.git?.enabled) ? block : { ...block, git: null };
+        if (isOn(r.serverless?.enabled)) return { serverless: noGit(r.serverless) };
+        if (r.backends?.servers?.length) return { backends: { strategy: r.backends.strategy, servers: r.backends.servers.map(s => s.address) } };
+        return { web: r.web ? noGit(r.web) : null };
     }
     function backendState(b) {
         const s = b.health?.status || '';
@@ -200,7 +209,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
             for (const [k, v] of Object.entries(obj)) flatten(v, prefix ? `${prefix}.${k}` : k, out);
             return out;
         }
-        if (obj === '' || obj === 0 || obj === false || obj === 'unknown') return out;
+        if (obj === '' || obj === 0 || obj === false || obj === 'unknown' || obj === '0s') return out;
         out.push([prefix, String(obj)]);
         return out;
     }
@@ -236,7 +245,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         const p99s = bes.map(b => b.p99).filter(Boolean);
         const engine = e.kind === 'proxy'
             ? { listen: r.listen, protocol: r.protocol, sni: r.sni, strategy: r.strategy, matcher: r.matcher }
-            : { web: r.web, backends: r.backends ? { strategy: r.backends.strategy, servers: (r.backends.servers || []).length } : null, serverless: r.serverless };
+            : httpEngine(r);
         const shape = e.kind === 'proxy' ? {} : { strip_prefixes: r.strip_prefixes, rewrites: r.rewrites, timeouts: r.timeouts, env: r.env ? Object.keys(r.env) : null };
         const exposes = (r.exposes || []).map(x => `<span class="badge success">RELAY ${esc(x.via)} → /${esc(x.id)}${x.subdomain ? ' + sub' : ''}</span>`).join('');
         el.innerHTML = `

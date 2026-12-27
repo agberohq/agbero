@@ -36,7 +36,7 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (!stepsEl) return;
         const steps = buildSteps();
         stepsEl.innerHTML = steps.map((s, i) => {
-            const isDone=i<_step, isActive=i===_step, cls=isDone?'done':isActive?'active':'', num=isDone?'✓':String(i+1), click=isDone?`data-action="jump-step" data-idx="${i}"`:'';
+            const isDone=i<_step&&!(i===0&&draftGet('_edit')), isActive=i===_step, cls=isDone?'done':isActive?'active':'', num=isDone?'✓':String(i+1), click=isDone?`data-action="jump-step" data-idx="${i}"`:'';
             return `<div class="add-host-step ${cls}" ${click} style="${isDone?'cursor:pointer':''}"><span class="add-host-step-num">${num}</span> ${s.label}</div>${i<steps.length-1?'<span class="add-host-step-sep">›</span>':''}`;
         }).join('');
         p.set(steps.length > 1 ? (_step / (steps.length - 1)) * 100 : 0);
@@ -65,13 +65,16 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         if (_navAbort) _navAbort.abort();
         _navAbort = new AbortController();
         const sig = _navAbort.signal;
-        const steps=buildSteps(), isLast=_step===steps.length-1, navEl=find('#addHostNav'), nextEl=find('#addHostNextBtn'), errEl=find('#addHostValidError');
+        const steps=buildSteps(), isLast=_step===steps.length-1, firstStep=draftGet('_edit')?1:0, navEl=find('#addHostNav'), nextEl=find('#addHostNextBtn'), errEl=find('#addHostValidError');
         if (navEl)  navEl.style.display  = _step === 0 ? 'none' : 'flex';
         if (nextEl) nextEl.style.display = isLast ? 'none' : '';
+        const prevEl = find('#addHostPrevBtn');
+        // The type of an existing host cannot change: its settings belong to it.
+        if (prevEl) prevEl.style.visibility = _step > firstStep ? '' : 'hidden';
         find('#addHostPrevBtn')?.addEventListener('click', () => {
             if (errEl) errEl.style.display='none';
             _clearFieldErrors();
-            _goStep(Math.max(0, _step-1));
+            _goStep(Math.max(firstStep, _step-1));
         }, { signal: sig });
         find('#addHostNextBtn')?.addEventListener('click', async () => {
             if (errEl) errEl.style.display='none';
@@ -104,14 +107,19 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         await Out.to(outlet).module(stepDef.js, stepDef.html, { wizard: wizardApi }).render();
     }
 
-    listen('wizard:set-validate',  ({ validate }) => { _validate = validate; });
-    listen('wizard:type-selected', ({ type }) => {
+    const _unlisten = [];
+    const onEvent = (name, fn) => _unlisten.push(listen(name, fn));
+
+    onEvent('wizard:set-validate',  ({ validate }) => { _validate = validate; });
+    onEvent('wizard:type-selected', ({ type }) => {
+        const previous = draftGet('host_type');
         draftSet('host_type', type);
         if (type === 'relay') draftSet('relay_mode', 'server');
+        else if (previous === 'relay') draftSet('relay_mode', '');
         draftSet('_step', 1); _goStep(1);
     });
-    listen('wizard:submit-success', ({ domain }) => { draftClear(); p.done(); emit('hosts:refresh'); emit('config:reload'); emit('app:navigate', { path: '/hosts' }); });
-    listen('wizard:submit-error',  () => p.fail());
+    onEvent('wizard:submit-success', ({ domain }) => { draftClear(); p.done(); emit('hosts:refresh'); emit('config:reload'); emit('app:navigate', { path: '/hosts' }); });
+    onEvent('wizard:submit-error',  () => p.fail());
 
     on('[data-action="jump-step"]', 'click', (e, el) => { const idx=parseInt(el?.dataset.idx); if(!isNaN(idx)&&idx<_step)_goStep(idx); });
     on('#addHostBackBtn', 'click', () => emit('app:navigate', { path: '/hosts' }));
@@ -138,6 +146,12 @@ export default async function({ find, findAll, on, onUnmount, ready, inject }) {
         on('#draftDiscardBtn','click', () => { draftClear(); if(banner)banner.style.display='none'; _goStep(0); });
     }
 
-    onUnmount(() => { if (_navAbort) _navAbort.abort(); p.reset(); });
+    onUnmount(() => {
+        if (_navAbort) _navAbort.abort();
+        _unlisten.forEach(off => off());
+        // An edit that is left is dropped, or "+ Host" would continue it.
+        if (editing) draftClear();
+        p.reset();
+    });
     ready();
 }

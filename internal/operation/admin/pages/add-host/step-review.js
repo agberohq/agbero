@@ -2,17 +2,12 @@
  * pages/add-host/step-review.js — Review & submit step.
  *
  * Flow:
- *  1. Build JSON config from wizard draft (hostBuilder.buildHostConfig)
- *  2. POST to /api/v1/discovery/preview → server returns server-rendered HCL
- *     (applies woos.DefaultHost defaults + full validation)
- *  3. If preview fails (network / server not updated), fall back to
- *     client-side buildHostHCL so the step always shows something useful.
- *  4. User sees HCL, can edit freely. Toggle to JSON for debugging.
- *  5. Submit sends HCL via addHostHCL (text/plain POST).
- *     If user is in JSON mode, sends JSON via addHost instead.
- *
- * Validation errors from preview are shown inline — they surface problems
- * before the user hits Create, not after.
+ *  1. Build the JSON config from the draft; buildHostConfig throws when
+ *     something cannot be saved as entered. There is nothing to submit then.
+ *  2. POST it to /api/v1/discovery/preview: the server applies its defaults,
+ *     validates, and returns the HCL that would be written, with the error if
+ *     there is one.
+ *  3. The user can edit the HCL, or switch to JSON, and submits what is shown.
  */
 import { emit, notify } from '../../lib/oja.full.esm.js';
 
@@ -30,10 +25,10 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
     const formatBtn  = find('#wzFormatBtn');
 
     let _config      = null;   // JSON config object
-    let _hcl         = '';     // current HCL string (server-rendered or JS fallback)
+    let _hcl         = '';     // current HCL string, rendered by the server
     let _json        = '';     // JSON string
     let _mode        = 'hcl';  // 'hcl' | 'json'
-    let _fromServer  = false;  // true when _hcl came from the preview endpoint
+    let _startMode   = 'hcl';
     let _submitting  = false;  // guards double-click/concurrent submits
 
     // Helpers
@@ -68,9 +63,10 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
     function _buildDraftData() {
         const draft  = wizard.draftGet();
         const isTcp  = draft.host_type === 'tcp';
-        const routes = isTcp ? [] : wizard.getRoutes();
+        // A relay host has no routes of its own.
+        const routes = isTcp || draft.host_type === 'relay' ? [] : wizard.getRoutes();
         const tcp    = isTcp ? wizard.getTcp() : undefined;
-        return { draft, isTcp, routes, tcp };
+        return { draft, routes, tcp };
     }
 
     // Initial load
@@ -79,7 +75,7 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
     _setLoading('Generating preview…');
 
     try {
-        const { draft, isTcp, routes, tcp } = _buildDraftData();
+        const { draft, routes, tcp } = _buildDraftData();
 
         _config = hostBuilder.buildHostConfig({ ...draft, routes, _tcp: tcp });
         _json   = JSON.stringify(_config, null, 2);
@@ -90,29 +86,31 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
         const preview = await api.previewHost(domain, _config);
 
         if (preview?.hcl) {
-            _hcl        = preview.hcl;
-            _fromServer = true;
+            _hcl = preview.hcl;
             if (hintEl) hintEl.textContent = 'Server-rendered HCL — exactly what will be written to disk. You can edit it before creating.';
         } else if (preview?.status === 'invalid') {
             // Validation error — show it but still let user see/edit the config
-            _hcl = hostBuilder.buildHostHCL({ ...draft, routes, _tcp: tcp });
+            _hcl = preview.invalidHCL;
             _showError('⚠ Validation: ' + preview.error);
             if (hintEl) hintEl.textContent = 'Fix the validation error above before creating.';
         } else {
-            // Network error / server not updated — fall back to JS-built HCL
-            _hcl = hostBuilder.buildHostHCL({ ...draft, routes, _tcp: tcp });
-            if (hintEl) hintEl.textContent = 'Preview unavailable — showing client-rendered HCL. You can edit before creating.';
+            _startMode = 'json';
+            _showError('Preview failed: ' + (preview?.error || 'no answer from the server'));
+            if (hintEl) hintEl.textContent = 'The server could not render the HCL. The settings are shown as JSON.';
         }
     } catch (err) {
         // buildHostConfig threw (e.g. PHP enabled without address)
-        _hcl  = `# Error: ${err.message}`;
-        _json = JSON.stringify({ error: err.message }, null, 2);
+        _config = null;
         _showError(err.message);
-        if (hintEl) hintEl.textContent = 'Fix the error above before creating.';
+        if (hintEl) hintEl.textContent = 'Go back and fix the error below.';
+        if (ta) { ta.placeholder = ''; ta.style.display = 'none'; }
+        if (toggleEl) toggleEl.style.display = 'none';
     }
 
-    _setReady();
-    _showMode('hcl');
+    if (_config) {
+        _setReady();
+        _showMode(_startMode);
+    }
 
     // Toggle HCL ↔ JSON
 
@@ -138,20 +136,16 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
         btn.disabled = true; btn.textContent = '…';
         _clearError();
         try {
-            const { draft, isTcp, routes, tcp } = _buildDraftData();
-            const domain  = (draft.domain || '').trim().toLowerCase();
-            // Use edited JSON if user has switched there, otherwise rebuild from draft
+            const domain  = (wizard.draftGet('domain') || '').trim().toLowerCase();
+            // The JSON the user may have edited, not the draft
             let   config  = _config;
             try   { config = JSON.parse(_json); } catch {}
             const preview = await api.previewHost(domain, config);
             if (preview?.hcl) {
                 _hcl = preview.hcl;
                 if (ta) ta.value = _hcl;
-            } else if (preview?.status === 'invalid') {
-                _showError('⚠ Validation: ' + preview.error);
             } else {
-                // Fallback
-                if (ta) ta.value = hostBuilder.buildHostHCL({ ...draft, routes, _tcp: tcp });
+                _showError(preview?.status === 'invalid' ? '⚠ Validation: ' + preview.error : 'Format failed: ' + preview?.error);
             }
         } catch (e) { notify.show('Format error: ' + e.message, 'error'); }
         btn.disabled = false; btn.textContent = '✨ Format';
@@ -175,7 +169,7 @@ export default async function({ find, on, onUnmount, ready, props, inject }) {
 
             let result;
             if (_mode === 'hcl') {
-                result = editing ? await api.updateHostHCL(domain, raw) : await api.addHostHCL(raw, domain);
+                result = editing ? await api.updateHostHCL(domain, raw) : await api.addHostHCL(raw);
             } else {
                 _json = raw;
                 let config;
