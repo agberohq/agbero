@@ -1,6 +1,6 @@
 # Configuration for maintaining the repository source layout.
 
-ignore = ["_*", ".*", "vendor", "testdata", "tmp", "lab"]
+ignore = ["_*", ".*", "vendor", "testdata", "tmp", "lab", "*_cgo.go"]
 
 general {
   recursive    = true
