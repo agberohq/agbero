@@ -666,8 +666,12 @@ func (m *Manager) DeleteCertificate(domain string) error {
 	return nil
 }
 
+// LikelyInternal reports whether a stored entry belongs to agbero itself: its CA,
+// ACME account or admin certificate. The match is exact, because local certificates
+// are stored by short name and a host "cars.localhost" is listed as "cars".
 func (m *Manager) LikelyInternal(name string) bool {
-	if strings.HasPrefix(name, "admin") || strings.HasPrefix(name, "ca") || strings.HasPrefix(name, "acme") {
+	switch name {
+	case "ca", "ca-cert", "ca-key", "acme_account", "admin", "admin.localhost":
 		return true
 	}
 	return false
