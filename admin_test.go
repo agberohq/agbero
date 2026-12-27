@@ -794,11 +794,13 @@ func TestAdminTOTPAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("POST /api/v1/totp/setup - with auth (TOTP disabled)", func(t *testing.T) {
+	// Setup works while TOTP is off, so that it can be switched on without locking
+	// anyone out. This user already has a secret, which takes a code to replace.
+	t.Run("POST /api/v1/totp/setup - already configured (TOTP disabled)", func(t *testing.T) {
 		resp := makeRequest(t, port, http.MethodPost, basePath+"/setup", nil, validToken)
 		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusNotImplemented && resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("expected 501 or 401 (TOTP disabled), got %d", resp.StatusCode)
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("expected 409, got %d", resp.StatusCode)
 		}
 	})
 }

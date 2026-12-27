@@ -282,7 +282,22 @@ func TestTOTPHandler_Setup(t *testing.T) {
 		t.Errorf("Expected store_key=vault://admin/totp/newuser, got %s", resp["store_key"])
 	}
 
-	stored, err := store.Get(expect.Vault().AdminTOTP("newuser"))
+	// Nothing takes effect until a code proves that the app has the secret.
+	key := expect.Vault().AdminTOTP("newuser")
+	if early, err := store.Get(key); err == nil && len(early) > 0 {
+		t.Error("unconfirmed secret was stored")
+	}
+	confirm := func(code string) int {
+		return totpPost(r, "newuser", "/totp/confirm", code).Code
+	}
+	if got := confirm("abcdef"); got != http.StatusUnprocessableEntity {
+		t.Errorf("wrong code: got %d", got)
+	}
+	code, _ := security.NewTOTPGenerator(&security.TOTPConfig{Digits: 6, Period: 30, Algorithm: "SHA1", Window: 1}).Now(resp["secret"])
+	if got := confirm(code); got != http.StatusOK {
+		t.Errorf("valid code: got %d", got)
+	}
+	stored, err := store.Get(key)
 	if err != nil {
 		t.Errorf("Failed to retrieve stored secret from Keeper: %v", err)
 	}
@@ -448,5 +463,77 @@ func TestTOTPHandler_VerifyCode_Integration(t *testing.T) {
 
 	if totp.VerifyCode("integrationuser", validCode) {
 		t.Error("Expected false when TOTP disabled")
+	}
+}
+
+func totpPost(h http.Handler, user, path, code string) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]string{"code": code})
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req = req.WithContext(context.WithValue(req.Context(), auth.ClaimsContextKey, jwt.MapClaims{"user": user}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// Turning TOTP on before anyone has a secret locks everyone out, so setup has to
+// work first, with none of the config's TOTP defaults applied yet.
+func TestTOTPHandler_SetupWhileDisabled(t *testing.T) {
+	shared, _, cleanup := setupTestTOTPWithKeeper(t)
+	defer cleanup()
+	shared.State().Global.Admin.TOTP = alaye.TOTP{}
+	r := chi.NewRouter()
+	TOTPHandler(shared, r)
+
+	status := func() (s struct{ Enabled, Configured bool }) {
+		req := httptest.NewRequest(http.MethodGet, "/totp/status", nil)
+		req = req.WithContext(context.WithValue(req.Context(), auth.ClaimsContextKey, jwt.MapClaims{"user": "ada"}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if err := json.NewDecoder(w.Body).Decode(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if s := status(); s.Enabled || s.Configured {
+		t.Fatalf("status before setup: %+v", s)
+	}
+	w := totpPost(r, "ada", "/totp/setup", "")
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("setup got %d: %v", w.Code, err)
+	}
+	gen := security.NewTOTPGenerator(security.DefaultTOTPConfig())
+	code, _ := gen.Now(resp["secret"])
+	if w := totpPost(r, "ada", "/totp/confirm", code); w.Code != http.StatusOK {
+		t.Fatalf("confirm got %d: %s", w.Code, w.Body)
+	}
+	if s := status(); s.Enabled || !s.Configured {
+		t.Fatalf("status after setup: %+v", s)
+	}
+}
+
+func TestTOTPHandler_ReplaceNeedsCurrentCode(t *testing.T) {
+	shared, store, cleanup := setupTestTOTPWithKeeper(t)
+	defer cleanup()
+	gen := security.NewTOTPGenerator(security.DefaultTOTPConfig())
+	secret, _ := gen.GenerateSecret()
+	addTOTPUserInKeeper(t, store, "ada", secret)
+	r := chi.NewRouter()
+	TOTPHandler(shared, r)
+
+	code, _ := gen.Now(secret)
+	if w := totpPost(r, "ada", "/totp/setup", code); w.Code != http.StatusOK {
+		t.Fatalf("current code: got %d", w.Code)
+	}
+	if kept, _ := store.Get(expect.Vault().AdminTOTP("ada")); string(kept) != secret {
+		t.Error("the old secret was replaced before the new one was confirmed")
+	}
+	for range totpMaxFailures {
+		if w := totpPost(r, "ada", "/totp/setup", "abcdef"); w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("wrong code: got %d", w.Code)
+		}
+	}
+	if w := totpPost(r, "ada", "/totp/setup", code); w.Code != http.StatusTooManyRequests {
+		t.Errorf("guessing is not limited: got %d", w.Code)
 	}
 }

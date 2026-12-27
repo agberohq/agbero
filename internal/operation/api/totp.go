@@ -1,10 +1,17 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/middleware/auth"
 	"github.com/agberohq/agbero/internal/pkg/security"
@@ -19,7 +26,9 @@ func TOTPHandler(s *Shared, r chi.Router) {
 	t := NewTOTP(s)
 
 	r.Route("/totp", func(r chi.Router) {
+		r.Get("/status", t.status)
 		r.Post("/setup", t.setup)
+		r.Post("/confirm", t.confirm)
 		r.Get("/{user}/qr.svg", t.qrSVG)
 		r.Get("/{user}/qr.png", t.qrPNG)
 		r.Post("/{user}/verify", t.verify)
@@ -30,56 +39,98 @@ func TOTPHandler(s *Shared, r chi.Router) {
 type TOTP struct {
 	shared *Shared
 	logger *ll.Logger
+
+	mu       sync.Mutex // guards the maps, both keyed by user
+	pending  map[string]pendingSecret
+	failures map[string]codeFailures
+}
+
+const (
+	totpPendingLifetime = 10 * time.Minute
+	totpFailureWindow   = 10 * time.Minute
+	totpMaxFailures     = 5
+)
+
+// pendingSecret is a generated secret that no code has confirmed yet.
+type pendingSecret struct {
+	secret  string
+	expires time.Time
+}
+
+type codeFailures struct {
+	count int
+	until time.Time
 }
 
 func NewTOTP(cfg *Shared) *TOTP {
 	return &TOTP{
-		shared: cfg,
-		logger: cfg.Logger.Namespace("api/totp"),
+		shared:   cfg,
+		logger:   cfg.Logger.Namespace("api/totp"),
+		pending:  make(map[string]pendingSecret),
+		failures: make(map[string]codeFailures),
 	}
+}
+
+// claimsUser returns the signed-in user, or writes a 401.
+func claimsUser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if claims, ok := auth.GetClaims(r); ok {
+		if user, ok := claims["user"].(string); ok && user != "" {
+			return user, true
+		}
+	}
+	http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	return "", false
+}
+
+// status handles GET /totp/status: whether login asks for a code at all, and
+// whether the signed-in user has an authenticator set up.
+func (t *TOTP) status(w http.ResponseWriter, r *http.Request) {
+	user, ok := claimsUser(w, r)
+	if !ok {
+		return
+	}
+	_, configured := t.storedSecret(user)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{ //nolint:errcheck
+		"enabled":    t.shared.State().Global.Admin.TOTP.Enabled.Active(),
+		"configured": configured,
+	})
 }
 
 // setup handles POST /totp/setup.
 //
-// Generates a new TOTP secret for the authenticated user and persists it to
-// keeper at vault://admin/totp/<user>. The HCL config entry for that user
-// should reference the secret as:
-//
-//	totp { user { username = "alice" secret = "vault://admin/totp/alice" } }
-//
-// expect.Value.ResolveErr will resolve the vault:// reference at login time.
-// If keeper is not available the secret is returned but not persisted — a
-// warning is logged so this is never silently lost.
+// It returns a new secret for the signed-in user but does not store it: a user
+// whose app did not take the secret would be locked out at the next login. The
+// secret takes effect once POST /totp/confirm proves that the app has it.
+// Replacing a secret needs a current code from the old one, so a stolen session
+// cannot take over the second factor. Setup works while TOTP is switched off in
+// the config, because switching it on first would lock out everyone without one.
 func (t *TOTP) setup(w http.ResponseWriter, r *http.Request) {
-	claims, ok := auth.GetClaims(r)
+	user, ok := claimsUser(w, r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	user, ok := claims["user"].(string)
-	if !ok || user == "" {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if t.shared.Keeper == nil {
+		http.Error(w, "Secret store not available", http.StatusServiceUnavailable)
 		return
 	}
 
 	cfg := t.shared.State().Global.Admin.TOTP
-	if cfg.Enabled.NotActive() {
-		http.Error(w, "TOTP not enabled in configuration", http.StatusNotImplemented)
-		return
-	}
-
-	var exists bool
-	var secret string
-	if t.shared.Keeper != nil {
-		secretBytes, err := t.shared.Keeper.Get(expect.Vault().AdminTOTP(user))
-		if err == nil && len(secretBytes) > 0 {
-			exists = true
+	if current, exists := t.storedSecret(user); exists {
+		if req.Code == "" {
+			http.Error(w, "TOTP already configured for this user; a current code is required to replace it", http.StatusConflict)
+			return
 		}
-	}
-
-	if exists {
-		http.Error(w, "TOTP already configured for this user", http.StatusConflict)
-		return
+		if !t.checkCode(w, user, func() bool { return t.generatorFrom(cfg).VerifyCode(current, req.Code) }) {
+			return
+		}
 	}
 
 	secret, uri, err := t.generateSecret(cfg, user)
@@ -88,34 +139,103 @@ func (t *TOTP) setup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to generate secret", http.StatusInternalServerError)
 		return
 	}
-
-	// Persist the secret to keeper so HCL config can reference it as
-	// vault://admin/totp/<user> via expect.Value resolution.
-	storeKey := expect.Vault().AdminTOTP(user)
-	if t.shared.Keeper != nil {
-		if err := t.shared.Keeper.Set(storeKey, []byte(secret)); err != nil {
-			t.logger.Fields("user", user, "err", err).Warn("failed to persist TOTP secret to keeper")
-		} else {
-			t.logger.Fields("user", user, "key", storeKey).Info("TOTP secret stored in keeper")
-		}
-	} else {
-		t.logger.Fields("user", user).Warn("keeper not available — TOTP secret not persisted; add to HCL config manually")
-	}
-
-	qr, qrErr := setup.TOTPProvisioningQR(uri)
+	t.mu.Lock()
+	t.pending[user] = pendingSecret{secret: secret, expires: time.Now().Add(totpPendingLifetime)}
+	t.mu.Unlock()
 
 	resp := map[string]string{
 		"secret":    secret,
 		"uri":       uri,
-		"store_key": storeKey,
-		"message":   "Add to HCL: secret = \"" + storeKey + "\"",
+		"store_key": expect.Vault().AdminTOTP(user),
+		"message":   "Confirm with a code from your authenticator app to finish",
 	}
-	if qrErr == nil {
+	if qr, err := setup.TOTPProvisioningQR(uri); err == nil {
 		resp["qr_svg"] = qr.SVG
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp) //nolint:errcheck
+}
+
+// confirm handles POST /totp/confirm: it stores the secret from setup once the
+// user proves that their app produces valid codes for it.
+func (t *TOTP) confirm(w http.ResponseWriter, r *http.Request) {
+	user, ok := claimsUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Code == "" {
+		http.Error(w, "Code required", http.StatusBadRequest)
+		return
+	}
+	t.mu.Lock()
+	p, waiting := t.pending[user]
+	if waiting && time.Now().After(p.expires) {
+		delete(t.pending, user)
+		waiting = false
+	}
+	t.mu.Unlock()
+	if !waiting {
+		http.Error(w, "No setup in progress; start again", http.StatusConflict)
+		return
+	}
+	cfg := t.shared.State().Global.Admin.TOTP
+	if !t.checkCode(w, user, func() bool { return t.generatorFrom(cfg).VerifyCode(p.secret, req.Code) }) {
+		return
+	}
+
+	key := expect.Vault().AdminTOTP(user)
+	err := t.shared.Keeper.EnsureBucket(key)
+	if err == nil {
+		err = t.shared.Keeper.Set(key, []byte(p.secret))
+	}
+	if err != nil {
+		t.logger.Fields("user", user, "err", err).Error("failed to store TOTP secret")
+		http.Error(w, "Failed to store the secret", http.StatusInternalServerError)
+		return
+	}
+	t.mu.Lock()
+	delete(t.pending, user)
+	t.mu.Unlock()
+	t.logger.Fields("user", user).Info("TOTP secret stored in keeper")
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"}) //nolint:errcheck
+}
+
+// checkCode runs verify and writes the error if the code is wrong. Six digits are
+// guessable, so a user gets only a few wrong codes per window. The status is 422:
+// the console ends the session on 401.
+func (t *TOTP) checkCode(w http.ResponseWriter, user string, verify func() bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	f := t.failures[user]
+	if now.After(f.until) {
+		f = codeFailures{until: now.Add(totpFailureWindow)}
+	}
+	if f.count >= totpMaxFailures {
+		http.Error(w, "Too many wrong codes, try again later", http.StatusTooManyRequests)
+		return false
+	}
+	if verify() {
+		delete(t.failures, user)
+		return true
+	}
+	f.count++
+	t.failures[user] = f
+	http.Error(w, "That code is not valid", http.StatusUnprocessableEntity)
+	return false
+}
+
+func (t *TOTP) storedSecret(user string) (string, bool) {
+	if t.shared.Keeper == nil {
+		return "", false
+	}
+	b, err := t.shared.Keeper.Get(expect.Vault().AdminTOTP(user))
+	return string(b), err == nil && len(b) > 0
 }
 
 func (t *TOTP) qrSVG(w http.ResponseWriter, r *http.Request) {
@@ -245,6 +365,12 @@ func (t *TOTP) generateSecret(totpCfg alaye.TOTP, username string) (secret, uri 
 }
 
 func (t *TOTP) generatorFrom(cfg alaye.TOTP) *security.TOTPGenerator {
+	// Config defaults are only applied once TOTP is on; setup can come before.
+	d := security.DefaultTOTPConfig()
+	cfg.Digits = cmp.Or(cfg.Digits, d.Digits)
+	cfg.Period = cmp.Or(cfg.Period, d.Period)
+	cfg.Algorithm = cmp.Or(cfg.Algorithm, d.Algorithm)
+	cfg.Issuer = cmp.Or(cfg.Issuer, strings.ToUpper(def.Name))
 	return security.NewTOTPGenerator(&security.TOTPConfig{
 		Digits:    cfg.Digits,
 		Period:    cfg.Period,

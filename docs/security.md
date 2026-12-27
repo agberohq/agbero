@@ -552,7 +552,11 @@ Scan the QR code with your authenticator app. On image-capable terminals (iTerm2
 
 The terminal also prints the Base32 secret and `otpauth://` URI; if the QR cannot be rendered or scanned, enter the secret manually. The secret is shown once — if lost, run `totp setup` again to regenerate.
 
+You can also do this in the admin console under **Profile**. The new secret is stored only after you enter a valid code from your app. Moving to another app needs a current code from the old one; if you lost it, use `agbero admin totp setup`.
+
 ### Enable TOTP in Configuration
+
+Set up an authenticator for every admin user first. Once TOTP is enabled, a user without one cannot log in.
 
 ```hcl
 admin {
