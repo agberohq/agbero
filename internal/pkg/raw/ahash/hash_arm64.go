@@ -4,10 +4,6 @@ package ahash
 
 import "unsafe"
 
-// crc32HashAsm is implemented in high-performance assembly.
-// Executes hardware CRC32X instructions natively available on ARMv8.
-func crc32HashAsm(p unsafe.Pointer, length int) uint64
-
 // crc32Hash routes the string hashing to the optimal implementation.
 // Leverages ARM64 CRC32X instructions universally.
 func crc32Hash(s string) uint64 {
@@ -16,6 +12,10 @@ func crc32Hash(s string) uint64 {
 	}
 	return crc32HashFallback(s)
 }
+
+// crc32HashAsm is implemented in high-performance assembly.
+// Executes hardware CRC32X instructions natively available on ARMv8.
+func crc32HashAsm(p unsafe.Pointer, length int) uint64
 
 // crc32HashBytes routes the byte hashing to the optimal implementation.
 // Leverages ARM64 CRC32X instructions universally.

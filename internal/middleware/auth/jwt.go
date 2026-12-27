@@ -6,15 +6,21 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
+
+const ClaimsContextKey contextKey = "jwt_claims"
 
 type contextKey string
 
-const ClaimsContextKey contextKey = "jwt_claims"
+func GetClaims(r *http.Request) (jwt.MapClaims, bool) {
+	claims, ok := r.Context().Value(ClaimsContextKey).(jwt.MapClaims)
+	return claims, ok
+}
 
 func JWT(cfg *alaye.JWTAuth) func(http.Handler) http.Handler {
 	if cfg.Enabled.NotActive() {
@@ -161,11 +167,6 @@ func JWTWithRevocation(cfg *alaye.JWTAuth, isRevoked func(jti string) bool) func
 
 func JWTWithRevocationAndScope(cfg *alaye.JWTAuth, isRevoked func(jti string) bool) func(http.Handler) http.Handler {
 	return JWTWithRevocation(cfg, isRevoked)
-}
-
-func GetClaims(r *http.Request) (jwt.MapClaims, bool) {
-	claims, ok := r.Context().Value(ClaimsContextKey).(jwt.MapClaims)
-	return claims, ok
 }
 
 // audienceAllowed enforces the configured jwt_auth.audience claim.

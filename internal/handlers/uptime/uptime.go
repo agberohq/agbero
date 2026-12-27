@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shirou/gopsutil/v3/cpu"
+	"github.com/shirou/gopsutil/v3/mem"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/cluster"
@@ -17,11 +20,16 @@ import (
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/health"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
-	"github.com/shirou/gopsutil/v3/cpu"
-	"github.com/shirou/gopsutil/v3/mem"
 )
 
 var processStartTime = time.Now()
+
+var (
+	cpuCacheDuration = time.Second
+	cpuMutex         sync.Mutex
+	lastCPUCheck     time.Time
+	lastCPUPercent   float64
+)
 
 type SystemStats struct {
 	PID          int       `json:"pid"`
@@ -128,32 +136,6 @@ type BackendSnapshot struct {
 	Health     HealthSnapshot          `json:"health"`
 }
 
-var (
-	lastCPUCheck     time.Time
-	lastCPUPercent   float64
-	cpuMutex         sync.Mutex
-	cpuCacheDuration = time.Second
-)
-
-func getCPUPercent() float64 {
-	cpuMutex.Lock()
-	defer cpuMutex.Unlock()
-
-	if time.Since(lastCPUCheck) < cpuCacheDuration {
-		return lastCPUPercent
-	}
-
-	percent, err := cpu.Percent(0, false)
-	if err != nil || len(percent) == 0 {
-		lastCPUPercent = 0
-	} else {
-		lastCPUPercent = percent[0]
-	}
-
-	lastCPUCheck = time.Now()
-	return lastCPUPercent
-}
-
 func Uptime(res *resource.Resource, hm *discovery.Host, cm *cluster.Manager, cookMgr *cook.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		snapshot := collectMetrics(hm, cm, cookMgr, res)
@@ -163,6 +145,13 @@ func Uptime(res *resource.Resource, hm *discovery.Host, cm *cluster.Manager, coo
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(snapshot)
 	}
+}
+
+func calcAvg(sum float64, count int) float64 {
+	if count == 0 {
+		return 0
+	}
+	return (sum / float64(count)) / 1000.0
 }
 
 func collectMetrics(hm *discovery.Host, cm *cluster.Manager, cookMgr *cook.Manager, res *resource.Resource) *SystemSnapshot {
@@ -209,8 +198,8 @@ func collectMetrics(hm *discovery.Host, cm *cluster.Manager, cookMgr *cook.Manag
 	}
 
 	var (
-		sumAll, sumHttp, sumTcp, sumUdp, sumWorker           float64
 		countAll, countHttp, countTcp, countUdp, countWorker int
+		sumAll, sumHttp, sumTcp, sumUdp, sumWorker           float64
 	)
 
 	hosts, _ := hm.LoadCanonical()
@@ -558,9 +547,21 @@ func collectMetrics(hm *discovery.Host, cm *cluster.Manager, cookMgr *cook.Manag
 	return sysSnap
 }
 
-func calcAvg(sum float64, count int) float64 {
-	if count == 0 {
-		return 0
+func getCPUPercent() float64 {
+	cpuMutex.Lock()
+	defer cpuMutex.Unlock()
+
+	if time.Since(lastCPUCheck) < cpuCacheDuration {
+		return lastCPUPercent
 	}
-	return (sum / float64(count)) / 1000.0
+
+	percent, err := cpu.Percent(0, false)
+	if err != nil || len(percent) == 0 {
+		lastCPUPercent = 0
+	} else {
+		lastCPUPercent = percent[0]
+	}
+
+	lastCPUCheck = time.Now()
+	return lastCPUPercent
 }

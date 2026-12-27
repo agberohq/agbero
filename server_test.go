@@ -19,22 +19,64 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/quic-go/quic-go/http3"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	discovery "github.com/agberohq/agbero/internal/hub/discovery"
+	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/pkg/parser"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/quic-go/quic-go/http3"
 )
 
 var (
 	testLogger = ll.New("test").Disable()
 )
+
+func isPortOpen(t testing.TB, port int) bool {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+	if err == nil {
+		conn.Close()
+		return true
+	}
+	return false
+}
+
+func waitForPort(t *testing.T, port int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		timeout := 200 * time.Millisecond
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), timeout)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("Timeout waiting for port %d to open", port)
+}
+
+// Helper functions
+func writeSyncedFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, def.ConfigFilePerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // TestNewServer_Basic tests basic server initialization
 func TestNewServer_Basic(t *testing.T) {
@@ -44,383 +86,6 @@ func TestNewServer_Basic(t *testing.T) {
 	}
 	if s.listeners == nil {
 		// Accept nil slice as valid initialization state
-	}
-}
-
-// TestServer_Start_NoConfig tests that Start requires a host manager
-func TestServer_Start_NoConfig(t *testing.T) {
-	s := NewServer()
-	err := s.Start("")
-	if err == nil || !strings.Contains(err.Error(), "host manager") {
-		t.Errorf("Expected host manager error, got %v", err)
-	}
-}
-
-// TestServer_Start_NoGlobalConfig tests that Start requires global config
-func TestServer_Start_NoGlobalConfig(t *testing.T) {
-	hm := discovery.NewHost("", discovery.WithLogger(testLogger))
-	s := NewServer(WithHostManager(hm))
-	err := s.Start("")
-	if err == nil || !strings.Contains(err.Error(), "global config") {
-		t.Errorf("Expected global config error, got %v", err)
-	}
-}
-
-// TestServer_Start_Minimal tests minimal server startup with shutdown
-func TestServer_Start_Minimal(t *testing.T) {
-	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(100 * time.Millisecond))
-	tmpDir := t.TempDir()
-	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
-	if err := hostsDir.Init(expect.DirPerm); err != nil {
-		t.Fatal(err)
-	}
-	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
-	if err := dataDir.Init(expect.DirPerm); err != nil {
-		t.Fatal(err)
-	}
-
-	// Initialize keeper for test (uses admin_test.go definition)
-	initKeeperForTest(t, dataDir)
-
-	global := &alaye.Global{
-		Bind: alaye.Bind{HTTP: []string{":0"}},
-		Storage: alaye.Storage{
-			HostsDir: hostsDir,
-			DataDir:  dataDir,
-			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
-		},
-		Timeouts: alaye.Timeout{
-			Enabled:    expect.Active,
-			Read:       expect.Duration(10 * time.Second),
-			Write:      expect.Duration(30 * time.Second),
-			Idle:       expect.Duration(60 * time.Second),
-			ReadHeader: expect.Duration(5 * time.Second),
-		},
-		General: alaye.General{
-			MaxHeaderBytes: 1048576,
-		},
-		Security: alaye.Security{
-			Enabled: expect.Active,
-			Keeper: alaye.Keeper{
-				Enabled:    expect.Active,
-				Passphrase: expect.Value("test-passphrase"),
-			},
-		},
-	}
-
-	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
-	s := NewServer(
-		WithGlobalConfig(global),
-		WithHostManager(hm),
-		WithLogger(testLogger),
-		WithShutdownManager(shutdown),
-	)
-
-	configPath := filepath.Join(tmpDir, "config.hcl")
-	_ = os.WriteFile(configPath, []byte(""), expect.FilePerm)
-
-	errCh := make(chan error)
-	go func() {
-		errCh <- s.Start(configPath)
-	}()
-
-	time.Sleep(200 * time.Millisecond)
-	shutdown.TriggerShutdown()
-
-	select {
-	case err := <-errCh:
-		if err != nil && !strings.Contains(err.Error(), "server closed") {
-			t.Errorf("Unexpected error from Start: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Error("Test timed out waiting for server shutdown")
-	}
-}
-
-// TestServer_Start_WithBackend tests server with a working backend route
-func TestServer_Start_WithBackend(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("backend response"))
-	}))
-	defer backend.Close()
-	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(5 * time.Second))
-
-	tmpDir := t.TempDir()
-	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
-	if err := hostsDir.Init(expect.DirPerm); err != nil {
-		t.Fatal(err)
-	}
-	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
-	if err := dataDir.Init(expect.DirPerm); err != nil {
-		t.Fatal(err)
-	}
-
-	// Initialize keeper for test
-	initKeeperForTest(t, dataDir)
-
-	hostFile := "example.com.hcl"
-	content := fmt.Sprintf(`
-domains = ["example.com"]
-route "/" {
-  backend {
-    server {
-      address = "%s"
-    }
-  }
-}
-`, backend.URL)
-	if err := hostsDir.Put(hostFile, []byte(content), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	testPort := zulu.PortFree()
-	global := &alaye.Global{
-		Bind: alaye.Bind{HTTP: []string{fmt.Sprintf(":%d", testPort)}},
-		Storage: alaye.Storage{
-			HostsDir: hostsDir,
-			DataDir:  dataDir,
-			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
-		},
-		Timeouts: alaye.Timeout{
-			Enabled:    expect.Active,
-			Read:       expect.Duration(10 * time.Second),
-			Write:      expect.Duration(30 * time.Second),
-			Idle:       expect.Duration(60 * time.Second),
-			ReadHeader: expect.Duration(5 * time.Second),
-		},
-		General: alaye.General{
-			MaxHeaderBytes: 1048576,
-		},
-		Security: alaye.Security{
-			Enabled: expect.Active,
-			Keeper: alaye.Keeper{
-				Enabled:    expect.Active,
-				Passphrase: expect.Value("test-passphrase"),
-			},
-		},
-	}
-
-	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
-	if err := hm.ReloadFull(); err != nil {
-		t.Fatal(err)
-	}
-
-	s := NewServer(
-		WithGlobalConfig(global),
-		WithHostManager(hm),
-		WithLogger(testLogger),
-		WithShutdownManager(shutdown),
-	)
-
-	configPath := filepath.Join(tmpDir, "config.hcl")
-	_ = os.WriteFile(configPath, []byte(""), expect.FilePerm)
-
-	errCh := make(chan error)
-	go func() {
-		errCh <- s.Start(configPath)
-	}()
-
-	waitForPort(t, testPort)
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d", testPort)
-	req, err := http.NewRequest("GET", reqURL, nil)
-	if err != nil {
-		shutdown.TriggerShutdown()
-		<-errCh
-		t.Fatal(err)
-	}
-	req.Host = "example.com"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		shutdown.TriggerShutdown()
-		<-errCh
-		t.Fatalf("Failed to connect: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", resp.StatusCode)
-	}
-
-	shutdown.TriggerShutdown()
-
-	select {
-	case err := <-errCh:
-		if err != nil && !strings.Contains(err.Error(), "server closed") {
-			t.Errorf("Unexpected error from Start: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Error("Test timed out waiting for server shutdown")
-	}
-}
-
-// TestServer_Reload_DynamicBind tests dynamic port binding on config reload
-func TestServer_Reload_DynamicBind(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("backend-ok"))
-	}))
-	defer backend.Close()
-
-	tmpDir := t.TempDir()
-	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
-	if err := hostsDir.Init(0755); err != nil {
-		t.Fatal(err)
-	}
-	certsDir := expect.NewFolder(filepath.Join(tmpDir, "certs"))
-	if err := certsDir.Init(0755); err != nil {
-		t.Fatal(err)
-	}
-	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
-	if err := dataDir.Init(0755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Initialize keeper for test
-	initKeeperForTest(t, dataDir)
-
-	hostFile := "dynamic.hcl"
-	initialHostConfig := fmt.Sprintf(`
-domains = ["localhost"]
-tls { mode = "none" }
-route "/" {
-  backend {
-    server { address = "%s" }
-  }
-}
-`, backend.URL)
-	if err := hostsDir.Put(hostFile, []byte(initialHostConfig), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	configFile := filepath.Join(tmpDir, "agbero.hcl")
-	mainPort := zulu.PortFree()
-	time.Sleep(100 * time.Millisecond)
-
-	initialGlobalConfig := fmt.Sprintf(`version = 1
-bind {
-  http = [":%d"]
-}
-storage {
-  hosts_dir = "%s"
-  certs_dir = "%s"
-  data_dir = "%s"
-}
-timeouts {
-  enabled = true
-  read = "10s"
-  write = "30s"
-  idle = "60s"
-  read_header = "5s"
-}
-security {
-  enabled = true
-  keeper {
-    enabled = true
-    passphrase = "test-passphrase"
-  }
-}
-`, mainPort, hostsDir.Path(), certsDir.Path(), dataDir.Path())
-	if err := os.WriteFile(configFile, []byte(initialGlobalConfig), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	global, err := parser.LoadGlobal(configFile)
-	if err != nil {
-		t.Fatalf("Failed to parse initial config: %v", err)
-	}
-	woos.DefaultApply(global, configFile)
-
-	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(10 * time.Second))
-	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
-
-	if err := hm.Watch(); err != nil {
-		t.Fatalf("Failed to start watcher: %v", err)
-	}
-	defer hm.Close()
-
-	s := NewServer(
-		WithGlobalConfig(global),
-		WithHostManager(hm),
-		WithLogger(testLogger),
-		WithShutdownManager(shutdown),
-	)
-
-	go func() {
-		if err := s.Start(configFile); err != nil && !strings.Contains(err.Error(), "server closed") {
-			t.Logf("Server stopped: %v", err)
-		}
-	}()
-	defer shutdown.TriggerShutdown()
-
-	waitForPort(t, mainPort)
-
-	targetPort := zulu.PortFree()
-	if targetPort == mainPort {
-		t.Fatal("getFreePort returned the same port as mainPort")
-	}
-
-	time.Sleep(500 * time.Millisecond)
-
-	if isPortOpen(t, targetPort) {
-		t.Fatalf("Port %d is still open (zombie listener?)", targetPort)
-	}
-
-	updatedGlobalConfig := fmt.Sprintf(`version = 1
-bind {
-  http = [":%d"]
-}
-storage {
-  hosts_dir = "%s"
-  certs_dir = "%s"
-  data_dir = "%s"
-}
-timeouts {
-  enabled = true
-  read = "10s"
-  write = "30s"
-  idle = "60s"
-  read_header = "5s"
-}
-security {
-  enabled = true
-  keeper {
-    enabled = true
-    passphrase = "test-passphrase"
-  }
-}
-`, targetPort, hostsDir.Path(), certsDir.Path(), dataDir.Path())
-	if err := os.WriteFile(configFile, []byte(updatedGlobalConfig), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-	if err := hostsDir.Put(hostFile, []byte(initialHostConfig+" # trigger reload"), expect.FilePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	waitForPort(t, targetPort)
-
-	client := &http.Client{
-		Timeout: 2 * time.Second,
-	}
-
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d", targetPort)
-	req, err := http.NewRequest("GET", reqURL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Host = "localhost"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to connect to dynamic port %d: %v", targetPort, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		t.Errorf("Expected 200 OK, got %d", resp.StatusCode)
 	}
 }
 
@@ -885,71 +550,6 @@ func TestServer_Cluster_ConfigSync_TombstoneDeletion(t *testing.T) {
 	}
 }
 
-// TestServer_WithFirewall tests firewall configuration
-func TestServer_WithFirewall(t *testing.T) {
-	tmpDir := t.TempDir()
-	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
-	if err := dataDir.Init(0755); err != nil {
-		t.Fatal(err)
-	}
-	global := &alaye.Global{
-		Security: alaye.Security{
-			Enabled: expect.Active,
-			Firewall: alaye.Firewall{
-				Status: expect.Active,
-				Mode:   "active",
-				Rules: []alaye.Rule{
-					{
-						Name: "block-localhost",
-						Type: "static",
-						Match: alaye.Match{
-							Enabled: expect.Active,
-							IP:      []string{"127.0.0.1/32"},
-						},
-					},
-				},
-			},
-		},
-		Storage: alaye.Storage{
-			DataDir: dataDir,
-		},
-	}
-
-	if !global.Security.Enabled.Active() {
-		t.Error("Security should be enabled")
-	}
-	if !global.Security.Firewall.Status.Active() {
-		t.Error("Firewall should be enabled")
-	}
-}
-
-// TestServer_Options tests the option pattern
-func TestServer_Options(t *testing.T) {
-	hm := discovery.NewHost("", discovery.WithLogger(testLogger))
-	global := &alaye.Global{}
-	logger := ll.New("test").Disable()
-	shutdown := jack.NewShutdown()
-	s := NewServer(
-		WithHostManager(hm),
-		WithGlobalConfig(global),
-		WithLogger(logger),
-		WithShutdownManager(shutdown),
-	)
-
-	if s.hostManager != hm {
-		t.Error("WithHostManager failed")
-	}
-	if s.global != global {
-		t.Error("WithGlobalConfig failed")
-	}
-	if s.logger != logger {
-		t.Error("WithLogger failed")
-	}
-	if s.shutdown != shutdown {
-		t.Error("WithShutdownManager failed")
-	}
-}
-
 // TestServer_ClusterHandlers tests cluster integration handler methods
 func TestServer_ClusterHandlers(t *testing.T) {
 	dataDir := expect.NewFolder(t.TempDir())
@@ -1025,76 +625,50 @@ func TestServer_configComputeSHA(t *testing.T) {
 	}
 }
 
-// TestServer_shutdownImpl tests graceful shutdown
-func TestServer_shutdownImpl(t *testing.T) {
-	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(1 * time.Second))
-	dataDir := expect.NewFolder(t.TempDir())
-	hostsDir := expect.NewFolder(t.TempDir())
-	if err := hostsDir.Init(expect.DirPerm); err != nil {
-		t.Fatal(err)
-	}
-	global := &alaye.Global{
-		Bind: alaye.Bind{HTTP: []string{":0"}},
-		Storage: alaye.Storage{
-			HostsDir: hostsDir,
-			DataDir:  dataDir,
-		},
-		Timeouts: alaye.Timeout{
-			Enabled:    expect.Active,
-			Read:       expect.Duration(10 * time.Second),
-			Write:      expect.Duration(30 * time.Second),
-			Idle:       expect.Duration(60 * time.Second),
-			ReadHeader: expect.Duration(5 * time.Second),
-		},
-	}
-
-	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
+// TestServer_Options tests the option pattern
+func TestServer_Options(t *testing.T) {
+	hm := discovery.NewHost("", discovery.WithLogger(testLogger))
+	global := &alaye.Global{}
+	logger := ll.New("test").Disable()
+	shutdown := jack.NewShutdown()
 	s := NewServer(
-		WithGlobalConfig(global),
 		WithHostManager(hm),
-		WithLogger(testLogger),
+		WithGlobalConfig(global),
+		WithLogger(logger),
 		WithShutdownManager(shutdown),
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-
-	// Should not panic with empty listeners
-	err := s.shutdownImpl(ctx)
-	if err != nil {
-		t.Errorf("shutdownImpl returned error: %v", err)
+	if s.hostManager != hm {
+		t.Error("WithHostManager failed")
+	}
+	if s.global != global {
+		t.Error("WithGlobalConfig failed")
+	}
+	if s.logger != logger {
+		t.Error("WithLogger failed")
+	}
+	if s.shutdown != shutdown {
+		t.Error("WithShutdownManager failed")
 	}
 }
 
-// TestServer_Reload_ZeroDowntime_And_NoRace verifies that Reload() gracefully drains
-// old connections asynchronously without blocking the launch of new listeners.
-func TestServer_Reload_ZeroDowntime_And_NoRace(t *testing.T) {
-	slowReady := make(chan struct{})
-	slowBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-slowReady:
-		default:
-			close(slowReady)
-		}
-		time.Sleep(2 * time.Second)
+// TestServer_Reload_DynamicBind tests dynamic port binding on config reload
+func TestServer_Reload_DynamicBind(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("slow-backend"))
+		w.Write([]byte("backend-ok"))
 	}))
-	defer slowBackend.Close()
-
-	fastBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("fast-backend"))
-	}))
-	defer fastBackend.Close()
+	defer backend.Close()
 
 	tmpDir := t.TempDir()
 	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
 	if err := hostsDir.Init(0755); err != nil {
 		t.Fatal(err)
 	}
-	configPath := filepath.Join(tmpDir, "config.hcl")
-	hostPath := "domain.hcl"
+	certsDir := expect.NewFolder(filepath.Join(tmpDir, "certs"))
+	if err := certsDir.Init(0755); err != nil {
+		t.Fatal(err)
+	}
 	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
 	if err := dataDir.Init(0755); err != nil {
 		t.Fatal(err)
@@ -1103,15 +677,31 @@ func TestServer_Reload_ZeroDowntime_And_NoRace(t *testing.T) {
 	// Initialize keeper for test
 	initKeeperForTest(t, dataDir)
 
-	proxyPort := zulu.PortFree()
+	hostFile := "dynamic.hcl"
+	initialHostConfig := fmt.Sprintf(`
+domains = ["localhost"]
+tls { mode = "none" }
+route "/" {
+  backend {
+    server { address = "%s" }
+  }
+}
+`, backend.URL)
+	if err := hostsDir.Put(hostFile, []byte(initialHostConfig), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
 
-	writeConfigs := func(port int, backendURL string) {
-		globalCfg := fmt.Sprintf(`version = 1
+	configFile := filepath.Join(tmpDir, "agbero.hcl")
+	mainPort := zulu.PortFree()
+	time.Sleep(100 * time.Millisecond)
+
+	initialGlobalConfig := fmt.Sprintf(`version = 1
 bind {
   http = [":%d"]
 }
 storage {
   hosts_dir = "%s"
+  certs_dir = "%s"
   data_dir = "%s"
 }
 timeouts {
@@ -1119,6 +709,7 @@ timeouts {
   read = "10s"
   write = "30s"
   idle = "60s"
+  read_header = "5s"
 }
 security {
   enabled = true
@@ -1127,34 +718,16 @@ security {
     passphrase = "test-passphrase"
   }
 }
-`, port, hostsDir.Path(), dataDir.Path())
-		if err := os.WriteFile(configPath, []byte(globalCfg), expect.FilePerm); err != nil {
-			t.Fatal(err)
-		}
-
-		hostCfg := fmt.Sprintf(`domains = ["localhost"]
-tls {
-  mode = "none"
-}
-route "/" {
-  backend {
-    server {
-      address = "%s"
-    }
-  }
-}
-`, backendURL)
-		if err := hostsDir.Put(hostPath, []byte(hostCfg), expect.FilePerm); err != nil {
-			t.Fatal(err)
-		}
+`, mainPort, hostsDir.Path(), certsDir.Path(), dataDir.Path())
+	if err := os.WriteFile(configFile, []byte(initialGlobalConfig), expect.FilePerm); err != nil {
+		t.Fatal(err)
 	}
-	writeConfigs(proxyPort, slowBackend.URL)
 
-	global, err := parser.LoadGlobal(configPath)
+	global, err := parser.LoadGlobal(configFile)
 	if err != nil {
 		t.Fatalf("Failed to parse initial config: %v", err)
 	}
-	woos.DefaultApply(global, configPath)
+	woos.DefaultApply(global, configFile)
 
 	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(10 * time.Second))
 	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
@@ -1171,143 +744,79 @@ route "/" {
 		WithShutdownManager(shutdown),
 	)
 
-	errCh := make(chan error, 1)
 	go func() {
-		if err := s.Start(configPath); err != nil && !strings.Contains(err.Error(), "server closed") {
-			errCh <- err
+		if err := s.Start(configFile); err != nil && !strings.Contains(err.Error(), "server closed") {
+			t.Logf("Server stopped: %v", err)
 		}
 	}()
 	defer shutdown.TriggerShutdown()
 
-	waitForPort(t, proxyPort)
+	waitForPort(t, mainPort)
 
-	slowReq, err := http.NewRequestWithContext(
-		context.Background(), "GET",
-		fmt.Sprintf("http://127.0.0.1:%d", proxyPort), nil,
-	)
+	targetPort := zulu.PortFree()
+	if targetPort == mainPort {
+		t.Fatal("getFreePort returned the same port as mainPort")
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	if isPortOpen(t, targetPort) {
+		t.Fatalf("Port %d is still open (zombie listener?)", targetPort)
+	}
+
+	updatedGlobalConfig := fmt.Sprintf(`version = 1
+bind {
+  http = [":%d"]
+}
+storage {
+  hosts_dir = "%s"
+  certs_dir = "%s"
+  data_dir = "%s"
+}
+timeouts {
+  enabled = true
+  read = "10s"
+  write = "30s"
+  idle = "60s"
+  read_header = "5s"
+}
+security {
+  enabled = true
+  keeper {
+    enabled = true
+    passphrase = "test-passphrase"
+  }
+}
+`, targetPort, hostsDir.Path(), certsDir.Path(), dataDir.Path())
+	if err := os.WriteFile(configFile, []byte(updatedGlobalConfig), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostsDir.Put(hostFile, []byte(initialHostConfig+" # trigger reload"), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForPort(t, targetPort)
+
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+	}
+
+	reqURL := fmt.Sprintf("http://127.0.0.1:%d", targetPort)
+	req, err := http.NewRequest("GET", reqURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slowReq.Host = "localhost"
+	req.Host = "localhost"
 
-	slowRespCh := make(chan *http.Response, 1)
-	slowErrCh := make(chan error, 1)
-	go func() {
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(slowReq)
-		if err != nil {
-			slowErrCh <- err
-			return
-		}
-		slowRespCh <- resp
-	}()
-
-	select {
-	case <-slowReady:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for slow backend to receive request")
-	}
-
-	writeConfigs(proxyPort, fastBackend.URL)
-	s.Reload()
-
-	var fastResponse string
-	pollDeadline := time.Now().Add(5 * time.Second)
-	fastClient := &http.Client{Timeout: 2 * time.Second}
-
-	for time.Now().Before(pollDeadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		req, err := http.NewRequestWithContext(ctx, "GET",
-			fmt.Sprintf("http://127.0.0.1:%d", proxyPort), nil)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		req.Host = "localhost"
-
-		resp, err := fastClient.Do(req)
-		cancel()
-		if err != nil {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-
-		body := make([]byte, 1024)
-		n, _ := resp.Body.Read(body)
-		resp.Body.Close()
-		bodyStr := string(body[:n])
-
-		if strings.Contains(bodyStr, "fast-backend") {
-			fastResponse = bodyStr
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	if fastResponse == "" {
-		t.Fatal("timed out waiting for fast backend response after reload")
-	}
-
-	select {
-	case resp := <-slowRespCh:
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("slow backend returned non-200: %d", resp.StatusCode)
-		}
-		body := make([]byte, 1024)
-		n, _ := resp.Body.Read(body)
-		if !strings.Contains(string(body[:n]), "slow-backend") {
-			t.Errorf("slow backend returned wrong body: %s", string(body[:n]))
-		}
-		t.Log("slow request completed successfully after reload")
-	case err := <-slowErrCh:
-		t.Errorf("slow request failed: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Error("slow request timed out — connection may have been terminated prematurely")
-	}
-
-	t.Log("zero-downtime reload test passed")
-}
-
-// Helper functions
-func writeSyncedFile(t *testing.T, path string, data []byte) {
-	t.Helper()
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, def.ConfigFilePerm)
+	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Failed to connect to dynamic port %d: %v", targetPort, err)
 	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Sync(); err != nil {
-		t.Fatal(err)
-	}
-}
+	defer resp.Body.Close()
 
-func waitForPort(t *testing.T, port int) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		timeout := 200 * time.Millisecond
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), timeout)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	if resp.StatusCode != 200 {
+		t.Errorf("Expected 200 OK, got %d", resp.StatusCode)
 	}
-	t.Fatalf("Timeout waiting for port %d to open", port)
-}
-
-func isPortOpen(t testing.TB, port int) bool {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
-	if err == nil {
-		conn.Close()
-		return true
-	}
-	return false
 }
 
 // A full server reload must not fail HTTP/3 clients: neither one that keeps its
@@ -1457,10 +966,10 @@ route "/" {
 	defer download.Body.Close()
 
 	var (
-		wg       sync.WaitGroup
-		requests atomic.Int64
 		failures atomic.Int64
+		requests atomic.Int64
 		stop     = make(chan struct{})
+		wg       sync.WaitGroup
 	)
 	loop := func(once func() error) {
 		wg.Go(func() {
@@ -1820,11 +1329,11 @@ route "/" {
 	}
 
 	var (
-		wg       sync.WaitGroup
-		requests atomic.Int64
 		failures atomic.Int64
 		firstErr sync.Once
+		requests atomic.Int64
 		stop     = make(chan struct{})
+		wg       sync.WaitGroup
 	)
 	for range 8 {
 		wg.Go(func() {
@@ -1858,5 +1367,497 @@ route "/" {
 	}
 	if got, err := get(); err != nil || got != fmt.Sprint(reloads) {
 		t.Errorf("after the last reload X-Ver = %q (%v), want %d", got, err, reloads)
+	}
+}
+
+// TestServer_Reload_ZeroDowntime_And_NoRace verifies that Reload() gracefully drains
+// old connections asynchronously without blocking the launch of new listeners.
+func TestServer_Reload_ZeroDowntime_And_NoRace(t *testing.T) {
+	slowReady := make(chan struct{})
+	slowBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-slowReady:
+		default:
+			close(slowReady)
+		}
+		time.Sleep(2 * time.Second)
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("slow-backend"))
+	}))
+	defer slowBackend.Close()
+
+	fastBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("fast-backend"))
+	}))
+	defer fastBackend.Close()
+
+	tmpDir := t.TempDir()
+	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
+	if err := hostsDir.Init(0755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(tmpDir, "config.hcl")
+	hostPath := "domain.hcl"
+	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
+	if err := dataDir.Init(0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initialize keeper for test
+	initKeeperForTest(t, dataDir)
+
+	proxyPort := zulu.PortFree()
+
+	writeConfigs := func(port int, backendURL string) {
+		globalCfg := fmt.Sprintf(`version = 1
+bind {
+  http = [":%d"]
+}
+storage {
+  hosts_dir = "%s"
+  data_dir = "%s"
+}
+timeouts {
+  enabled = true
+  read = "10s"
+  write = "30s"
+  idle = "60s"
+}
+security {
+  enabled = true
+  keeper {
+    enabled = true
+    passphrase = "test-passphrase"
+  }
+}
+`, port, hostsDir.Path(), dataDir.Path())
+		if err := os.WriteFile(configPath, []byte(globalCfg), expect.FilePerm); err != nil {
+			t.Fatal(err)
+		}
+
+		hostCfg := fmt.Sprintf(`domains = ["localhost"]
+tls {
+  mode = "none"
+}
+route "/" {
+  backend {
+    server {
+      address = "%s"
+    }
+  }
+}
+`, backendURL)
+		if err := hostsDir.Put(hostPath, []byte(hostCfg), expect.FilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfigs(proxyPort, slowBackend.URL)
+
+	global, err := parser.LoadGlobal(configPath)
+	if err != nil {
+		t.Fatalf("Failed to parse initial config: %v", err)
+	}
+	woos.DefaultApply(global, configPath)
+
+	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(10 * time.Second))
+	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
+
+	if err := hm.Watch(); err != nil {
+		t.Fatalf("Failed to start watcher: %v", err)
+	}
+	defer hm.Close()
+
+	s := NewServer(
+		WithGlobalConfig(global),
+		WithHostManager(hm),
+		WithLogger(testLogger),
+		WithShutdownManager(shutdown),
+	)
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := s.Start(configPath); err != nil && !strings.Contains(err.Error(), "server closed") {
+			errCh <- err
+		}
+	}()
+	defer shutdown.TriggerShutdown()
+
+	waitForPort(t, proxyPort)
+
+	slowReq, err := http.NewRequestWithContext(
+		context.Background(), "GET",
+		fmt.Sprintf("http://127.0.0.1:%d", proxyPort), nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowReq.Host = "localhost"
+
+	slowRespCh := make(chan *http.Response, 1)
+	slowErrCh := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(slowReq)
+		if err != nil {
+			slowErrCh <- err
+			return
+		}
+		slowRespCh <- resp
+	}()
+
+	select {
+	case <-slowReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slow backend to receive request")
+	}
+
+	writeConfigs(proxyPort, fastBackend.URL)
+	s.Reload()
+
+	var fastResponse string
+	pollDeadline := time.Now().Add(5 * time.Second)
+	fastClient := &http.Client{Timeout: 2 * time.Second}
+
+	for time.Now().Before(pollDeadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, err := http.NewRequestWithContext(ctx, "GET",
+			fmt.Sprintf("http://127.0.0.1:%d", proxyPort), nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		req.Host = "localhost"
+
+		resp, err := fastClient.Do(req)
+		cancel()
+		if err != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		body := make([]byte, 1024)
+		n, _ := resp.Body.Read(body)
+		resp.Body.Close()
+		bodyStr := string(body[:n])
+
+		if strings.Contains(bodyStr, "fast-backend") {
+			fastResponse = bodyStr
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if fastResponse == "" {
+		t.Fatal("timed out waiting for fast backend response after reload")
+	}
+
+	select {
+	case resp := <-slowRespCh:
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("slow backend returned non-200: %d", resp.StatusCode)
+		}
+		body := make([]byte, 1024)
+		n, _ := resp.Body.Read(body)
+		if !strings.Contains(string(body[:n]), "slow-backend") {
+			t.Errorf("slow backend returned wrong body: %s", string(body[:n]))
+		}
+		t.Log("slow request completed successfully after reload")
+	case err := <-slowErrCh:
+		t.Errorf("slow request failed: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Error("slow request timed out — connection may have been terminated prematurely")
+	}
+
+	t.Log("zero-downtime reload test passed")
+}
+
+// TestServer_shutdownImpl tests graceful shutdown
+func TestServer_shutdownImpl(t *testing.T) {
+	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(1 * time.Second))
+	dataDir := expect.NewFolder(t.TempDir())
+	hostsDir := expect.NewFolder(t.TempDir())
+	if err := hostsDir.Init(expect.DirPerm); err != nil {
+		t.Fatal(err)
+	}
+	global := &alaye.Global{
+		Bind: alaye.Bind{HTTP: []string{":0"}},
+		Storage: alaye.Storage{
+			HostsDir: hostsDir,
+			DataDir:  dataDir,
+		},
+		Timeouts: alaye.Timeout{
+			Enabled:    expect.Active,
+			Read:       expect.Duration(10 * time.Second),
+			Write:      expect.Duration(30 * time.Second),
+			Idle:       expect.Duration(60 * time.Second),
+			ReadHeader: expect.Duration(5 * time.Second),
+		},
+	}
+
+	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
+	s := NewServer(
+		WithGlobalConfig(global),
+		WithHostManager(hm),
+		WithLogger(testLogger),
+		WithShutdownManager(shutdown),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	// Should not panic with empty listeners
+	err := s.shutdownImpl(ctx)
+	if err != nil {
+		t.Errorf("shutdownImpl returned error: %v", err)
+	}
+}
+
+// TestServer_Start_Minimal tests minimal server startup with shutdown
+func TestServer_Start_Minimal(t *testing.T) {
+	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(100 * time.Millisecond))
+	tmpDir := t.TempDir()
+	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
+	if err := hostsDir.Init(expect.DirPerm); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
+	if err := dataDir.Init(expect.DirPerm); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initialize keeper for test (uses admin_test.go definition)
+	initKeeperForTest(t, dataDir)
+
+	global := &alaye.Global{
+		Bind: alaye.Bind{HTTP: []string{":0"}},
+		Storage: alaye.Storage{
+			HostsDir: hostsDir,
+			DataDir:  dataDir,
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+		},
+		Timeouts: alaye.Timeout{
+			Enabled:    expect.Active,
+			Read:       expect.Duration(10 * time.Second),
+			Write:      expect.Duration(30 * time.Second),
+			Idle:       expect.Duration(60 * time.Second),
+			ReadHeader: expect.Duration(5 * time.Second),
+		},
+		General: alaye.General{
+			MaxHeaderBytes: 1048576,
+		},
+		Security: alaye.Security{
+			Enabled: expect.Active,
+			Keeper: alaye.Keeper{
+				Enabled:    expect.Active,
+				Passphrase: expect.Value("test-passphrase"),
+			},
+		},
+	}
+
+	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
+	s := NewServer(
+		WithGlobalConfig(global),
+		WithHostManager(hm),
+		WithLogger(testLogger),
+		WithShutdownManager(shutdown),
+	)
+
+	configPath := filepath.Join(tmpDir, "config.hcl")
+	_ = os.WriteFile(configPath, []byte(""), expect.FilePerm)
+
+	errCh := make(chan error)
+	go func() {
+		errCh <- s.Start(configPath)
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	shutdown.TriggerShutdown()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !strings.Contains(err.Error(), "server closed") {
+			t.Errorf("Unexpected error from Start: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Test timed out waiting for server shutdown")
+	}
+}
+
+// TestServer_Start_NoConfig tests that Start requires a host manager
+func TestServer_Start_NoConfig(t *testing.T) {
+	s := NewServer()
+	err := s.Start("")
+	if err == nil || !strings.Contains(err.Error(), "host manager") {
+		t.Errorf("Expected host manager error, got %v", err)
+	}
+}
+
+// TestServer_Start_NoGlobalConfig tests that Start requires global config
+func TestServer_Start_NoGlobalConfig(t *testing.T) {
+	hm := discovery.NewHost("", discovery.WithLogger(testLogger))
+	s := NewServer(WithHostManager(hm))
+	err := s.Start("")
+	if err == nil || !strings.Contains(err.Error(), "global config") {
+		t.Errorf("Expected global config error, got %v", err)
+	}
+}
+
+// TestServer_Start_WithBackend tests server with a working backend route
+func TestServer_Start_WithBackend(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("backend response"))
+	}))
+	defer backend.Close()
+	shutdown := jack.NewShutdown(jack.ShutdownWithTimeout(5 * time.Second))
+
+	tmpDir := t.TempDir()
+	hostsDir := expect.NewFolder(filepath.Join(tmpDir, "hosts"))
+	if err := hostsDir.Init(expect.DirPerm); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
+	if err := dataDir.Init(expect.DirPerm); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initialize keeper for test
+	initKeeperForTest(t, dataDir)
+
+	hostFile := "example.com.hcl"
+	content := fmt.Sprintf(`
+domains = ["example.com"]
+route "/" {
+  backend {
+    server {
+      address = "%s"
+    }
+  }
+}
+`, backend.URL)
+	if err := hostsDir.Put(hostFile, []byte(content), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	testPort := zulu.PortFree()
+	global := &alaye.Global{
+		Bind: alaye.Bind{HTTP: []string{fmt.Sprintf(":%d", testPort)}},
+		Storage: alaye.Storage{
+			HostsDir: hostsDir,
+			DataDir:  dataDir,
+			CertsDir: expect.NewFolder(filepath.Join(tmpDir, "certs")),
+		},
+		Timeouts: alaye.Timeout{
+			Enabled:    expect.Active,
+			Read:       expect.Duration(10 * time.Second),
+			Write:      expect.Duration(30 * time.Second),
+			Idle:       expect.Duration(60 * time.Second),
+			ReadHeader: expect.Duration(5 * time.Second),
+		},
+		General: alaye.General{
+			MaxHeaderBytes: 1048576,
+		},
+		Security: alaye.Security{
+			Enabled: expect.Active,
+			Keeper: alaye.Keeper{
+				Enabled:    expect.Active,
+				Passphrase: expect.Value("test-passphrase"),
+			},
+		},
+	}
+
+	hm := discovery.NewHost(hostsDir, discovery.WithLogger(testLogger))
+	if err := hm.ReloadFull(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewServer(
+		WithGlobalConfig(global),
+		WithHostManager(hm),
+		WithLogger(testLogger),
+		WithShutdownManager(shutdown),
+	)
+
+	configPath := filepath.Join(tmpDir, "config.hcl")
+	_ = os.WriteFile(configPath, []byte(""), expect.FilePerm)
+
+	errCh := make(chan error)
+	go func() {
+		errCh <- s.Start(configPath)
+	}()
+
+	waitForPort(t, testPort)
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	reqURL := fmt.Sprintf("http://127.0.0.1:%d", testPort)
+	req, err := http.NewRequest("GET", reqURL, nil)
+	if err != nil {
+		shutdown.TriggerShutdown()
+		<-errCh
+		t.Fatal(err)
+	}
+	req.Host = "example.com"
+
+	resp, err := client.Do(req)
+	if err != nil {
+		shutdown.TriggerShutdown()
+		<-errCh
+		t.Fatalf("Failed to connect: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("Expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	shutdown.TriggerShutdown()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !strings.Contains(err.Error(), "server closed") {
+			t.Errorf("Unexpected error from Start: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("Test timed out waiting for server shutdown")
+	}
+}
+
+// TestServer_WithFirewall tests firewall configuration
+func TestServer_WithFirewall(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
+	if err := dataDir.Init(0755); err != nil {
+		t.Fatal(err)
+	}
+	global := &alaye.Global{
+		Security: alaye.Security{
+			Enabled: expect.Active,
+			Firewall: alaye.Firewall{
+				Status: expect.Active,
+				Mode:   "active",
+				Rules: []alaye.Rule{
+					{
+						Name: "block-localhost",
+						Type: "static",
+						Match: alaye.Match{
+							Enabled: expect.Active,
+							IP:      []string{"127.0.0.1/32"},
+						},
+					},
+				},
+			},
+		},
+		Storage: alaye.Storage{
+			DataDir: dataDir,
+		},
+	}
+
+	if !global.Security.Enabled.Active() {
+		t.Error("Security should be enabled")
+	}
+	if !global.Security.Firewall.Status.Active() {
+		t.Error("Firewall should be enabled")
 	}
 }

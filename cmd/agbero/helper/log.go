@@ -39,6 +39,29 @@ func (l *Log) Tail(configPath string, lines int, follow bool) {
 	}
 }
 
+func followTail(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return
+	}
+	ui.New().InfoLine("following " + path + " (Ctrl-C to stop)")
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			_, _ = os.Stdout.Write(buf[:n])
+		}
+		if err != nil && err != io.EOF {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
 func printTail(path string, lines int) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -73,27 +96,4 @@ func printTail(path string, lines int) error {
 		fmt.Println(line)
 	}
 	return sc.Err()
-}
-
-func followTail(path string) {
-	f, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		return
-	}
-	ui.New().InfoLine("following " + path + " (Ctrl-C to stop)")
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			_, _ = os.Stdout.Write(buf[:n])
-		}
-		if err != nil && err != io.EOF {
-			return
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
 }

@@ -75,6 +75,48 @@ func TestForward_SpoofAdmin(t *testing.T) {
 	}
 }
 
+func TestForward_SpoofAdmin_ProperFix(t *testing.T) {
+	// This test demonstrates the FIX: should strip headers before forwarding to backend
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-User-Role", "user") // Auth server sets actual role
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer authServer.Close()
+
+	cfg := &alaye.ForwardAuth{
+		Enabled:      expect.Active,
+		Name:         "test_proper_fix",
+		URL:          authServer.URL,
+		AllowPrivate: true,
+		Response: alaye.ForwardAuthResponse{
+			Enabled:     expect.Active,
+			CopyHeaders: []string{"X-User-Role", "X-User-ID"},
+		},
+	}
+
+	var receivedRole string
+	handler := Forward(res, cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedRole = r.Header.Get("X-User-Role")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/admin", nil)
+	req.Header.Set("X-User-Role", "admin") // Attacker tries to spoof
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	// The fix should ensure the attacker's header is stripped,
+	// and only the auth server's value appears
+	if receivedRole == "user" {
+		t.Log("FIX WORKS: Attacker's 'admin' was stripped, auth server's 'user' used")
+	} else if receivedRole == "admin" {
+		t.Error("FIX FAILED: Attacker can still spoof admin role")
+	} else {
+		t.Log("Received role:", receivedRole)
+	}
+}
+
 func TestForward_SpoofAdmin_SecondBug_MultipleHeaders(t *testing.T) {
 	// Auth server sends multiple X-User-Role values
 	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,45 +162,90 @@ func TestForward_SpoofAdmin_SecondBug_MultipleHeaders(t *testing.T) {
 	}
 }
 
-func TestForward_SpoofAdmin_ProperFix(t *testing.T) {
-	// This test demonstrates the FIX: should strip headers before forwarding to backend
+// TestForward_SSRFDialer_AllowsPublic verifies a real (non-private) auth server
+// is reachable. We use newForwardAuthWithDialer with a plain dialer so the
+// httptest server's 127.0.0.1 address is not blocked by ssrfSafeDialContext —
+// in production the auth server would have a real public IP.
+func TestForward_SSRFDialer_AllowsPublic(t *testing.T) {
 	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-User-Role", "user") // Auth server sets actual role
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer authServer.Close()
 
 	cfg := &alaye.ForwardAuth{
-		Enabled:      expect.Active,
-		Name:         "test_proper_fix",
-		URL:          authServer.URL,
-		AllowPrivate: true,
-		Response: alaye.ForwardAuthResponse{
-			Enabled:     expect.Active,
-			CopyHeaders: []string{"X-User-Role", "X-User-ID"},
-		},
+		Enabled: expect.Active,
+		URL:     authServer.URL,
+		Timeout: expect.Duration(int64(time.Second)),
 	}
 
-	var receivedRole string
-	handler := Forward(res, cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedRole = r.Header.Get("X-User-Role")
+	reached := false
+	// plainDialer bypasses the SSRF check so the httptest server is reachable.
+	handler := newForwardAuthWithDialer(resource.New(), cfg, plainDialer)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest("GET", "/admin", nil)
-	req.Header.Set("X-User-Role", "admin") // Attacker tries to spoof
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
 	w := httptest.NewRecorder()
-
 	handler.ServeHTTP(w, req)
 
-	// The fix should ensure the attacker's header is stripped,
-	// and only the auth server's value appears
-	if receivedRole == "user" {
-		t.Log("FIX WORKS: Attacker's 'admin' was stripped, auth server's 'user' used")
-	} else if receivedRole == "admin" {
-		t.Error("FIX FAILED: Attacker can still spoof admin role")
-	} else {
-		t.Log("Received role:", receivedRole)
+	if !reached {
+		t.Errorf("Forward middleware blocked a legitimate auth server (status=%d)", w.Code)
+	}
+}
+
+// Integration: Forward middleware SSRF protection
+
+// TestForward_SSRFDialer_BlocksPrivateAtDial verifies the runtime DialContext
+// guard catches private IPs even when AllowPrivate is false.
+func TestForward_SSRFDialer_BlocksPrivateAtDial(t *testing.T) {
+	cfg := &alaye.ForwardAuth{
+		Enabled: expect.Active,
+		URL:     "http://169.254.169.254/latest/meta-data/",
+		Timeout: expect.Duration(int64(time.Second)),
+	}
+	handler := Forward(resource.New(), cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code == http.StatusOK {
+		t.Error("SSRF: forward_auth reached the protected handler — metadata endpoint was not blocked")
+	}
+}
+
+// TestForward_SSRFDialer_PresentOnBothClientPaths confirms the safe dialer is
+// wired into both the TLS and non-TLS paths.
+func TestForward_SSRFDialer_PresentOnBothClientPaths(t *testing.T) {
+	for _, tlsEnabled := range []bool{false, true} {
+		name := "non-TLS"
+		if tlsEnabled {
+			name = "TLS"
+		}
+		t.Run(name, func(t *testing.T) {
+			enabled := expect.Inactive
+			if tlsEnabled {
+				enabled = expect.Active
+			}
+			cfg := &alaye.ForwardAuth{
+				Enabled: expect.Active,
+				URL:     "http://10.0.0.1/auth",
+				Timeout: expect.Duration(int64(time.Second)),
+				TLS:     alaye.ForwardTLS{Enabled: enabled},
+			}
+			handler := Forward(resource.New(), cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code == http.StatusOK {
+				t.Errorf("[%s] SSRF: request reached handler via private IP 10.0.0.1", name)
+			}
+		})
 	}
 }
 
@@ -202,6 +289,17 @@ func TestIsPrivateIPForward(t *testing.T) {
 	}
 }
 
+func TestSSRFSafeDialContext_AllowsPublic(t *testing.T) {
+	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
+	dialFn := ssrfSafeDialContext(dialer)
+
+	// The connection will time out in CI; we only care the error is not an SSRF block.
+	_, err := dialFn(context.Background(), "tcp", "8.8.8.8:80")
+	if err != nil && strings.Contains(err.Error(), "SSRF protection") {
+		t.Errorf("ssrfSafeDialContext blocked public IP 8.8.8.8 — overly aggressive SSRF filter")
+	}
+}
+
 // ssrfSafeDialContext unit tests
 
 func TestSSRFSafeDialContext_BlocksPrivate(t *testing.T) {
@@ -228,103 +326,5 @@ func TestSSRFSafeDialContext_BlocksPrivate(t *testing.T) {
 		if !strings.Contains(err.Error(), "SSRF protection") {
 			t.Errorf("ssrfSafeDialContext(%q): error %q does not mention SSRF protection", addr, err)
 		}
-	}
-}
-
-func TestSSRFSafeDialContext_AllowsPublic(t *testing.T) {
-	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
-	dialFn := ssrfSafeDialContext(dialer)
-
-	// The connection will time out in CI; we only care the error is not an SSRF block.
-	_, err := dialFn(context.Background(), "tcp", "8.8.8.8:80")
-	if err != nil && strings.Contains(err.Error(), "SSRF protection") {
-		t.Errorf("ssrfSafeDialContext blocked public IP 8.8.8.8 — overly aggressive SSRF filter")
-	}
-}
-
-// Integration: Forward middleware SSRF protection
-
-// TestForward_SSRFDialer_BlocksPrivateAtDial verifies the runtime DialContext
-// guard catches private IPs even when AllowPrivate is false.
-func TestForward_SSRFDialer_BlocksPrivateAtDial(t *testing.T) {
-	cfg := &alaye.ForwardAuth{
-		Enabled: expect.Active,
-		URL:     "http://169.254.169.254/latest/meta-data/",
-		Timeout: expect.Duration(int64(time.Second)),
-	}
-	handler := Forward(resource.New(), cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code == http.StatusOK {
-		t.Error("SSRF: forward_auth reached the protected handler — metadata endpoint was not blocked")
-	}
-}
-
-// TestForward_SSRFDialer_AllowsPublic verifies a real (non-private) auth server
-// is reachable. We use newForwardAuthWithDialer with a plain dialer so the
-// httptest server's 127.0.0.1 address is not blocked by ssrfSafeDialContext —
-// in production the auth server would have a real public IP.
-func TestForward_SSRFDialer_AllowsPublic(t *testing.T) {
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer authServer.Close()
-
-	cfg := &alaye.ForwardAuth{
-		Enabled: expect.Active,
-		URL:     authServer.URL,
-		Timeout: expect.Duration(int64(time.Second)),
-	}
-
-	reached := false
-	// plainDialer bypasses the SSRF check so the httptest server is reachable.
-	handler := newForwardAuthWithDialer(resource.New(), cfg, plainDialer)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reached = true
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if !reached {
-		t.Errorf("Forward middleware blocked a legitimate auth server (status=%d)", w.Code)
-	}
-}
-
-// TestForward_SSRFDialer_PresentOnBothClientPaths confirms the safe dialer is
-// wired into both the TLS and non-TLS paths.
-func TestForward_SSRFDialer_PresentOnBothClientPaths(t *testing.T) {
-	for _, tlsEnabled := range []bool{false, true} {
-		name := "non-TLS"
-		if tlsEnabled {
-			name = "TLS"
-		}
-		t.Run(name, func(t *testing.T) {
-			enabled := expect.Inactive
-			if tlsEnabled {
-				enabled = expect.Active
-			}
-			cfg := &alaye.ForwardAuth{
-				Enabled: expect.Active,
-				URL:     "http://10.0.0.1/auth",
-				Timeout: expect.Duration(int64(time.Second)),
-				TLS:     alaye.ForwardTLS{Enabled: enabled},
-			}
-			handler := Forward(resource.New(), cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}))
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			if w.Code == http.StatusOK {
-				t.Errorf("[%s] SSRF: request reached handler via private IP 10.0.0.1", name)
-			}
-		})
 	}
 }

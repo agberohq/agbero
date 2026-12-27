@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+func cleanupEndpoint(path string) { _ = os.Remove(path) }
+
+func dialEndpoint(path string, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout("unix", path, timeout)
+}
+
 func endpointPath(dir, name string) string {
 	path := filepath.Join(dir, name+".sock")
 	if len(path) <= 100 {
@@ -22,9 +28,4 @@ func endpointPath(dir, name string) string {
 
 func listenEndpoint(path string) (net.Listener, error) { return net.Listen("unix", path) }
 
-func dialEndpoint(path string, timeout time.Duration) (net.Conn, error) {
-	return net.DialTimeout("unix", path, timeout)
-}
-
-func secureEndpoint(path string)  { _ = os.Chmod(path, 0600) }
-func cleanupEndpoint(path string) { _ = os.Remove(path) }
+func secureEndpoint(path string) { _ = os.Chmod(path, 0600) }

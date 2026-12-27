@@ -17,7 +17,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/olekukonko/errors"
+	"github.com/olekukonko/zero"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -32,23 +37,12 @@ import (
 	"github.com/agberohq/agbero/internal/operation"
 	"github.com/agberohq/agbero/internal/operation/api"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/olekukonko/zero"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"golang.org/x/crypto/bcrypt"
 )
 
 var (
-	dummyHash       []byte
 	challengeSecret = make([]byte, 32)
+	dummyHash       []byte
 )
-
-func init() {
-	p := security.NewPassword()
-	dummyHash = p.Dummy()
-	rand.Read(challengeSecret)
-}
 
 type adminClaims struct {
 	User  string `json:"user"`
@@ -56,86 +50,10 @@ type adminClaims struct {
 	jwt.RegisteredClaims
 }
 
-func (s *Server) startAdminServer() {
-	state := s.apiShared.State()
-	if state.Global.Admin.Enabled.NotActive() || state.Global.Admin.Address == "" {
-		return
-	}
-
-	r := chi.NewRouter()
-
-	s.setupAdminMiddleware(r, state.Global.Admin)
-	s.registerAdminRoutes(r, state.Global.Admin)
-
-	s.mu.Lock()
-	s.adminSrv = &http.Server{
-		Addr:         state.Global.Admin.Address,
-		Handler:      r,
-		ReadTimeout:  def.DefaultAdminReadTimeout,
-		WriteTimeout: def.DefaultAdminWriteTimeout,
-		IdleTimeout:  def.DefaultAdminIdleTimeout,
-	}
-	s.mu.Unlock()
-
-	if s.shutdown != nil {
-		s.shutdown.RegisterWithContext("AdminServer", func(ctx context.Context) error {
-			return s.adminSrv.Shutdown(ctx)
-		})
-	}
-
-	go func() {
-		s.logger.Fields("bind", state.Global.Admin.Address).Info("listener admin")
-		if err := s.adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.logger.Fields("err", err).Error("admin server failed")
-		}
-	}()
-}
-
-func (s *Server) startPprofServer() {
-	state := s.apiShared.State()
-	if state.Global.Admin.Pprof.Enabled.NotActive() || state.Global.Admin.Pprof.Bind == "" {
-		return
-	}
-	addr := state.Global.Admin.Pprof.Bind
-	if !strings.Contains(addr, ":") {
-		addr = ":" + addr
-	}
-
-	r := chi.NewRouter()
-	r.HandleFunc("/debug/pprof/", pprof.Index)
-	r.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	r.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	r.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	r.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	r.Handle("/debug/pprof/heap", pprof.Handler("heap"))
-	r.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
-	r.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
-	r.Handle("/debug/pprof/block", pprof.Handler("block"))
-	r.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
-	r.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
-
-	s.mu.Lock()
-	s.pprofSrv = &http.Server{
-		Addr:         addr,
-		Handler:      r,
-		ReadTimeout:  def.DefaultAdminReadTimeout,
-		WriteTimeout: def.DefaultAdminWriteTimeout,
-		IdleTimeout:  def.DefaultAdminIdleTimeout,
-	}
-	s.mu.Unlock()
-
-	if s.shutdown != nil {
-		s.shutdown.RegisterWithContext("PprofServer", func(ctx context.Context) error {
-			return s.pprofSrv.Shutdown(ctx)
-		})
-	}
-
-	go func() {
-		s.logger.Fields("bind", addr).Warn("pprof listener started — do not expose publicly")
-		if err := s.pprofSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.logger.Fields("err", err).Error("pprof server failed")
-		}
-	}()
+func init() {
+	p := security.NewPassword()
+	dummyHash = p.Dummy()
+	rand.Read(challengeSecret)
 }
 
 // adminIPManager builds the client-IP resolver used by the admin plane.
@@ -152,145 +70,6 @@ func (s *Server) adminIPManager() *zulu.IPManager {
 		trusted = state.Global.Security.Allow.Proxies
 	}
 	return zulu.NewIPManager(trusted)
-}
-
-func (s *Server) setupAdminMiddleware(r chi.Router, cfg alaye.Admin) {
-	r.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Security-Policy", def.AdminCSPHeader)
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-			next.ServeHTTP(w, r)
-		})
-	})
-
-	ipMgr := s.adminIPManager()
-	state := s.apiShared.State()
-	if adminRL := buildAdminRateLimiter(state.Global, ipMgr, s.sharedState); adminRL != nil {
-		r.Use(adminRL.Handler)
-	}
-
-	// The credential endpoints get a limiter unconditionally — independent of
-	// whether rate_limits is configured. Without it bcrypt is the only cost of a
-	// password guess, and the TOTP / keeper-passphrase challenge (which shares
-	// this endpoint) is a 6-digit space that can otherwise be walked online.
-	authRL := ratelimit.New(ratelimit.Config{
-		TTL:         time.Minute,
-		MaxEntries:  def.DefaultRateMaxEntries,
-		IPManager:   ipMgr,
-		SharedState: s.sharedState,
-		Logger:      s.logger,
-		Policy: func(req *http.Request) (string, ratelimit.RatePolicy, bool) {
-			switch path.Clean(req.URL.Path) {
-			case "/login", "/login/challenge":
-				return "admin_auth", ratelimit.RatePolicy{
-					Requests: def.AdminAuthRateRequests,
-					Window:   def.AdminAuthRateWindow,
-					Burst:    def.AdminAuthRateBurst,
-					KeySpec:  "ip",
-				}, true
-			}
-			return "", ratelimit.RatePolicy{}, false
-		},
-	})
-	r.Use(authRL.Handler)
-}
-
-func (s *Server) registerAdminRoutes(r chi.Router, cfg alaye.Admin) {
-	r.Get("/healthz", s.handleHealthz)
-	// /status stays public because the admin UI's login screen probes it to learn
-	// whether the keeper is locked. The response is reduced to {status, locked}
-	// for unauthenticated callers — keeper/telemetry/cluster details are only
-	// returned to a valid admin token (see handleStatus).
-	r.Get("/status", s.handleStatus)
-	r.Post("/login", s.handleLogin)
-	r.Post("/login/challenge", s.handleLoginChallenge)
-	r.Post("/logout", s.handleLogout)
-	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/x-icon")
-		w.Header().Set("Cache-Control", "public, max-age=31536000")
-		if len(operation.Favicon) == 0 {
-			http.NotFound(w, r)
-			return
-		}
-		http.ServeContent(w, r, "favicon.ico", zulu.ModTime, bytes.NewReader(operation.Favicon))
-	})
-
-	r.Group(func(r chi.Router) {
-		r.Use(s.buildAuthMiddleware(cfg))
-		r.Post("/refresh", s.handleRefresh)
-		r.Get("/uptime", uptime.Uptime(s.resource, s.hostManager, s.clusterManager, s.cookManager).ServeHTTP)
-		r.Handle("/metrics", promhttp.Handler())
-		r.Route("/config", func(r chi.Router) {
-			r.Get("/", s.handleConfigDump)
-			r.Get("/global", s.handleConfigGlobal)
-			r.Get("/hosts", s.handleConfigHosts)
-		})
-		r.Get("/logs", s.handleLogs)
-
-		api.AdminHandler(s.apiShared, r)
-
-		if cfg.Pprof.Enabled.Active() {
-			s.logger.Warn("pprof debugging enabled on admin interface")
-			r.HandleFunc("/debug/pprof/", pprof.Index)
-			r.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-			r.HandleFunc("/debug/pprof/profile", pprof.Profile)
-			r.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-			r.HandleFunc("/debug/pprof/trace", pprof.Trace)
-			r.Handle("/debug/pprof/heap", pprof.Handler("heap"))
-			r.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
-			r.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
-			r.Handle("/debug/pprof/block", pprof.Handler("block"))
-			r.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
-			r.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
-		}
-	})
-
-	if s.apiShared.PPK != nil {
-		r.Group(func(r chi.Router) {
-			var isRevoked func(string) bool
-			if s.apiShared.RevokeStore != nil {
-				isRevoked = s.apiShared.RevokeStore.IsRevoked
-			}
-			r.Use(auth.Internal(s.apiShared.PPK, s.logger, isRevoked))
-			api.AutoHandler(s.apiShared, r)
-		})
-	} else {
-		s.logger.Warn("auto api disabled: internal_auth_key not configured")
-	}
-
-	r.Mount("/", operation.Admin())
-}
-
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK"))
-}
-
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	state := s.apiShared.State()
-
-	// Minimal payload: the pre-login probe (admin UI login screen) only needs
-	// `locked`. Everything else is disclosed to authenticated callers only, so an
-	// anonymous visitor cannot enumerate cluster size or telemetry state.
-	status := map[string]any{
-		"status": "ok",
-		"locked": s.keeperStore == nil || s.keeperStore.IsLocked(),
-	}
-
-	if s.adminTokenValid(r) {
-		clusterMembers := 0
-		if s.clusterManager != nil {
-			clusterMembers = len(s.clusterManager.Members())
-		}
-		status["telemetry"] = state.Global.Admin.Telemetry.Enabled.Active()
-		status["cluster_members"] = clusterMembers
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(status)
 }
 
 // adminTokenValid reports whether r carries a valid, non-revoked, non-challenge
@@ -425,6 +204,106 @@ func (s *Server) buildAuthMiddleware(cfg alaye.Admin) func(http.Handler) http.Ha
 		}
 		return authHandler
 	}
+}
+
+func (s *Server) generateAdminToken(username, secret, scope string, ttl time.Duration) (string, time.Time, error) {
+	jtiBytes := make([]byte, 16)
+	if _, err := rand.Read(jtiBytes); err != nil {
+		return "", time.Time{}, err
+	}
+	jti := hex.EncodeToString(jtiBytes)
+
+	now := time.Now()
+	expirationTime := now.Add(ttl)
+
+	issuer := def.AdminTokenIssuer
+	if scope == "challenge" {
+		issuer = def.ChallengeTokenIssuer
+	}
+
+	claims := &adminClaims{
+		User:  username,
+		Scope: scope,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
+			Issuer:    issuer,
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(secret))
+	return tokenString, expirationTime, err
+}
+
+func (s *Server) getAdminJWTSecret(username string) (string, error) {
+	if s.keeperStore == nil || s.keeperStore.IsLocked() {
+		return "", errors.New("keeper is locked or unavailable")
+	}
+	key := expect.Vault().AdminJWT(username)
+	secretBytes, err := s.keeperStore.Get(key)
+	if err != nil {
+
+		return "", fmt.Errorf("JWT secret not found or inaccessible for user %s: %w", username, err)
+	}
+	return string(secretBytes), nil
+}
+
+func (s *Server) handleConfigDump(w http.ResponseWriter, r *http.Request) {
+	format := detectFormat(r)
+	hosts, _ := s.hostManager.LoadCanonicalByDomain()
+
+	if format == "hcl" {
+		w.Header().Set("Content-Type", "application/hcl")
+		http.Error(w, "HCL format for full config not yet implemented", http.StatusNotImplemented)
+		return
+	}
+
+	state := s.apiShared.State()
+	resp := struct {
+		Global  any `json:"global"`
+		Hosts   any `json:"hosts"`
+		Cluster any `json:"cluster,omitempty"`
+	}{
+		Global: sanitizeGlobalConfig(state.Global),
+		Hosts:  sanitizeHostConfigs(hosts),
+	}
+	if s.clusterManager != nil {
+		resp.Cluster = map[string]any{
+			"members": s.clusterManager.Members(),
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleConfigGlobal(w http.ResponseWriter, r *http.Request) {
+	format := detectFormat(r)
+	if format == "hcl" {
+		w.Header().Set("Content-Type", "application/hcl")
+		http.Error(w, "HCL format not yet implemented", http.StatusNotImplemented)
+		return
+	}
+	state := s.apiShared.State()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(sanitizeGlobalConfig(state.Global))
+}
+
+func (s *Server) handleConfigHosts(w http.ResponseWriter, r *http.Request) {
+	format := detectFormat(r)
+	hosts, _ := s.hostManager.LoadCanonicalByDomain()
+	if format == "hcl" {
+		http.Error(w, "HCL format for hosts list not supported", http.StatusNotAcceptable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(sanitizeHostConfigs(hosts))
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("OK"))
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -632,45 +511,6 @@ func (s *Server) handleLoginChallenge(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	claims, ok := auth.GetClaims(r)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	user, _ := claims["user"].(string)
-	if user == "" {
-		http.Error(w, "Invalid user claim", http.StatusUnauthorized)
-		return
-	}
-
-	jwtSecret, err := s.getAdminJWTSecret(user)
-	if err != nil {
-		s.logger.Error("Failed to get admin JWT secret from keeper", "err", err, "user", user)
-		http.Error(w, "JWT secret not configured or inaccessible", http.StatusForbidden)
-		return
-	}
-
-	tokenString, expirationTime, err := s.generateAdminToken(user, jwtSecret, "full", def.AdminTokenTTL)
-	if err != nil {
-		s.logger.Error("Failed to sign admin token", "err", err)
-		http.Error(w, "Internal Signing Error", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"token":   tokenString,
-		"expires": expirationTime.Format(time.RFC3339),
-	})
-}
-
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -740,35 +580,293 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) generateAdminToken(username, secret, scope string, ttl time.Duration) (string, time.Time, error) {
-	jtiBytes := make([]byte, 16)
-	if _, err := rand.Read(jtiBytes); err != nil {
-		return "", time.Time{}, err
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	var logPath string
+	state := s.apiShared.State()
+	if state.Global.Logging.File.Enabled.Active() {
+		logPath = state.Global.Logging.File.Path
 	}
-	jti := hex.EncodeToString(jtiBytes)
+	if logPath == "" {
+		http.Error(w, "File logging disabled", http.StatusNotImplemented)
+		return
+	}
+	limit := def.DefaultAdminLogLimit
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
+			limit = parsed
+			if limit > def.DefaultAdminLogMaxLimit {
+				limit = def.DefaultAdminLogMaxLimit
+			}
+		}
+	}
+	lines, err := readLastLogLines(logPath, limit)
+	if err != nil {
+		http.Error(w, "Error reading logs: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
 
-	now := time.Now()
-	expirationTime := now.Add(ttl)
-
-	issuer := def.AdminTokenIssuer
-	if scope == "challenge" {
-		issuer = def.ChallengeTokenIssuer
+func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
 	}
 
-	claims := &adminClaims{
-		User:  username,
-		Scope: scope,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        jti,
-			ExpiresAt: jwt.NewNumericDate(expirationTime),
-			IssuedAt:  jwt.NewNumericDate(now),
-			NotBefore: jwt.NewNumericDate(now),
-			Issuer:    issuer,
+	claims, ok := auth.GetClaims(r)
+	if !ok {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	user, _ := claims["user"].(string)
+	if user == "" {
+		http.Error(w, "Invalid user claim", http.StatusUnauthorized)
+		return
+	}
+
+	jwtSecret, err := s.getAdminJWTSecret(user)
+	if err != nil {
+		s.logger.Error("Failed to get admin JWT secret from keeper", "err", err, "user", user)
+		http.Error(w, "JWT secret not configured or inaccessible", http.StatusForbidden)
+		return
+	}
+
+	tokenString, expirationTime, err := s.generateAdminToken(user, jwtSecret, "full", def.AdminTokenTTL)
+	if err != nil {
+		s.logger.Error("Failed to sign admin token", "err", err)
+		http.Error(w, "Internal Signing Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"token":   tokenString,
+		"expires": expirationTime.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	state := s.apiShared.State()
+
+	// Minimal payload: the pre-login probe (admin UI login screen) only needs
+	// `locked`. Everything else is disclosed to authenticated callers only, so an
+	// anonymous visitor cannot enumerate cluster size or telemetry state.
+	status := map[string]any{
+		"status": "ok",
+		"locked": s.keeperStore == nil || s.keeperStore.IsLocked(),
+	}
+
+	if s.adminTokenValid(r) {
+		clusterMembers := 0
+		if s.clusterManager != nil {
+			clusterMembers = len(s.clusterManager.Members())
+		}
+		status["telemetry"] = state.Global.Admin.Telemetry.Enabled.Active()
+		status["cluster_members"] = clusterMembers
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(status)
+}
+
+func (s *Server) registerAdminRoutes(r chi.Router, cfg alaye.Admin) {
+	r.Get("/healthz", s.handleHealthz)
+	// /status stays public because the admin UI's login screen probes it to learn
+	// whether the keeper is locked. The response is reduced to {status, locked}
+	// for unauthenticated callers — keeper/telemetry/cluster details are only
+	// returned to a valid admin token (see handleStatus).
+	r.Get("/status", s.handleStatus)
+	r.Post("/login", s.handleLogin)
+	r.Post("/login/challenge", s.handleLoginChallenge)
+	r.Post("/logout", s.handleLogout)
+	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=31536000")
+		if len(operation.Favicon) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "favicon.ico", zulu.ModTime, bytes.NewReader(operation.Favicon))
+	})
+
+	r.Group(func(r chi.Router) {
+		r.Use(s.buildAuthMiddleware(cfg))
+		r.Post("/refresh", s.handleRefresh)
+		r.Get("/uptime", uptime.Uptime(s.resource, s.hostManager, s.clusterManager, s.cookManager).ServeHTTP)
+		r.Handle("/metrics", promhttp.Handler())
+		r.Route("/config", func(r chi.Router) {
+			r.Get("/", s.handleConfigDump)
+			r.Get("/global", s.handleConfigGlobal)
+			r.Get("/hosts", s.handleConfigHosts)
+		})
+		r.Get("/logs", s.handleLogs)
+
+		api.AdminHandler(s.apiShared, r)
+
+		if cfg.Pprof.Enabled.Active() {
+			s.logger.Warn("pprof debugging enabled on admin interface")
+			r.HandleFunc("/debug/pprof/", pprof.Index)
+			r.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+			r.HandleFunc("/debug/pprof/profile", pprof.Profile)
+			r.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+			r.HandleFunc("/debug/pprof/trace", pprof.Trace)
+			r.Handle("/debug/pprof/heap", pprof.Handler("heap"))
+			r.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+			r.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
+			r.Handle("/debug/pprof/block", pprof.Handler("block"))
+			r.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
+			r.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
+		}
+	})
+
+	if s.apiShared.PPK != nil {
+		r.Group(func(r chi.Router) {
+			var isRevoked func(string) bool
+			if s.apiShared.RevokeStore != nil {
+				isRevoked = s.apiShared.RevokeStore.IsRevoked
+			}
+			r.Use(auth.Internal(s.apiShared.PPK, s.logger, isRevoked))
+			api.AutoHandler(s.apiShared, r)
+		})
+	} else {
+		s.logger.Warn("auto api disabled: internal_auth_key not configured")
+	}
+
+	r.Mount("/", operation.Admin())
+}
+
+func (s *Server) setupAdminMiddleware(r chi.Router, cfg alaye.Admin) {
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Security-Policy", def.AdminCSPHeader)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	ipMgr := s.adminIPManager()
+	state := s.apiShared.State()
+	if adminRL := buildAdminRateLimiter(state.Global, ipMgr, s.sharedState); adminRL != nil {
+		r.Use(adminRL.Handler)
+	}
+
+	// The credential endpoints get a limiter unconditionally — independent of
+	// whether rate_limits is configured. Without it bcrypt is the only cost of a
+	// password guess, and the TOTP / keeper-passphrase challenge (which shares
+	// this endpoint) is a 6-digit space that can otherwise be walked online.
+	authRL := ratelimit.New(ratelimit.Config{
+		TTL:         time.Minute,
+		MaxEntries:  def.DefaultRateMaxEntries,
+		IPManager:   ipMgr,
+		SharedState: s.sharedState,
+		Logger:      s.logger,
+		Policy: func(req *http.Request) (string, ratelimit.RatePolicy, bool) {
+			switch path.Clean(req.URL.Path) {
+			case "/login", "/login/challenge":
+				return "admin_auth", ratelimit.RatePolicy{
+					Requests: def.AdminAuthRateRequests,
+					Window:   def.AdminAuthRateWindow,
+					Burst:    def.AdminAuthRateBurst,
+					KeySpec:  "ip",
+				}, true
+			}
+			return "", ratelimit.RatePolicy{}, false
 		},
+	})
+	r.Use(authRL.Handler)
+}
+
+func (s *Server) startAdminServer() {
+	state := s.apiShared.State()
+	if state.Global.Admin.Enabled.NotActive() || state.Global.Admin.Address == "" {
+		return
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(secret))
-	return tokenString, expirationTime, err
+
+	r := chi.NewRouter()
+
+	s.setupAdminMiddleware(r, state.Global.Admin)
+	s.registerAdminRoutes(r, state.Global.Admin)
+
+	s.mu.Lock()
+	s.adminSrv = &http.Server{
+		Addr:         state.Global.Admin.Address,
+		Handler:      r,
+		ReadTimeout:  def.DefaultAdminReadTimeout,
+		WriteTimeout: def.DefaultAdminWriteTimeout,
+		IdleTimeout:  def.DefaultAdminIdleTimeout,
+	}
+	s.mu.Unlock()
+
+	if s.shutdown != nil {
+		s.shutdown.RegisterWithContext("AdminServer", func(ctx context.Context) error {
+			return s.adminSrv.Shutdown(ctx)
+		})
+	}
+
+	go func() {
+		s.logger.Fields("bind", state.Global.Admin.Address).Info("listener admin")
+		if err := s.adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Fields("err", err).Error("admin server failed")
+		}
+	}()
+}
+
+func (s *Server) startPprofServer() {
+	state := s.apiShared.State()
+	if state.Global.Admin.Pprof.Enabled.NotActive() || state.Global.Admin.Pprof.Bind == "" {
+		return
+	}
+	addr := state.Global.Admin.Pprof.Bind
+	if !strings.Contains(addr, ":") {
+		addr = ":" + addr
+	}
+
+	r := chi.NewRouter()
+	r.HandleFunc("/debug/pprof/", pprof.Index)
+	r.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	r.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	r.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	r.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	r.Handle("/debug/pprof/heap", pprof.Handler("heap"))
+	r.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+	r.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
+	r.Handle("/debug/pprof/block", pprof.Handler("block"))
+	r.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
+	r.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
+
+	s.mu.Lock()
+	s.pprofSrv = &http.Server{
+		Addr:         addr,
+		Handler:      r,
+		ReadTimeout:  def.DefaultAdminReadTimeout,
+		WriteTimeout: def.DefaultAdminWriteTimeout,
+		IdleTimeout:  def.DefaultAdminIdleTimeout,
+	}
+	s.mu.Unlock()
+
+	if s.shutdown != nil {
+		s.shutdown.RegisterWithContext("PprofServer", func(ctx context.Context) error {
+			return s.pprofSrv.Shutdown(ctx)
+		})
+	}
+
+	go func() {
+		s.logger.Fields("bind", addr).Warn("pprof listener started — do not expose publicly")
+		if err := s.pprofSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Fields("err", err).Error("pprof server failed")
+		}
+	}()
 }
 
 func (s *Server) verifyAdminUser(username, password string) bool {
@@ -814,104 +912,6 @@ func (s *Server) verifyCredentials(users []string, username, password string) bo
 
 	err := bcrypt.CompareHashAndPassword(foundHash, []byte(password))
 	return subtle.ConstantTimeEq(int32(found), 1) == 1 && err == nil
-}
-
-func (s *Server) handleConfigDump(w http.ResponseWriter, r *http.Request) {
-	format := detectFormat(r)
-	hosts, _ := s.hostManager.LoadCanonicalByDomain()
-
-	if format == "hcl" {
-		w.Header().Set("Content-Type", "application/hcl")
-		http.Error(w, "HCL format for full config not yet implemented", http.StatusNotImplemented)
-		return
-	}
-
-	state := s.apiShared.State()
-	resp := struct {
-		Global  any `json:"global"`
-		Hosts   any `json:"hosts"`
-		Cluster any `json:"cluster,omitempty"`
-	}{
-		Global: sanitizeGlobalConfig(state.Global),
-		Hosts:  sanitizeHostConfigs(hosts),
-	}
-	if s.clusterManager != nil {
-		resp.Cluster = map[string]any{
-			"members": s.clusterManager.Members(),
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
-}
-
-func (s *Server) handleConfigGlobal(w http.ResponseWriter, r *http.Request) {
-	format := detectFormat(r)
-	if format == "hcl" {
-		w.Header().Set("Content-Type", "application/hcl")
-		http.Error(w, "HCL format not yet implemented", http.StatusNotImplemented)
-		return
-	}
-	state := s.apiShared.State()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(sanitizeGlobalConfig(state.Global))
-}
-
-func (s *Server) handleConfigHosts(w http.ResponseWriter, r *http.Request) {
-	format := detectFormat(r)
-	hosts, _ := s.hostManager.LoadCanonicalByDomain()
-	if format == "hcl" {
-		http.Error(w, "HCL format for hosts list not supported", http.StatusNotAcceptable)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(sanitizeHostConfigs(hosts))
-}
-
-func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
-	var logPath string
-	state := s.apiShared.State()
-	if state.Global.Logging.File.Enabled.Active() {
-		logPath = state.Global.Logging.File.Path
-	}
-	if logPath == "" {
-		http.Error(w, "File logging disabled", http.StatusNotImplemented)
-		return
-	}
-	limit := def.DefaultAdminLogLimit
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
-			limit = parsed
-			if limit > def.DefaultAdminLogMaxLimit {
-				limit = def.DefaultAdminLogMaxLimit
-			}
-		}
-	}
-	lines, err := readLastLogLines(logPath, limit)
-	if err != nil {
-		http.Error(w, "Error reading logs: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	out := make([]string, 0, len(lines))
-	for _, l := range lines {
-		if l != "" {
-			out = append(out, l)
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(out)
-}
-
-func (s *Server) getAdminJWTSecret(username string) (string, error) {
-	if s.keeperStore == nil || s.keeperStore.IsLocked() {
-		return "", errors.New("keeper is locked or unavailable")
-	}
-	key := expect.Vault().AdminJWT(username)
-	secretBytes, err := s.keeperStore.Get(key)
-	if err != nil {
-
-		return "", fmt.Errorf("JWT secret not found or inaccessible for user %s: %w", username, err)
-	}
-	return string(secretBytes), nil
 }
 
 func addJitter(maxDelay time.Duration) {

@@ -8,17 +8,17 @@ import (
 )
 
 const (
-	scoreMax          = 100
-	scoreMin          = 0
-	scoreTrendUp      = 1
-	scoreTrendDown    = -1
-	scoreTrendFlat    = 0
-	scoreSignificant  = 5
-	latencyPerfect    = 100
 	latencyBaseFactor = 30
-	latencyMidFactor  = 70
 	latencyExpBase    = 40
 	latencyExpDiv     = 2000
+	latencyMidFactor  = 70
+	latencyPerfect    = 100
+	scoreMax          = 100
+	scoreMin          = 0
+	scoreSignificant  = 5
+	scoreTrendDown    = -1
+	scoreTrendFlat    = 0
+	scoreTrendUp      = 1
 )
 
 type Record struct {
@@ -105,10 +105,112 @@ func NewScore(thresholds Thresholds, weights Weights, latThresholds Latency, onC
 	return s
 }
 
-// Value fetches the numeric index evaluating overall backend health
-// Accessible instantaneously without mutex intervention
-func (s *Score) Value() int32 {
-	return s.value.Load()
+// ConsecutiveFailures tracks consecutive diagnostic interruptions sequentially
+// Empowers early abort mechanisms recognizing repeated outages
+func (s *Score) ConsecutiveFailures() int64 {
+	return s.consecFails.Load()
+}
+
+// ForceHealthy dictates immediate system revival skipping graded ascensions
+// Simplifies node restorations rapidly bridging artificial blockades
+func (s *Score) ForceHealthy() {
+	s.ForceState(StateHealthy)
+}
+
+// ForceState overrides standard scoring bands forcing strict diagnostic evaluations
+// Transmits notification callbacks informing external systems instantaneously
+func (s *Score) ForceState(newState State) {
+	oldState := State(s.state.Swap(int32(newState)))
+	if oldState != newState && s.onStateChange != nil {
+		s.onStateChange(oldState, newState, s.value.Load())
+	}
+	s.updateSnapshot()
+}
+
+// IsRapidDeterioration alerts subsystems regarding abrupt performance dropoffs
+// Facilitates accelerated routing evacuations dodging cascading downtime
+func (s *Score) IsRapidDeterioration() bool {
+	lastUpdate := s.LastUpdate()
+	if time.Since(lastUpdate) > 5*time.Second {
+		return false
+	}
+
+	return s.trend.Load() == scoreTrendDown && s.value.Load() < 50
+}
+
+// LastFailure notes the most recent outage connection loss
+// Defines periods of instability internally
+func (s *Score) LastFailure() time.Time {
+	ts := s.lastFailure.Load()
+	if ts == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ts)
+}
+
+// LastSuccess extracts the prior successful reachability timestamp
+// Utilized calculating total accrued downtime sequences safely
+func (s *Score) LastSuccess() time.Time {
+	ts := s.lastSuccess.Load()
+	if ts == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ts)
+}
+
+// LastUpdate records the chronologic moment when data was last synthesized
+// Yields the most recent health check execution time safely
+func (s *Score) LastUpdate() time.Time {
+	if v := s.lastUpdate.Load(); v != nil {
+		return v.(time.Time)
+	}
+	return time.Time{}
+}
+
+// PassiveErrorRate generates failure ratios tracking mid-interval instability
+// Resets periodically mitigating long term metric staleness issues
+func (s *Score) PassiveErrorRate() float64 {
+	const passiveWindowNs = int64(60 * time.Second)
+
+	now := time.Now().UnixNano()
+	last := s.lastPassiveReset.Load()
+	if now-last > passiveWindowNs {
+		if s.lastPassiveReset.CompareAndSwap(last, now) {
+			s.passiveErrors.Store(0)
+			s.passiveRequests.Store(0)
+			return 0
+		}
+	}
+
+	reqs := s.passiveRequests.Load()
+	if reqs == 0 {
+		return 0
+	}
+	return float64(s.passiveErrors.Load()) / float64(reqs)
+}
+
+// RecordPassiveRequest tracks internal data for responses between active polls
+// Supplies accurate network viability independent of artificial diagnostics
+func (s *Score) RecordPassiveRequest(success bool) {
+	s.passiveRequests.Add(1)
+	if !success {
+		s.passiveErrors.Add(1)
+	}
+}
+
+// SetConnHealth allows auxiliary systems to manipulate connection ratings directly
+// Enforces bounds preserving functional thresholds implicitly
+func (s *Score) SetConnHealth(health int32) {
+	s.connHealth.Store(clamp(health, scoreMin, scoreMax))
+}
+
+// Snapshot acquires a frozen state block combining all immediate metrics
+// Eliminates race conditions parsing diverse atomic characteristics simultaneously
+func (s *Score) Snapshot() scoreSnapshot {
+	if v := s.snapshot.Load(); v != nil {
+		return v.(scoreSnapshot)
+	}
+	return scoreSnapshot{}
 }
 
 // State returns the enumerated tier determining backend survivability
@@ -127,50 +229,6 @@ func (s *Score) Status() Status {
 // Retains positive, negative, or flat momentum indicators
 func (s *Score) Trend() int32 {
 	return s.trend.Load()
-}
-
-// LastUpdate records the chronologic moment when data was last synthesized
-// Yields the most recent health check execution time safely
-func (s *Score) LastUpdate() time.Time {
-	if v := s.lastUpdate.Load(); v != nil {
-		return v.(time.Time)
-	}
-	return time.Time{}
-}
-
-// ConsecutiveFailures tracks consecutive diagnostic interruptions sequentially
-// Empowers early abort mechanisms recognizing repeated outages
-func (s *Score) ConsecutiveFailures() int64 {
-	return s.consecFails.Load()
-}
-
-// LastSuccess extracts the prior successful reachability timestamp
-// Utilized calculating total accrued downtime sequences safely
-func (s *Score) LastSuccess() time.Time {
-	ts := s.lastSuccess.Load()
-	if ts == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ts)
-}
-
-// LastFailure notes the most recent outage connection loss
-// Defines periods of instability internally
-func (s *Score) LastFailure() time.Time {
-	ts := s.lastFailure.Load()
-	if ts == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ts)
-}
-
-// Snapshot acquires a frozen state block combining all immediate metrics
-// Eliminates race conditions parsing diverse atomic characteristics simultaneously
-func (s *Score) Snapshot() scoreSnapshot {
-	if v := s.snapshot.Load(); v != nil {
-		return v.(scoreSnapshot)
-	}
-	return scoreSnapshot{}
 }
 
 // Update digests a new measurement modifying systemic trajectories appropriately
@@ -235,15 +293,36 @@ func (s *Score) Update(r Record) {
 	s.updateSnapshot()
 }
 
-// updateSnapshot rewrites the structural grouping exposing safe telemetry values
-// Guards memory against fragmented retrieval queries
-func (s *Score) updateSnapshot() {
-	s.snapshot.Store(scoreSnapshot{
-		value:      s.value.Load(),
-		state:      s.State(),
-		trend:      s.trend.Load(),
-		lastUpdate: s.LastUpdate(),
-	})
+// Value fetches the numeric index evaluating overall backend health
+// Accessible instantaneously without mutex intervention
+func (s *Score) Value() int32 {
+	return s.value.Load()
+}
+
+// calculateLatencyScore creates performance bands matching request intervals
+// Punishes high responses exponentially avoiding hardline cutoffs abruptly
+func (s *Score) calculateLatencyScore(latency time.Duration) int32 {
+	if latency <= 0 {
+		return latencyPerfect
+	}
+
+	baseline := float64(s.latencyThresholds.BaselineMs)
+	degraded := baseline * s.latencyThresholds.DegradedFactor
+	unhealthy := float64(s.latencyThresholds.UnhealthyMs)
+	ms := float64(latency.Milliseconds())
+
+	switch {
+	case ms <= baseline:
+		return latencyPerfect
+	case ms <= degraded:
+		ratio := (ms - baseline) / (degraded - baseline)
+		return int32(latencyPerfect - ratio*latencyBaseFactor)
+	case ms <= unhealthy:
+		ratio := (ms - degraded) / (unhealthy - degraded)
+		return int32(latencyMidFactor - ratio*latencyBaseFactor)
+	default:
+		return int32(latencyExpBase * math.Exp(-(ms-unhealthy)/latencyExpDiv))
+	}
 }
 
 // calculateState defines transition thresholds based on configured boundaries
@@ -307,32 +386,6 @@ func (s *Score) calculateState(currentState State, score int32) State {
 	return StateDead
 }
 
-// calculateLatencyScore creates performance bands matching request intervals
-// Punishes high responses exponentially avoiding hardline cutoffs abruptly
-func (s *Score) calculateLatencyScore(latency time.Duration) int32 {
-	if latency <= 0 {
-		return latencyPerfect
-	}
-
-	baseline := float64(s.latencyThresholds.BaselineMs)
-	degraded := baseline * s.latencyThresholds.DegradedFactor
-	unhealthy := float64(s.latencyThresholds.UnhealthyMs)
-	ms := float64(latency.Milliseconds())
-
-	switch {
-	case ms <= baseline:
-		return latencyPerfect
-	case ms <= degraded:
-		ratio := (ms - baseline) / (degraded - baseline)
-		return int32(latencyPerfect - ratio*latencyBaseFactor)
-	case ms <= unhealthy:
-		ratio := (ms - degraded) / (unhealthy - degraded)
-		return int32(latencyMidFactor - ratio*latencyBaseFactor)
-	default:
-		return int32(latencyExpBase * math.Exp(-(ms-unhealthy)/latencyExpDiv))
-	}
-}
-
 // calculateSuccessScore provides baseline numbers for availability boolean states
 // Translates simple pass or fail conditions into weighted metric allocations
 func (s *Score) calculateSuccessScore(success bool) int32 {
@@ -342,68 +395,15 @@ func (s *Score) calculateSuccessScore(success bool) int32 {
 	return scoreMin
 }
 
-// RecordPassiveRequest tracks internal data for responses between active polls
-// Supplies accurate network viability independent of artificial diagnostics
-func (s *Score) RecordPassiveRequest(success bool) {
-	s.passiveRequests.Add(1)
-	if !success {
-		s.passiveErrors.Add(1)
-	}
-}
-
-// PassiveErrorRate generates failure ratios tracking mid-interval instability
-// Resets periodically mitigating long term metric staleness issues
-func (s *Score) PassiveErrorRate() float64 {
-	const passiveWindowNs = int64(60 * time.Second)
-
-	now := time.Now().UnixNano()
-	last := s.lastPassiveReset.Load()
-	if now-last > passiveWindowNs {
-		if s.lastPassiveReset.CompareAndSwap(last, now) {
-			s.passiveErrors.Store(0)
-			s.passiveRequests.Store(0)
-			return 0
-		}
-	}
-
-	reqs := s.passiveRequests.Load()
-	if reqs == 0 {
-		return 0
-	}
-	return float64(s.passiveErrors.Load()) / float64(reqs)
-}
-
-// SetConnHealth allows auxiliary systems to manipulate connection ratings directly
-// Enforces bounds preserving functional thresholds implicitly
-func (s *Score) SetConnHealth(health int32) {
-	s.connHealth.Store(clamp(health, scoreMin, scoreMax))
-}
-
-// IsRapidDeterioration alerts subsystems regarding abrupt performance dropoffs
-// Facilitates accelerated routing evacuations dodging cascading downtime
-func (s *Score) IsRapidDeterioration() bool {
-	lastUpdate := s.LastUpdate()
-	if time.Since(lastUpdate) > 5*time.Second {
-		return false
-	}
-
-	return s.trend.Load() == scoreTrendDown && s.value.Load() < 50
-}
-
-// ForceState overrides standard scoring bands forcing strict diagnostic evaluations
-// Transmits notification callbacks informing external systems instantaneously
-func (s *Score) ForceState(newState State) {
-	oldState := State(s.state.Swap(int32(newState)))
-	if oldState != newState && s.onStateChange != nil {
-		s.onStateChange(oldState, newState, s.value.Load())
-	}
-	s.updateSnapshot()
-}
-
-// ForceHealthy dictates immediate system revival skipping graded ascensions
-// Simplifies node restorations rapidly bridging artificial blockades
-func (s *Score) ForceHealthy() {
-	s.ForceState(StateHealthy)
+// updateSnapshot rewrites the structural grouping exposing safe telemetry values
+// Guards memory against fragmented retrieval queries
+func (s *Score) updateSnapshot() {
+	s.snapshot.Store(scoreSnapshot{
+		value:      s.value.Load(),
+		state:      s.State(),
+		trend:      s.trend.Load(),
+		lastUpdate: s.LastUpdate(),
+	})
 }
 
 // clamp restricts a value to be within the specified lower and upper bounds

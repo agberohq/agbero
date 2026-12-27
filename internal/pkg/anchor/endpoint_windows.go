@@ -12,6 +12,12 @@ import (
 	"github.com/Microsoft/go-winio"
 )
 
+func cleanupEndpoint(string) {}
+
+func dialEndpoint(path string, timeout time.Duration) (net.Conn, error) {
+	return winio.DialPipe(path, &timeout)
+}
+
 func endpointPath(dir, name string) string {
 	sum := sha256.Sum256([]byte(filepath.Clean(dir) + "/" + name))
 	return fmt.Sprintf(`\\.\pipe\agbero-anchor-%x`, sum[:8])
@@ -24,9 +30,4 @@ func listenEndpoint(path string) (net.Listener, error) {
 	})
 }
 
-func dialEndpoint(path string, timeout time.Duration) (net.Conn, error) {
-	return winio.DialPipe(path, &timeout)
-}
-
-func secureEndpoint(string)  {}
-func cleanupEndpoint(string) {}
+func secureEndpoint(string) {}

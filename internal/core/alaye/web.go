@@ -4,9 +4,10 @@ import (
 	"path"
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type Web struct {
@@ -30,45 +31,20 @@ type Web struct {
 	Mounts   []WebMount `hcl:"mount,block"             json:"mounts,omitempty"`
 }
 
-// WebMount serves a path prefix from its own root or Git deployment. Mounts are
-// matched longest-prefix-first and the matched prefix is stripped before the
-// request is resolved against the mount root.
-type WebMount struct {
-	Path string  `hcl:"path,label" json:"path"`
-	Root WebRoot `hcl:"root,attr" json:"root,omitempty"`
-	Git  Git     `hcl:"git,block,omitempty" json:"git,omitempty"`
+func (w Web) IsZero() bool {
+	return w.Enabled.IsZero() &&
+		!w.Root.IsSet() &&
+		len(w.Index) == 0 &&
+		w.Listing.IsZero() &&
+		w.SPA.IsZero() &&
+		w.NoCache.IsZero() &&
+		w.CacheControl == "" &&
+		w.PHP.IsZero() &&
+		w.Git.IsZero() &&
+		w.Markdown.IsZero() &&
+		w.Nonce.IsZero() &&
+		len(w.Mounts) == 0
 }
-
-func (m *WebMount) Validate() error {
-	m.Path = strings.TrimSpace(m.Path)
-	if m.Path == "" {
-		return errors.New("web mount: path is required")
-	}
-	if !strings.HasPrefix(m.Path, "/") {
-		return errors.Newf("web mount %q: path must start with '/'", m.Path)
-	}
-	if strings.ContainsAny(m.Path, "*?{}#\\ \t\r\n") {
-		return errors.Newf("web mount %q: path contains unsupported characters", m.Path)
-	}
-	for _, part := range strings.Split(m.Path, "/") {
-		if part == ".." {
-			return errors.Newf("web mount %q: path must not contain '..'", m.Path)
-		}
-	}
-	m.Path = path.Clean(m.Path)
-	if m.Path == "/" {
-		return errors.New("web mount: path must not be '/' (use the web root for the primary mount)")
-	}
-	if err := m.Git.Validate(); err != nil {
-		return errors.Newf("web mount %q: git: %w", m.Path, err)
-	}
-	if m.Git.Enabled.NotActive() && !m.Root.IsSet() {
-		return errors.Newf("web mount %q: root or an enabled git block is required", m.Path)
-	}
-	return nil
-}
-
-func (m WebMount) IsZero() bool { return m.Path == "" && !m.Root.IsSet() && m.Git.IsZero() }
 
 func (w *Web) Validate() error {
 	if w.Enabled.NotActive() {
@@ -115,19 +91,44 @@ func (w *Web) Validate() error {
 	return nil
 }
 
-func (w Web) IsZero() bool {
-	return w.Enabled.IsZero() &&
-		!w.Root.IsSet() &&
-		len(w.Index) == 0 &&
-		w.Listing.IsZero() &&
-		w.SPA.IsZero() &&
-		w.NoCache.IsZero() &&
-		w.CacheControl == "" &&
-		w.PHP.IsZero() &&
-		w.Git.IsZero() &&
-		w.Markdown.IsZero() &&
-		w.Nonce.IsZero() &&
-		len(w.Mounts) == 0
+// WebMount serves a path prefix from its own root or Git deployment. Mounts are
+// matched longest-prefix-first and the matched prefix is stripped before the
+// request is resolved against the mount root.
+type WebMount struct {
+	Path string  `hcl:"path,label" json:"path"`
+	Root WebRoot `hcl:"root,attr" json:"root,omitempty"`
+	Git  Git     `hcl:"git,block,omitempty" json:"git,omitempty"`
+}
+
+func (m WebMount) IsZero() bool { return m.Path == "" && !m.Root.IsSet() && m.Git.IsZero() }
+
+func (m *WebMount) Validate() error {
+	m.Path = strings.TrimSpace(m.Path)
+	if m.Path == "" {
+		return errors.New("web mount: path is required")
+	}
+	if !strings.HasPrefix(m.Path, "/") {
+		return errors.Newf("web mount %q: path must start with '/'", m.Path)
+	}
+	if strings.ContainsAny(m.Path, "*?{}#\\ \t\r\n") {
+		return errors.Newf("web mount %q: path contains unsupported characters", m.Path)
+	}
+	for _, part := range strings.Split(m.Path, "/") {
+		if part == ".." {
+			return errors.Newf("web mount %q: path must not contain '..'", m.Path)
+		}
+	}
+	m.Path = path.Clean(m.Path)
+	if m.Path == "/" {
+		return errors.New("web mount: path must not be '/' (use the web root for the primary mount)")
+	}
+	if err := m.Git.Validate(); err != nil {
+		return errors.Newf("web mount %q: git: %w", m.Path, err)
+	}
+	if m.Git.Enabled.NotActive() && !m.Root.IsSet() {
+		return errors.Newf("web mount %q: root or an enabled git block is required", m.Path)
+	}
+	return nil
 }
 
 // WebNonce configures single-use nonce injection for replay authentication.

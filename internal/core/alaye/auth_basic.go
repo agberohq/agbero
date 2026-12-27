@@ -3,15 +3,20 @@ package alaye
 import (
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type BasicAuth struct {
 	Enabled expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	Users   []string      `hcl:"users,attr" json:"users"`
 	Realm   string        `hcl:"realm,attr" json:"realm"`
+}
+
+func (b BasicAuth) IsZero() bool {
+	return b.Enabled.IsZero() && len(b.Users) == 0 && b.Realm == ""
 }
 
 // Validate checks that users are present and formatted as username:password pairs.
@@ -36,8 +41,4 @@ func (b *BasicAuth) Validate() error {
 	}
 
 	return nil
-}
-
-func (b BasicAuth) IsZero() bool {
-	return b.Enabled.IsZero() && len(b.Users) == 0 && b.Realm == ""
 }

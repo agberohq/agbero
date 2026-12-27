@@ -11,27 +11,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
-func TestLockIsExclusive(t *testing.T) {
-	dir := t.TempDir()
-	first, err := TryAcquire(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Release()
-
-	if _, err := TryAcquire(dir); !errors.Is(err, ErrLocked) {
-		t.Fatalf("second acquire = %v, want ErrLocked", err)
-	}
-	if err := first.Release(); err != nil {
-		t.Fatal(err)
-	}
-	second, err := TryAcquire(dir)
-	if err != nil {
-		t.Fatalf("acquire after release: %v", err)
-	}
-	second.Release()
-}
-
 func TestAcquireRetriesUntilRelease(t *testing.T) {
 	dir := t.TempDir()
 	first, err := TryAcquire(dir)
@@ -78,6 +57,27 @@ func TestConcurrentAcquireOnlyOneWins(t *testing.T) {
 	if wins != 1 {
 		t.Fatalf("wins = %d, want 1", wins)
 	}
+}
+
+func TestLockIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	first, err := TryAcquire(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+
+	if _, err := TryAcquire(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second acquire = %v, want ErrLocked", err)
+	}
+	if err := first.Release(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := TryAcquire(dir)
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	second.Release()
 }
 
 func TestLockPath(t *testing.T) {

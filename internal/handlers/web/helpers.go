@@ -15,6 +15,25 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/raw/ahash"
 )
 
+// detectContentType reads introductory bytes mapping file signatures accurately.
+// Reverts the read pointer cleanly enabling normal transfer operations afterward.
+func detectContentType(f *os.File) string {
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	_, _ = f.Seek(0, 0)
+	if n > 0 {
+		return http.DetectContentType(buf[:n])
+	}
+	return "application/octet-stream"
+}
+
+// formatContentDisposition returns a properly quoted and escaped
+// Content-Disposition header value per RFC 6266.
+func formatContentDisposition(filename string) string {
+	escaped := strings.ReplaceAll(filename, `"`, `\"`)
+	return fmt.Sprintf(`attachment; filename="%s"`, escaped)
+}
+
 // getMimeType determines the appropriate Content-Type for requested assets safely.
 // Defaults aggressively to octet-stream for unidentifiable binary downloads.
 func getMimeType(path string) string {
@@ -53,11 +72,6 @@ func ifNoneMatchHas(inm string, etag string) bool {
 	return false
 }
 
-// isHTMLMIME reports whether mt is an HTML content type.
-func isHTMLMIME(mt string) bool {
-	return mt == "text/html" || mt == "text/html; charset=utf-8"
-}
-
 // isCompressibleMIME reports whether the MIME type benefits from on-the-fly gzip processing.
 // Guards against burning CPU cycles trying to compress pre-compressed media formats.
 func isCompressibleMIME(mt string) bool {
@@ -69,28 +83,9 @@ func isCompressibleMIME(mt string) bool {
 	return false
 }
 
-// detectContentType reads introductory bytes mapping file signatures accurately.
-// Reverts the read pointer cleanly enabling normal transfer operations afterward.
-func detectContentType(f *os.File) string {
-	buf := make([]byte, 512)
-	n, _ := f.Read(buf)
-	_, _ = f.Seek(0, 0)
-	if n > 0 {
-		return http.DetectContentType(buf[:n])
-	}
-	return "application/octet-stream"
-}
-
-// weakETag constructs a non-cryptographic identifier based on file metadata directly.
-// Incorporates hardware-accelerated CRC32 to ensure generation is effectively zero-cost.
-func weakETag(path string, size int64, modTime time.Time) string {
-	var sb strings.Builder
-	sb.WriteString(strconv.FormatInt(size, baseDecimalFormat))
-	sb.WriteByte('-')
-	sb.WriteString(strconv.FormatInt(modTime.UnixNano(), baseDecimalFormat))
-	sb.WriteByte('-')
-	sb.WriteString(strconv.FormatUint(afs.InodeOf(path), baseDecimalFormat))
-	return `W/"` + strconv.FormatUint(ahash.CRC32Hash(sb.String()), hexDecimalFormat) + `"`
+// isHTMLMIME reports whether mt is an HTML content type.
+func isHTMLMIME(mt string) bool {
+	return mt == "text/html" || mt == "text/html; charset=utf-8"
 }
 
 // isMarkdownPath verifies file extensions before attempting structural conversions.
@@ -111,17 +106,22 @@ func isSafeRedirectPath(p string) bool {
 	return true
 }
 
-// formatContentDisposition returns a properly quoted and escaped
-// Content-Disposition header value per RFC 6266.
-func formatContentDisposition(filename string) string {
-	escaped := strings.ReplaceAll(filename, `"`, `\"`)
-	return fmt.Sprintf(`attachment; filename="%s"`, escaped)
-}
-
 // sanitizePHPHeaders removes dangerous CGI/FastCGI headers from the incoming
 // request before forwarding to PHP-FPM. Delegates to def.SanitizeFastCGIHeaders
 // which is the single authoritative implementation shared with the generic
 // FastCGI backend in xhttp/backend.go.
 func sanitizePHPHeaders(r *http.Request) http.Header {
 	return woos.SanitizeFastCGIHeaders(r)
+}
+
+// weakETag constructs a non-cryptographic identifier based on file metadata directly.
+// Incorporates hardware-accelerated CRC32 to ensure generation is effectively zero-cost.
+func weakETag(path string, size int64, modTime time.Time) string {
+	var sb strings.Builder
+	sb.WriteString(strconv.FormatInt(size, baseDecimalFormat))
+	sb.WriteByte('-')
+	sb.WriteString(strconv.FormatInt(modTime.UnixNano(), baseDecimalFormat))
+	sb.WriteByte('-')
+	sb.WriteString(strconv.FormatUint(afs.InodeOf(path), baseDecimalFormat))
+	return `W/"` + strconv.FormatUint(ahash.CRC32Hash(sb.String()), hexDecimalFormat) + `"`
 }

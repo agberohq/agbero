@@ -11,6 +11,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/ll"
+	"github.com/quic-go/quic-go/http3"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -28,12 +32,11 @@ import (
 	"github.com/agberohq/agbero/internal/middleware/ratelimit"
 	"github.com/agberohq/agbero/internal/middleware/wasm"
 	"github.com/agberohq/agbero/internal/pkg/bot"
-	ja3pkg "github.com/agberohq/agbero/internal/pkg/ja3"
+	"github.com/agberohq/agbero/internal/pkg/ja3"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/ll"
-	"github.com/quic-go/quic-go/http3"
 )
+
+var managerSeq atomic.Uint64
 
 // RelayHandler dispatches public requests to registered relay agents.
 type RelayHandler interface {
@@ -62,8 +65,6 @@ type ManagerConfig struct {
 	FirewallStore *firewall.Store
 }
 
-var managerSeq atomic.Uint64
-
 type Manager struct {
 	cfg                ManagerConfig
 	wasmCache          sync.Map
@@ -90,16 +91,6 @@ type Manager struct {
 	logArgsPool   sync.Pool
 	botChecker    *bot.Checker
 	requestLogger *ll.Logger
-}
-
-type llWriter struct {
-	logger interface{ Error(args ...any) }
-}
-
-func (w *llWriter) Write(p []byte) (n int, err error) {
-	msg := strings.TrimSpace(string(p))
-	w.logger.Error("source", "std_http", "msg", msg)
-	return len(p), nil
 }
 
 func NewManager(cfg ManagerConfig) (*Manager, error) {
@@ -177,45 +168,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			// ja3 package store, keyed by remote address, and retrieved by the
 			// firewall handler via ja3.Get(r.RemoteAddr).
 			GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
-				ja3pkg.InjectHello(chi)
+				ja3.InjectHello(chi)
 				return origGetConfig(chi)
 			},
 		}
 	}
 	return m, nil
-}
-
-// CloseFirewall closes the firewall engine (if any) and detaches it from the
-// manager. Used when a manager is retired without a replacement adopting its
-// store.
-func (m *Manager) CloseFirewall() {
-	if m != nil && m.firewall != nil {
-		_ = m.firewall.Close()
-		m.firewall = nil
-	}
-}
-
-// FirewallStore exposes the ban store so a replacement manager can adopt it
-// during a config reload (see ManagerConfig.FirewallStore).
-func (m *Manager) FirewallStore() *firewall.Store {
-	if m == nil || m.firewall == nil {
-		return nil
-	}
-	return m.firewall.Store()
-}
-
-func (m *Manager) Close() {
-	if m.firewall != nil {
-		_ = m.firewall.Close()
-	}
-	if m.rateLimiter != nil {
-		m.rateLimiter.Close()
-	}
-	m.wasmCleanup()
-}
-
-func (m *Manager) Firewall() *firewall.Engine {
-	return m.firewall
 }
 
 func (m *Manager) BuildListeners() []Listener {
@@ -324,6 +282,61 @@ func (m *Manager) BuildListeners() []Listener {
 	}
 
 	return listeners
+}
+
+func (m *Manager) Close() {
+	if m.firewall != nil {
+		_ = m.firewall.Close()
+	}
+	if m.rateLimiter != nil {
+		m.rateLimiter.Close()
+	}
+	m.wasmCleanup()
+}
+
+// CloseFirewall closes the firewall engine (if any) and detaches it from the
+// manager. Used when a manager is retired without a replacement adopting its
+// store.
+func (m *Manager) CloseFirewall() {
+	if m != nil && m.firewall != nil {
+		_ = m.firewall.Close()
+		m.firewall = nil
+	}
+}
+
+func (m *Manager) Firewall() *firewall.Engine {
+	return m.firewall
+}
+
+// FirewallStore exposes the ban store so a replacement manager can adopt it
+// during a config reload (see ManagerConfig.FirewallStore).
+func (m *Manager) FirewallStore() *firewall.Store {
+	if m == nil || m.firewall == nil {
+		return nil
+	}
+	return m.firewall.Store()
+}
+
+func (m *Manager) createH3Listener(addr, port string) Listener {
+	serverTLSCfg := m.listenerTLSConfig(port)
+	if serverTLSCfg == nil {
+		return nil
+	}
+	handler := m.chainBuild(m.baseHandler, false, "")
+	owner := m.cfg.HostManager.GetByPort(port)
+	tracker := NewConnTracker()
+	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracker.MarkRequest(r.Context())
+		lctx := woos.ListenerCtx{Port: port, Owner: owner}
+		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), woos.ListenerCtxKey, lctx)))
+	})
+	srv := &http3.Server{
+		Addr:        addr,
+		Handler:     wrappedHandler,
+		TLSConfig:   serverTLSCfg,
+		ConnContext: tracker.QUICConnContext,
+	}
+	return &H3Listener{Srv: srv, Tracker: tracker, Sockets: m.cfg.Resource.Sockets}
 }
 
 func (m *Manager) createHTTPListener(addr, port string, isTLS bool) Listener {
@@ -440,26 +453,14 @@ func (m *Manager) listenerTLSConfig(port string) *tls.Config {
 	return base
 }
 
-func (m *Manager) createH3Listener(addr, port string) Listener {
-	serverTLSCfg := m.listenerTLSConfig(port)
-	if serverTLSCfg == nil {
-		return nil
-	}
-	handler := m.chainBuild(m.baseHandler, false, "")
-	owner := m.cfg.HostManager.GetByPort(port)
-	tracker := NewConnTracker()
-	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tracker.MarkRequest(r.Context())
-		lctx := woos.ListenerCtx{Port: port, Owner: owner}
-		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), woos.ListenerCtxKey, lctx)))
+func (m *Manager) wasmCleanup() {
+	m.wasmCache.Range(func(key, value any) bool {
+		if mgr, ok := value.(*wasm.Manager); ok {
+			mgr.Close(context.Background())
+		}
+		m.wasmCache.Delete(key)
+		return true
 	})
-	srv := &http3.Server{
-		Addr:        addr,
-		Handler:     wrappedHandler,
-		TLSConfig:   serverTLSCfg,
-		ConnContext: tracker.QUICConnContext,
-	}
-	return &H3Listener{Srv: srv, Tracker: tracker, Sockets: m.cfg.Resource.Sockets}
 }
 
 func (m *Manager) wasmManager(cfg *alaye.Wasm, key string) (*wasm.Manager, error) {
@@ -477,40 +478,66 @@ func (m *Manager) wasmManager(cfg *alaye.Wasm, key string) (*wasm.Manager, error
 	return mgr, nil
 }
 
-func (m *Manager) wasmCleanup() {
-	m.wasmCache.Range(func(key, value any) bool {
-		if mgr, ok := value.(*wasm.Manager); ok {
-			mgr.Close(context.Background())
-		}
-		m.wasmCache.Delete(key)
-		return true
-	})
+type llWriter struct {
+	logger interface{ Error(args ...any) }
 }
 
-func groupTCPRoutesByListen(hosts map[string]*alaye.Host) map[string][]alaye.Proxy {
-	tcpGroups := make(map[string][]alaye.Proxy)
-	for _, host := range hosts {
-		for i := range host.Proxies {
-			p := host.Proxies[i]
-			if !p.IsUDP() {
-				tcpGroups[p.Listen] = append(tcpGroups[p.Listen], p)
-			}
-		}
-	}
-	return tcpGroups
+func (w *llWriter) Write(p []byte) (n int, err error) {
+	msg := strings.TrimSpace(string(p))
+	w.logger.Error("source", "std_http", "msg", msg)
+	return len(p), nil
 }
 
-func groupUDPRoutesByListen(hosts map[string]*alaye.Host) map[string][]alaye.Proxy {
-	udpGroups := make(map[string][]alaye.Proxy)
-	for _, host := range hosts {
-		for i := range host.Proxies {
-			p := host.Proxies[i]
-			if p.IsUDP() {
-				udpGroups[p.Listen] = append(udpGroups[p.Listen], p)
-			}
+// buildDNSBlocklist constructs a *dnsblock.Blocklist from the given DNSBlock
+// config. It loads inline domains, local files, and remote URLs synchronously
+// at startup. Remote URL refresh is started in the background using a
+// context tied to the manager's lifetime — currently using context.Background()
+// since the manager does not expose a context; a future refactor may thread
+// one through.
+//
+// Returns nil if no entries were loaded (disabled or empty config).
+func buildDNSBlocklist(cfg alaye.DNSBlock, logger *ll.Logger) *dnsblock.Blocklist {
+	bl := dnsblock.New(logger)
+
+	// Inline domains
+	if len(cfg.Domains) > 0 {
+		bl.AddSlice(cfg.Domains)
+	}
+
+	// Local files
+	for _, path := range cfg.Files {
+		if err := bl.LoadFile(path); err != nil {
+			logger.Fields("file", path, "err", err).Warn("dnsblock: failed to load file")
 		}
 	}
-	return udpGroups
+
+	// Remote URLs — loaded synchronously at startup, then refreshed in background
+	for _, rawURL := range cfg.URLs {
+		if err := bl.LoadURL(context.Background(), rawURL); err != nil {
+			logger.Fields("url", rawURL, "err", err).Warn("dnsblock: failed to load URL")
+		}
+	}
+
+	// Start background refresh for remote URLs
+	if len(cfg.URLs) > 0 && cfg.Refresh > 0 {
+		bl.Refresh(context.Background(), cfg.Refresh.StdDuration())
+	}
+
+	total := bl.Len() + bl.SuffixLen()
+	if total == 0 {
+		logger.Warn("dnsblock: enabled but no domains loaded")
+		return bl // return anyway — may be useful as an empty list
+	}
+
+	logger.Fields(
+		"exact", bl.Len(),
+		"suffix", bl.SuffixLen(),
+		"files", len(cfg.Files),
+		"urls", len(cfg.URLs),
+		"mode", cfg.Mode,
+	).Info("dnsblock: blocklist ready")
+
+	return bl
 }
 
 func buildGlobalRateLimiter(global *alaye.Global, ipMgr *zulu.IPManager, sharedState woos.SharedState, logger ...*ll.Logger) *ratelimit.RateLimiter {
@@ -571,54 +598,28 @@ func buildGlobalRateLimiter(global *alaye.Global, ipMgr *zulu.IPManager, sharedS
 	})
 }
 
-// buildDNSBlocklist constructs a *dnsblock.Blocklist from the given DNSBlock
-// config. It loads inline domains, local files, and remote URLs synchronously
-// at startup. Remote URL refresh is started in the background using a
-// context tied to the manager's lifetime — currently using context.Background()
-// since the manager does not expose a context; a future refactor may thread
-// one through.
-//
-// Returns nil if no entries were loaded (disabled or empty config).
-func buildDNSBlocklist(cfg alaye.DNSBlock, logger *ll.Logger) *dnsblock.Blocklist {
-	bl := dnsblock.New(logger)
-
-	// Inline domains
-	if len(cfg.Domains) > 0 {
-		bl.AddSlice(cfg.Domains)
-	}
-
-	// Local files
-	for _, path := range cfg.Files {
-		if err := bl.LoadFile(path); err != nil {
-			logger.Fields("file", path, "err", err).Warn("dnsblock: failed to load file")
+func groupTCPRoutesByListen(hosts map[string]*alaye.Host) map[string][]alaye.Proxy {
+	tcpGroups := make(map[string][]alaye.Proxy)
+	for _, host := range hosts {
+		for i := range host.Proxies {
+			p := host.Proxies[i]
+			if !p.IsUDP() {
+				tcpGroups[p.Listen] = append(tcpGroups[p.Listen], p)
+			}
 		}
 	}
+	return tcpGroups
+}
 
-	// Remote URLs — loaded synchronously at startup, then refreshed in background
-	for _, rawURL := range cfg.URLs {
-		if err := bl.LoadURL(context.Background(), rawURL); err != nil {
-			logger.Fields("url", rawURL, "err", err).Warn("dnsblock: failed to load URL")
+func groupUDPRoutesByListen(hosts map[string]*alaye.Host) map[string][]alaye.Proxy {
+	udpGroups := make(map[string][]alaye.Proxy)
+	for _, host := range hosts {
+		for i := range host.Proxies {
+			p := host.Proxies[i]
+			if p.IsUDP() {
+				udpGroups[p.Listen] = append(udpGroups[p.Listen], p)
+			}
 		}
 	}
-
-	// Start background refresh for remote URLs
-	if len(cfg.URLs) > 0 && cfg.Refresh > 0 {
-		bl.Refresh(context.Background(), cfg.Refresh.StdDuration())
-	}
-
-	total := bl.Len() + bl.SuffixLen()
-	if total == 0 {
-		logger.Warn("dnsblock: enabled but no domains loaded")
-		return bl // return anyway — may be useful as an empty list
-	}
-
-	logger.Fields(
-		"exact", bl.Len(),
-		"suffix", bl.SuffixLen(),
-		"files", len(cfg.Files),
-		"urls", len(cfg.URLs),
-		"mode", cfg.Mode,
-	).Info("dnsblock: blocklist ready")
-
-	return bl
+	return udpGroups
 }

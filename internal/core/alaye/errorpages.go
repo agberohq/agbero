@@ -11,6 +11,10 @@ type ErrorPages struct {
 	Default string            `hcl:"default,attr" json:"default"`
 }
 
+func (e ErrorPages) IsZero() bool {
+	return len(e.Pages) == 0 && e.Default == ""
+}
+
 // Validate checks that every configured error page file exists on disk.
 func (e *ErrorPages) Validate() error {
 	for code, path := range e.Pages {
@@ -24,8 +28,4 @@ func (e *ErrorPages) Validate() error {
 		}
 	}
 	return nil
-}
-
-func (e ErrorPages) IsZero() bool {
-	return len(e.Pages) == 0 && e.Default == ""
 }

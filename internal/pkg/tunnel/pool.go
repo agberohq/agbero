@@ -18,16 +18,6 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// Pool is a thread-safe SOCKS5 proxy pool. All methods are safe for
-// concurrent use by multiple goroutines.
-type Pool struct {
-	dialers  []proxy.Dialer
-	addrs    []string // sanitised (no credentials) for logging
-	counter  atomic.Uint64
-	strategy string
-	name     string // optional, for log context
-}
-
 // Config holds the parameters required to construct a Pool.
 type Config struct {
 	// Name is optional — used in error messages for named tunnel blocks.
@@ -43,6 +33,16 @@ type Config struct {
 
 	// Strategy controls server selection: "round_robin" (default) or "random".
 	Strategy string
+}
+
+// Pool is a thread-safe SOCKS5 proxy pool. All methods are safe for
+// concurrent use by multiple goroutines.
+type Pool struct {
+	dialers  []proxy.Dialer
+	addrs    []string // sanitised (no credentials) for logging
+	counter  atomic.Uint64
+	strategy string
+	name     string // optional, for log context
 }
 
 // New constructs a Pool from the given config.
@@ -109,6 +109,11 @@ func NewFromURL(rawURL string) (*Pool, error) {
 	return New(cfg)
 }
 
+// Addrs returns the sanitised (credential-free) server addresses for logging.
+func (p *Pool) Addrs() []string {
+	return p.addrs
+}
+
 // DialContext implements the DialContext signature expected by http.Transport.
 // It picks a server per the configured strategy and dials through it.
 func (p *Pool) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -135,6 +140,16 @@ func (p *Pool) DialContext(ctx context.Context, network, addr string) (net.Conn,
 	}
 }
 
+// Len returns the number of proxy servers in this pool.
+func (p *Pool) Len() int {
+	return len(p.dialers)
+}
+
+// Name returns the pool's name (empty for inline/anonymous pools).
+func (p *Pool) Name() string {
+	return p.name
+}
+
 // WrapTransport clones t and returns a new *http.Transport whose DialContext
 // routes every outbound TCP connection through this pool.
 //
@@ -146,21 +161,6 @@ func (p *Pool) WrapTransport(t *http.Transport) *http.Transport {
 	clone.Proxy = nil
 	clone.DialContext = p.DialContext
 	return clone
-}
-
-// Addrs returns the sanitised (credential-free) server addresses for logging.
-func (p *Pool) Addrs() []string {
-	return p.addrs
-}
-
-// Name returns the pool's name (empty for inline/anonymous pools).
-func (p *Pool) Name() string {
-	return p.name
-}
-
-// Len returns the number of proxy servers in this pool.
-func (p *Pool) Len() int {
-	return len(p.dialers)
 }
 
 // pick selects a dialer according to the configured strategy.

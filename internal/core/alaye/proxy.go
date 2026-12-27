@@ -4,8 +4,9 @@ import (
 	"net"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 type Proxy struct {
@@ -31,39 +32,47 @@ type Proxy struct {
 	DNSBlock DNSBlock `hcl:"dns_block,block,omitempty" json:"dns_block,omitempty"`
 }
 
-// DNSBlock configures the DNS domain blocklist for a UDP proxy route.
-type DNSBlock struct {
-	Enabled expect.Toggle   `hcl:"enabled,attr"          json:"enabled"`
-	Domains []string        `hcl:"domains,attr"          json:"domains,omitempty"`  // inline domain list
-	Files   []string        `hcl:"files,attr,omitempty"  json:"files,omitempty"`    // local file paths (hosts-file or bare-domain format)
-	URLs    []string        `hcl:"urls,attr,omitempty"   json:"urls,omitempty"`     // remote blocklist URLs (Pi-hole / StevenBlack compatible)
-	Refresh expect.Duration `hcl:"refresh,attr,omitempty" json:"refresh,omitempty"` // URL refresh interval (default 24h)
-	Mode    string          `hcl:"mode,attr,omitempty"   json:"mode,omitempty"`     // "nxdomain" (default) | "drop"
+func (t *Proxy) BackendKey(backendAddr string) Key {
+	if t.IsUDP() {
+		return Key{
+			Protocol: "udp",
+			Domain:   t.Listen,
+			Path:     t.Name,
+			Addr:     backendAddr,
+		}
+	}
+	sni := t.SNI
+	if sni == "" {
+		sni = "*"
+	}
+	return Key{
+		Protocol: "tcp",
+		Domain:   t.Listen,
+		Path:     sni,
+		Addr:     backendAddr,
+	}
 }
 
-// Validate checks DNSBlock configuration.
-// It does not set defaults — all defaults are applied by woos.defaultDNSBlock.
-func (d *DNSBlock) Validate() error {
-	if d.Enabled.NotActive() {
-		return nil
-	}
-	if d.Mode != "" && d.Mode != "nxdomain" && d.Mode != "drop" {
-		return errors.New("dns_block: mode must be \"nxdomain\" or \"drop\"")
-	}
-	if d.Refresh < 0 {
-		return errors.New("dns_block: refresh interval cannot be negative")
-	}
-	return nil
+func (t *Proxy) IsTCP() bool {
+	return !t.IsUDP()
 }
 
-// IsZero reports whether this DNSBlock is unconfigured.
-func (d DNSBlock) IsZero() bool {
-	return d.Enabled.IsZero() &&
-		len(d.Domains) == 0 &&
-		len(d.Files) == 0 &&
-		len(d.URLs) == 0 &&
-		d.Refresh == 0 &&
-		d.Mode == ""
+// IsUDP returns true when this proxy is configured for UDP transport.
+func (t *Proxy) IsUDP() bool {
+	return strings.EqualFold(t.Protocol, "udp")
+}
+
+func (t *Proxy) IsZero() bool {
+	return t.Enabled.IsZero() &&
+		t.Name == "" &&
+		t.Listen == "" &&
+		t.SNI == "" &&
+		t.Strategy == "" &&
+		t.ProxyProtocol == false &&
+		t.MaxConnections == 0 &&
+		len(t.Backends) == 0 &&
+		t.HealthCheck.IsZero() &&
+		t.DNSBlock.IsZero()
 }
 
 // Validate checks listen address, SNI pattern, strategy, and backends.
@@ -122,45 +131,37 @@ func (t *Proxy) Validate() error {
 	return t.HealthCheck.Validate()
 }
 
-// IsUDP returns true when this proxy is configured for UDP transport.
-func (t *Proxy) IsUDP() bool {
-	return strings.EqualFold(t.Protocol, "udp")
+// DNSBlock configures the DNS domain blocklist for a UDP proxy route.
+type DNSBlock struct {
+	Enabled expect.Toggle   `hcl:"enabled,attr"          json:"enabled"`
+	Domains []string        `hcl:"domains,attr"          json:"domains,omitempty"`  // inline domain list
+	Files   []string        `hcl:"files,attr,omitempty"  json:"files,omitempty"`    // local file paths (hosts-file or bare-domain format)
+	URLs    []string        `hcl:"urls,attr,omitempty"   json:"urls,omitempty"`     // remote blocklist URLs (Pi-hole / StevenBlack compatible)
+	Refresh expect.Duration `hcl:"refresh,attr,omitempty" json:"refresh,omitempty"` // URL refresh interval (default 24h)
+	Mode    string          `hcl:"mode,attr,omitempty"   json:"mode,omitempty"`     // "nxdomain" (default) | "drop"
 }
 
-func (t *Proxy) IsTCP() bool {
-	return !t.IsUDP()
+// IsZero reports whether this DNSBlock is unconfigured.
+func (d DNSBlock) IsZero() bool {
+	return d.Enabled.IsZero() &&
+		len(d.Domains) == 0 &&
+		len(d.Files) == 0 &&
+		len(d.URLs) == 0 &&
+		d.Refresh == 0 &&
+		d.Mode == ""
 }
 
-func (t *Proxy) IsZero() bool {
-	return t.Enabled.IsZero() &&
-		t.Name == "" &&
-		t.Listen == "" &&
-		t.SNI == "" &&
-		t.Strategy == "" &&
-		t.ProxyProtocol == false &&
-		t.MaxConnections == 0 &&
-		len(t.Backends) == 0 &&
-		t.HealthCheck.IsZero() &&
-		t.DNSBlock.IsZero()
-}
-
-func (t *Proxy) BackendKey(backendAddr string) Key {
-	if t.IsUDP() {
-		return Key{
-			Protocol: "udp",
-			Domain:   t.Listen,
-			Path:     t.Name,
-			Addr:     backendAddr,
-		}
+// Validate checks DNSBlock configuration.
+// It does not set defaults — all defaults are applied by woos.defaultDNSBlock.
+func (d *DNSBlock) Validate() error {
+	if d.Enabled.NotActive() {
+		return nil
 	}
-	sni := t.SNI
-	if sni == "" {
-		sni = "*"
+	if d.Mode != "" && d.Mode != "nxdomain" && d.Mode != "drop" {
+		return errors.New("dns_block: mode must be \"nxdomain\" or \"drop\"")
 	}
-	return Key{
-		Protocol: "tcp",
-		Domain:   t.Listen,
-		Path:     sni,
-		Addr:     backendAddr,
+	if d.Refresh < 0 {
+		return errors.New("dns_block: refresh interval cannot be negative")
 	}
+	return nil
 }

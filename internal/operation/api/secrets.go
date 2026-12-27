@@ -5,18 +5,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/go-chi/chi/v5"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/pkg/security"
 )
-
-func SecretsHandler(s *Shared, r chi.Router) {
-	sec := NewSecrets(s)
-
-	r.Route("/secrets", func(r chi.Router) {
-		r.Post("/", sec.generate)
-	})
-}
 
 type Secrets struct {
 	ppk    *security.PPK
@@ -128,4 +121,12 @@ func (sec *Secrets) generate(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Unknown action. Supported actions: hash, password, key, token", http.StatusBadRequest)
 	}
+}
+
+func SecretsHandler(s *Shared, r chi.Router) {
+	sec := NewSecrets(s)
+
+	r.Route("/secrets", func(r chi.Router) {
+		r.Post("/", sec.generate)
+	})
 }

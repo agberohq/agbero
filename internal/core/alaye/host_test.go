@@ -6,6 +6,71 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func TestHostValidateAcceptAliases(t *testing.T) {
+	h := &Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []AcceptAlias{{Host: "Lali.LocalHost"}, {Host: "liga.example.com"}},
+		Routes: []Route{{
+			Path:     "/",
+			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
+		}},
+	}
+	if err := h.Validate(); err != nil {
+		t.Fatalf("valid accept aliases rejected: %v", err)
+	}
+	if h.Accept[0].Host != "lali.localhost" {
+		t.Fatalf("accept alias was not normalized: %q", h.Accept[0].Host)
+	}
+}
+
+func TestHostValidateAcceptsPathMount(t *testing.T) {
+	h := &Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []AcceptAlias{{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true}},
+		Routes: []Route{{
+			Path:     "/",
+			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
+		}},
+	}
+	if err := h.Validate(); err != nil {
+		t.Fatalf("valid accept path rejected: %v", err)
+	}
+	if h.Accept[0].Path != "/laliga" || !h.Accept[0].Strip {
+		t.Fatalf("accept path normalized = %+v", h.Accept[0])
+	}
+}
+
+func TestHostValidateRejectsAcceptAliasOfDomain(t *testing.T) {
+	h := &Host{
+		Domains: []string{"laliga.localhost"},
+		Accept:  []AcceptAlias{{Host: "laliga.localhost"}},
+		Routes: []Route{{
+			Path:     "/",
+			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
+		}},
+	}
+	if err := h.Validate(); err == nil {
+		t.Fatal("accept alias matching a domain was accepted")
+	}
+}
+
+func TestHostValidateRejectsDuplicateAcceptPath(t *testing.T) {
+	h := &Host{
+		Domains: []string{"laliga.localhost"},
+		Accept: []AcceptAlias{
+			{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true},
+			{Host: "wo.egungun.xyz", Path: "/laliga/", Strip: true},
+		},
+		Routes: []Route{{
+			Path:     "/",
+			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
+		}},
+	}
+	if err := h.Validate(); err == nil {
+		t.Fatal("duplicate accept host+path was accepted")
+	}
+}
+
 func TestHostValidateRejectsDuplicateExposes(t *testing.T) {
 	h := &Host{
 		Domains: []string{"dev.localhost"},
@@ -28,37 +93,6 @@ func TestHostValidateRejectsDuplicateExposes(t *testing.T) {
 	}
 }
 
-func TestHostValidateAcceptAliases(t *testing.T) {
-	h := &Host{
-		Domains: []string{"laliga.localhost"},
-		Accept:  []AcceptAlias{{Host: "Lali.LocalHost"}, {Host: "liga.example.com"}},
-		Routes: []Route{{
-			Path:     "/",
-			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
-		}},
-	}
-	if err := h.Validate(); err != nil {
-		t.Fatalf("valid accept aliases rejected: %v", err)
-	}
-	if h.Accept[0].Host != "lali.localhost" {
-		t.Fatalf("accept alias was not normalized: %q", h.Accept[0].Host)
-	}
-}
-
-func TestHostValidateRejectsAcceptAliasOfDomain(t *testing.T) {
-	h := &Host{
-		Domains: []string{"laliga.localhost"},
-		Accept:  []AcceptAlias{{Host: "laliga.localhost"}},
-		Routes: []Route{{
-			Path:     "/",
-			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
-		}},
-	}
-	if err := h.Validate(); err == nil {
-		t.Fatal("accept alias matching a domain was accepted")
-	}
-}
-
 func TestValidateHostsRejectsAcceptAliasCollisions(t *testing.T) {
 	a := &Host{Domains: []string{"a.localhost"}, Accept: []AcceptAlias{{Host: "alias.localhost"}}}
 	b := &Host{Domains: []string{"b.localhost"}, Accept: []AcceptAlias{{Host: "alias.localhost"}}}
@@ -70,40 +104,6 @@ func TestValidateHostsRejectsAcceptAliasCollisions(t *testing.T) {
 	d := &Host{Domains: []string{"d.localhost"}}
 	if err := ValidateHosts(map[string]*Host{"c": c, "d": d}); err == nil {
 		t.Fatal("accept alias colliding with another host's domain was accepted")
-	}
-}
-
-func TestHostValidateAcceptsPathMount(t *testing.T) {
-	h := &Host{
-		Domains: []string{"laliga.localhost"},
-		Accept:  []AcceptAlias{{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true}},
-		Routes: []Route{{
-			Path:     "/",
-			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
-		}},
-	}
-	if err := h.Validate(); err != nil {
-		t.Fatalf("valid accept path rejected: %v", err)
-	}
-	if h.Accept[0].Path != "/laliga" || !h.Accept[0].Strip {
-		t.Fatalf("accept path normalized = %+v", h.Accept[0])
-	}
-}
-
-func TestHostValidateRejectsDuplicateAcceptPath(t *testing.T) {
-	h := &Host{
-		Domains: []string{"laliga.localhost"},
-		Accept: []AcceptAlias{
-			{Host: "wo.egungun.xyz", Path: "/laliga", Strip: true},
-			{Host: "wo.egungun.xyz", Path: "/laliga/", Strip: true},
-		},
-		Routes: []Route{{
-			Path:     "/",
-			Backends: Backend{Enabled: expect.Active, Servers: []Server{NewServer("http://127.0.0.1:4030")}},
-		}},
-	}
-	if err := h.Validate(); err == nil {
-		t.Fatal("duplicate accept host+path was accepted")
 	}
 }
 

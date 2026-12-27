@@ -31,85 +31,38 @@ func loadGlobalHCL(t *testing.T, body string) (*alaye.Global, error) {
 	return parser.LoadGlobal(path)
 }
 
-// TestDOCS_SecurityAllowProxies guards docs/security.md#trusted-proxies and
-// docs/global.md §9: trusted proxies are configured as security.allow.proxies.
-func TestDOCS_SecurityAllowProxies(t *testing.T) {
+// TestDOCS_FirewallRuleUsesLabel guards docs/host.md firewall examples: the rule
+// name is the block label, and a missing label fails validation.
+func TestDOCS_FirewallRuleUsesLabel(t *testing.T) {
 	g, err := loadGlobalHCL(t, `
 bind { http = [":8080"] }
 
 security {
   enabled = "on"
-
-  allow {
-    proxies = ["127.0.0.0/8", "10.0.0.0/8"]
+  firewall {
+    enabled = "on"
+    rule "admin-only" {
+      type   = "static"
+      action = "deny"
+      match {
+        all {
+          location = "ip"
+          pattern  = "!^10\\.0\\.0\\."
+        }
+      }
+    }
   }
-
-  block_private_backends = true
 }
 `)
 	if err != nil {
-		t.Fatalf("documented security.allow snippet does not parse: %v", err)
+		t.Fatalf("documented firewall rule snippet does not parse: %v", err)
 	}
-	if got := len(g.Security.Allow.Proxies); got != 2 {
-		t.Fatalf("security.allow.proxies decoded %d entries, want 2 — the documented key is wrong", got)
+	if len(g.Security.Firewall.Rules) != 1 {
+		t.Fatalf("decoded %d firewall rules, want 1", len(g.Security.Firewall.Rules))
 	}
-	if !g.Security.BlockPrivateBackends {
-		t.Fatalf("security.block_private_backends did not decode — the documented key is wrong")
-	}
-}
-
-// TestDOCS_UnknownKeysRejected guards the decoder's strictness: an obsolete
-// `trusted_proxies` key must fail parsing with a useful message instead of
-// being silently thrown away.
-func TestDOCS_UnknownKeysRejected(t *testing.T) {
-	_, err := loadGlobalHCL(t, `
-bind { http = [":8080"] }
-
-security {
-  enabled = "on"
-  trusted_proxies = ["10.0.0.0/8"]
-}
-`)
-	if err == nil {
-		t.Fatal("unknown security.trusted_proxies attribute was accepted")
-	}
-	if !strings.Contains(err.Error(), `unknown attribute "trusted_proxies"`) {
-		t.Fatalf("unexpected error for unknown attribute: %v", err)
-	}
-}
-
-// TestDOCS_TunnelBlock guards the `tunnel` section added to
-// docs/global.md and docs/reference.md.
-func TestDOCS_TunnelBlock(t *testing.T) {
-	g, err := loadGlobalHCL(t, `
-bind { http = [":8080"] }
-
-tunnel "tor" {
-  enabled  = "on"
-  protocol = "socks5"
-  servers  = ["127.0.0.1:9050", "127.0.0.1:9051"]
-  strategy = "round_robin"
-}
-
-tunnel "vpn-exit" {
-  enabled  = "on"
-  protocol = "socks5"
-  servers  = ["vpn.example.com:1080"]
-  username = "myuser"
-  password = "ss://network/vpn-pass"
-}
-`)
-	if err != nil {
-		t.Fatalf("documented tunnel snippet does not parse: %v", err)
-	}
-	if len(g.Tunnels) != 2 {
-		t.Fatalf("decoded %d tunnel blocks, want 2", len(g.Tunnels))
-	}
-	if g.Tunnels[0].Name != "tor" || len(g.Tunnels[0].Servers) != 2 {
-		t.Fatalf("unexpected tunnel decode: %+v", g.Tunnels[0])
-	}
-	if g.Tunnels[1].Username.String() != "myuser" {
-		t.Fatalf("tunnel username did not decode: %q", g.Tunnels[1].Username.String())
+	if g.Security.Firewall.Rules[0].Name != "admin-only" {
+		t.Fatalf("firewall rule label did not decode, got %q — docs must use rule \"name\" { }",
+			g.Security.Firewall.Rules[0].Name)
 	}
 }
 
@@ -148,37 +101,84 @@ rate_limits {
 	}
 }
 
-// TestDOCS_FirewallRuleUsesLabel guards docs/host.md firewall examples: the rule
-// name is the block label, and a missing label fails validation.
-func TestDOCS_FirewallRuleUsesLabel(t *testing.T) {
+// TestDOCS_SecurityAllowProxies guards docs/security.md#trusted-proxies and
+// docs/global.md §9: trusted proxies are configured as security.allow.proxies.
+func TestDOCS_SecurityAllowProxies(t *testing.T) {
 	g, err := loadGlobalHCL(t, `
 bind { http = [":8080"] }
 
 security {
   enabled = "on"
-  firewall {
-    enabled = "on"
-    rule "admin-only" {
-      type   = "static"
-      action = "deny"
-      match {
-        all {
-          location = "ip"
-          pattern  = "!^10\\.0\\.0\\."
-        }
-      }
-    }
+
+  allow {
+    proxies = ["127.0.0.0/8", "10.0.0.0/8"]
   }
+
+  block_private_backends = true
 }
 `)
 	if err != nil {
-		t.Fatalf("documented firewall rule snippet does not parse: %v", err)
+		t.Fatalf("documented security.allow snippet does not parse: %v", err)
 	}
-	if len(g.Security.Firewall.Rules) != 1 {
-		t.Fatalf("decoded %d firewall rules, want 1", len(g.Security.Firewall.Rules))
+	if got := len(g.Security.Allow.Proxies); got != 2 {
+		t.Fatalf("security.allow.proxies decoded %d entries, want 2 — the documented key is wrong", got)
 	}
-	if g.Security.Firewall.Rules[0].Name != "admin-only" {
-		t.Fatalf("firewall rule label did not decode, got %q — docs must use rule \"name\" { }",
-			g.Security.Firewall.Rules[0].Name)
+	if !g.Security.BlockPrivateBackends {
+		t.Fatalf("security.block_private_backends did not decode — the documented key is wrong")
+	}
+}
+
+// TestDOCS_TunnelBlock guards the `tunnel` section added to
+// docs/global.md and docs/reference.md.
+func TestDOCS_TunnelBlock(t *testing.T) {
+	g, err := loadGlobalHCL(t, `
+bind { http = [":8080"] }
+
+tunnel "tor" {
+  enabled  = "on"
+  protocol = "socks5"
+  servers  = ["127.0.0.1:9050", "127.0.0.1:9051"]
+  strategy = "round_robin"
+}
+
+tunnel "vpn-exit" {
+  enabled  = "on"
+  protocol = "socks5"
+  servers  = ["vpn.example.com:1080"]
+  username = "myuser"
+  password = "ss://network/vpn-pass"
+}
+`)
+	if err != nil {
+		t.Fatalf("documented tunnel snippet does not parse: %v", err)
+	}
+	if len(g.Tunnels) != 2 {
+		t.Fatalf("decoded %d tunnel blocks, want 2", len(g.Tunnels))
+	}
+	if g.Tunnels[0].Name != "tor" || len(g.Tunnels[0].Servers) != 2 {
+		t.Fatalf("unexpected tunnel decode: %+v", g.Tunnels[0])
+	}
+	if g.Tunnels[1].Username.String() != "myuser" {
+		t.Fatalf("tunnel username did not decode: %q", g.Tunnels[1].Username.String())
+	}
+}
+
+// TestDOCS_UnknownKeysRejected guards the decoder's strictness: an obsolete
+// `trusted_proxies` key must fail parsing with a useful message instead of
+// being silently thrown away.
+func TestDOCS_UnknownKeysRejected(t *testing.T) {
+	_, err := loadGlobalHCL(t, `
+bind { http = [":8080"] }
+
+security {
+  enabled = "on"
+  trusted_proxies = ["10.0.0.0/8"]
+}
+`)
+	if err == nil {
+		t.Fatal("unknown security.trusted_proxies attribute was accepted")
+	}
+	if !strings.Contains(err.Error(), `unknown attribute "trusted_proxies"`) {
+		t.Fatalf("unexpected error for unknown attribute: %v", err)
 	}
 }

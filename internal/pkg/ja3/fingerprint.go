@@ -77,6 +77,26 @@ func Raw(hello *tls.ClientHelloInfo) string {
 		version, ciphers, extensions, curves, points)
 }
 
+// containsVersion reports whether versions contains the given TLS version.
+func containsVersion(versions []uint16, target uint16) bool {
+	for _, v := range versions {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+// curveIDs extracts the supported elliptic curve IDs from hello.SupportedCurves,
+// casting tls.CurveID to uint16.
+func curveIDs(hello *tls.ClientHelloInfo) []uint16 {
+	out := make([]uint16, len(hello.SupportedCurves))
+	for i, c := range hello.SupportedCurves {
+		out[i] = uint16(c)
+	}
+	return out
+}
+
 // extensionIDs returns a dash-joined string of extension type IDs present in
 // the ClientHello, filtered of GREASE values. Go's tls.ClientHelloInfo does
 // not directly expose raw extension IDs, so we reconstruct the canonical set
@@ -133,16 +153,6 @@ func extensionIDs(hello *tls.ClientHelloInfo) string {
 	return filterAndJoin16(ids)
 }
 
-// curveIDs extracts the supported elliptic curve IDs from hello.SupportedCurves,
-// casting tls.CurveID to uint16.
-func curveIDs(hello *tls.ClientHelloInfo) []uint16 {
-	out := make([]uint16, len(hello.SupportedCurves))
-	for i, c := range hello.SupportedCurves {
-		out[i] = uint16(c)
-	}
-	return out
-}
-
 // filterAndJoin16 removes GREASE values and joins the remaining values with "-".
 // Returns an empty string for empty/all-GREASE inputs (not "0").
 func filterAndJoin16(vals []uint16) string {
@@ -162,14 +172,4 @@ func joinUint8s(vals []uint8) string {
 		parts[i] = strconv.FormatUint(uint64(v), 10)
 	}
 	return strings.Join(parts, "-")
-}
-
-// containsVersion reports whether versions contains the given TLS version.
-func containsVersion(versions []uint16, target uint16) bool {
-	for _, v := range versions {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }

@@ -19,8 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/hashicorp/yamux"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 func testTLS(t *testing.T) *tls.Config {
@@ -54,6 +55,96 @@ func testTLS(t *testing.T) *tls.Config {
 		t.Fatal(err)
 	}
 	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+}
+
+func waitRelayReady(t *testing.T, srv *Server, host, path, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code == http.StatusOK && strings.Contains(rr.Body.String(), want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay did not become ready, last status %d body %q", rr.Code, rr.Body.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestClientStoresEnrollmentCredential(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer local.Close()
+
+	srv := NewServer(ServerConfig{
+		Name:        "agents",
+		BaseDomain:  "relay.test",
+		Listen:      "127.0.0.1:0",
+		TLSConfig:   testTLS(t),
+		EnrollToken: "enroll-secret",
+		Policy: alaye.RelayPolicy{
+			AllowHTTP: true,
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	exposes := []alaye.Expose{{
+		ID:        "hello",
+		Via:       "default",
+		Path:      true,
+		LocalPath: "/",
+		LocalHost: "local.test",
+	}}
+	saved := ""
+	ctx, cancel := context.WithCancel(context.Background())
+	first := NewClient(ClientConfig{
+		Agent:    "alice",
+		Relay:    "https://" + srv.Addr(),
+		Enroll:   "enroll-secret",
+		Local:    local.URL,
+		Insecure: true,
+		Pool:     1,
+		Exposes:  exposes,
+		SaveCredential: func(v string) error {
+			saved = v
+			return nil
+		},
+	})
+	go first.Run(ctx)
+
+	waitRelayReady(t, srv, "relay.test", "/hello", "ok")
+	cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for saved == "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if saved == "" {
+		t.Fatal("credential was not saved")
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	second := NewClient(ClientConfig{
+		Agent:    "alice",
+		Relay:    "https://" + srv.Addr(),
+		Local:    local.URL,
+		Insecure: true,
+		Pool:     1,
+		Exposes:  exposes,
+		LoadCredential: func() string {
+			return saved
+		},
+	})
+	go second.Run(ctx2)
+	waitRelayReady(t, srv, "relay.test", "/hello", "ok")
 }
 
 func TestServerAgentHTTPPath(t *testing.T) {
@@ -115,39 +206,6 @@ func TestServerAgentHTTPPath(t *testing.T) {
 			t.Fatalf("relay did not become ready, last status %d body %q", rr.Code, rr.Body.String())
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func TestServerRejectsBadAgentToken(t *testing.T) {
-	srv := NewServer(ServerConfig{
-		Name:        "agents",
-		BaseDomain:  "relay.test",
-		Listen:      "127.0.0.1:0",
-		TLSConfig:   testTLS(t),
-		EnrollToken: "enroll-secret",
-		Policy: alaye.RelayPolicy{
-			AllowHTTP: true,
-		},
-	})
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	conn, err := tls.Dial("tcp", srv.Addr(), &tls.Config{InsecureSkipVerify: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := writeFrame(conn, hello{Kind: frameControl, Agent: "alice", Token: "wrong"}); err != nil {
-		t.Fatal(err)
-	}
-	var a ack
-	if err := readFrame(conn, &a); err != nil {
-		t.Fatal(err)
-	}
-	if a.OK {
-		t.Fatal("bad token was accepted")
 	}
 }
 
@@ -434,12 +492,7 @@ func TestServerEnrollment(t *testing.T) {
 	}
 }
 
-func TestClientStoresEnrollmentCredential(t *testing.T) {
-	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}))
-	defer local.Close()
-
+func TestServerRejectsBadAgentToken(t *testing.T) {
 	srv := NewServer(ServerConfig{
 		Name:        "agents",
 		BaseDomain:  "relay.test",
@@ -455,71 +508,19 @@ func TestClientStoresEnrollmentCredential(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 
-	exposes := []alaye.Expose{{
-		ID:        "hello",
-		Via:       "default",
-		Path:      true,
-		LocalPath: "/",
-		LocalHost: "local.test",
-	}}
-	saved := ""
-	ctx, cancel := context.WithCancel(context.Background())
-	first := NewClient(ClientConfig{
-		Agent:    "alice",
-		Relay:    "https://" + srv.Addr(),
-		Enroll:   "enroll-secret",
-		Local:    local.URL,
-		Insecure: true,
-		Pool:     1,
-		Exposes:  exposes,
-		SaveCredential: func(v string) error {
-			saved = v
-			return nil
-		},
-	})
-	go first.Run(ctx)
-
-	waitRelayReady(t, srv, "relay.test", "/hello", "ok")
-	cancel()
-	deadline := time.Now().Add(5 * time.Second)
-	for saved == "" && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	conn, err := tls.Dial("tcp", srv.Addr(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if saved == "" {
-		t.Fatal("credential was not saved")
+	defer func() { _ = conn.Close() }()
+	if err := writeFrame(conn, hello{Kind: frameControl, Agent: "alice", Token: "wrong"}); err != nil {
+		t.Fatal(err)
 	}
-
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	second := NewClient(ClientConfig{
-		Agent:    "alice",
-		Relay:    "https://" + srv.Addr(),
-		Local:    local.URL,
-		Insecure: true,
-		Pool:     1,
-		Exposes:  exposes,
-		LoadCredential: func() string {
-			return saved
-		},
-	})
-	go second.Run(ctx2)
-	waitRelayReady(t, srv, "relay.test", "/hello", "ok")
-}
-
-func waitRelayReady(t *testing.T, srv *Server, host, path, want string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		req := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
-		req.Host = host
-		rr := httptest.NewRecorder()
-		srv.ServeHTTP(rr, req)
-		if rr.Code == http.StatusOK && strings.Contains(rr.Body.String(), want) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("relay did not become ready, last status %d body %q", rr.Code, rr.Body.String())
-		}
-		time.Sleep(20 * time.Millisecond)
+	var a ack
+	if err := readFrame(conn, &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.OK {
+		t.Fatal("bad token was accepted")
 	}
 }

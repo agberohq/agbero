@@ -16,16 +16,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
-func (r *Report) checkConnections(g *alaye.Global, hosts map[string]*alaye.Host, opts Options) {
-	r.checkAdmin(g, opts.Timeout)
-	r.checkBackends(hosts, opts)
-	r.checkRelayAgents(hosts, opts)
-	if g.Gossip.Enabled.Active() && len(g.Gossip.Seeds) > 0 {
-		r.add("Connections", "Gossip seeds", Info,
-			fmt.Sprintf("%d seed(s) configured; gossip UDP is not probed", len(g.Gossip.Seeds)), "")
-	}
-}
-
 func (r *Report) checkAdmin(g *alaye.Global, timeout time.Duration) {
 	if !g.Admin.Enabled.Active() {
 		r.add("Connections", "Admin endpoint", Info, "admin is disabled", "")
@@ -85,23 +75,6 @@ func (r *Report) checkAdmin(g *alaye.Global, timeout time.Duration) {
 	r.add("Connections", "Admin endpoint", Fail, "admin is not responding: "+strings.Join(errs, "; "), "check the admin listener and firewall")
 }
 
-func getURL(client *http.Client, raw string) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, body, nil
-}
-
 func (r *Report) checkBackends(hosts map[string]*alaye.Host, opts Options) {
 	targets := make(map[string][]string)
 	roots := make(map[string][]string)
@@ -140,6 +113,16 @@ func (r *Report) checkBackends(hosts map[string]*alaye.Host, opts Options) {
 	r.checkRoots(roots, opts)
 }
 
+func (r *Report) checkConnections(g *alaye.Global, hosts map[string]*alaye.Host, opts Options) {
+	r.checkAdmin(g, opts.Timeout)
+	r.checkBackends(hosts, opts)
+	r.checkRelayAgents(hosts, opts)
+	if g.Gossip.Enabled.Active() && len(g.Gossip.Seeds) > 0 {
+		r.add("Connections", "Gossip seeds", Info,
+			fmt.Sprintf("%d seed(s) configured; gossip UDP is not probed", len(g.Gossip.Seeds)), "")
+	}
+}
+
 func (r *Report) checkRelayAgents(hosts map[string]*alaye.Host, opts Options) {
 	targets := make(map[string][]string)
 	for _, key := range sortedHostKeys(hosts) {
@@ -155,6 +138,47 @@ func (r *Report) checkRelayAgents(hosts map[string]*alaye.Host, opts Options) {
 		}
 	}
 	r.checkTargets("Relay agents", targets, opts)
+}
+
+func (r *Report) checkRoots(roots map[string][]string, opts Options) {
+	if len(roots) == 0 {
+		r.add("Connections", "Web roots", Info, "none configured", "")
+		return
+	}
+	keys := make([]string, 0, len(roots))
+	for key := range roots {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	ok := 0
+	bad := make([]string, 0)
+	for _, root := range keys {
+		if fi, err := os.Stat(root); err != nil {
+			bad = append(bad, root+": "+err.Error())
+			continue
+		} else if !fi.IsDir() {
+			bad = append(bad, root+": not a directory")
+			continue
+		}
+		ok++
+	}
+	status, fix := Pass, ""
+	switch {
+	case ok == 0:
+		status, fix = Fail, "create the web root or fix web.root"
+	case len(bad) > 0:
+		status, fix = Warn, "some web roots are missing"
+	}
+	detail := fmt.Sprintf("%d/%d readable", ok, len(keys))
+	if len(bad) > 0 {
+		show := bad
+		if !opts.Verbose && len(show) > 3 {
+			show = append(append([]string{}, show[:3]...), fmt.Sprintf("(+%d more)", len(bad)-3))
+		}
+		detail += "; missing: " + strings.Join(show, "; ")
+	}
+	r.add("Connections", "Web roots", status, detail, fix)
 }
 
 func (r *Report) checkTargets(name string, targets map[string][]string, opts Options) {
@@ -202,45 +226,21 @@ func (r *Report) checkTargets(name string, targets map[string][]string, opts Opt
 	r.add("Connections", name, status, detail, fix)
 }
 
-func (r *Report) checkRoots(roots map[string][]string, opts Options) {
-	if len(roots) == 0 {
-		r.add("Connections", "Web roots", Info, "none configured", "")
-		return
+func getURL(client *http.Client, raw string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil {
+		return 0, nil, err
 	}
-	keys := make([]string, 0, len(roots))
-	for key := range roots {
-		keys = append(keys, key)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
 	}
-	sort.Strings(keys)
-
-	ok := 0
-	bad := make([]string, 0)
-	for _, root := range keys {
-		if fi, err := os.Stat(root); err != nil {
-			bad = append(bad, root+": "+err.Error())
-			continue
-		} else if !fi.IsDir() {
-			bad = append(bad, root+": not a directory")
-			continue
-		}
-		ok++
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return resp.StatusCode, nil, err
 	}
-	status, fix := Pass, ""
-	switch {
-	case ok == 0:
-		status, fix = Fail, "create the web root or fix web.root"
-	case len(bad) > 0:
-		status, fix = Warn, "some web roots are missing"
-	}
-	detail := fmt.Sprintf("%d/%d readable", ok, len(keys))
-	if len(bad) > 0 {
-		show := bad
-		if !opts.Verbose && len(show) > 3 {
-			show = append(append([]string{}, show[:3]...), fmt.Sprintf("(+%d more)", len(bad)-3))
-		}
-		detail += "; missing: " + strings.Join(show, "; ")
-	}
-	r.add("Connections", "Web roots", status, detail, fix)
+	return resp.StatusCode, body, nil
 }
 
 // targetAddress converts a backend/agent address to a host:port dial target.

@@ -8,21 +8,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/woos"
 )
 
-func TestH3Middleware_HeaderAdded(t *testing.T) {
-	handler := AdvertiseHTTP3("443")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-	altSvc := w.Header().Get("Alt-Svc")
-	if altSvc != `h3=":443"; ma=2592000` {
-		t.Errorf("Expected Alt-Svc header, got %q", altSvc)
-	}
-}
-
 func TestExtractPort_Various(t *testing.T) {
 	tests := []struct {
 		addr     string
@@ -39,6 +24,21 @@ func TestExtractPort_Various(t *testing.T) {
 		if port != tt.expected {
 			t.Errorf("For %q, expected %q, got %q", tt.addr, tt.expected, port)
 		}
+	}
+}
+
+func TestH3Middleware_HeaderAdded(t *testing.T) {
+	handler := AdvertiseHTTP3("443")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+	altSvc := w.Header().Get("Alt-Svc")
+	if altSvc != `h3=":443"; ma=2592000` {
+		t.Errorf("Expected Alt-Svc header, got %q", altSvc)
 	}
 }
 

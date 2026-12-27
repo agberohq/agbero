@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/go-chi/chi/v5"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 const secretHost = `{
@@ -30,15 +31,6 @@ const secretHost = `{
   }]
 }`
 
-func hostRequest(t *testing.T, r chi.Router, method, url, contentType string, body []byte) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(method, url, bytes.NewReader(body))
-	req.Header.Set("Content-Type", contentType)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	return w
-}
-
 func hostBody(t *testing.T, domain string, config []byte) []byte {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{"domain": domain, "config": json.RawMessage(config)})
@@ -46,6 +38,15 @@ func hostBody(t *testing.T, domain string, config []byte) []byte {
 		t.Fatal(err)
 	}
 	return body
+}
+
+func hostRequest(t *testing.T, r chi.Router, method, url, contentType string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, url, bytes.NewReader(body))
+	req.Header.Set("Content-Type", contentType)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
 }
 
 func requireSecrets(t *testing.T, text string) {
@@ -60,6 +61,44 @@ func requireSecrets(t *testing.T, text string) {
 	}
 	if strings.Contains(text, expect.RedactedText) || strings.Contains(text, "***") {
 		t.Errorf("a placeholder was written:\n%s", text)
+	}
+}
+
+func TestHostSave_AcceptsTCPOnlyHost(t *testing.T) {
+	_, _, shared, cleanup := setupTestHost(t)
+	defer cleanup()
+	r := chi.NewRouter()
+	HostHandler(shared, r)
+
+	good := `{"domains":["db.example.com"],"proxies":[{"enabled":"on","name":"pg","listen":":15432","backends":[{"address":"127.0.0.1:5432"}]}]}`
+	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "db.example.com", []byte(good))); w.Code != http.StatusOK {
+		t.Fatalf("tcp host refused: %d %s", w.Code, w.Body)
+	}
+	shown := getHostJSON(t, r, "db.example.com")
+	if code, body := previewJSON(t, r, "db.example.com", shown, true); code != http.StatusOK || !bytes.Contains(body, []byte(`"identical":true`)) {
+		t.Fatalf("tcp host does not round-trip: %d %s", code, body)
+	}
+	bad := strings.Replace(good, `":15432"`, `"15432"`, 1)
+	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "db.example.com", []byte(bad))); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad listen address accepted: %d %s", w.Code, w.Body)
+	}
+}
+
+// A new host under a wildcard must not inherit the wildcard host's credentials.
+func TestHostSave_DoesNotBorrowWildcardSecrets(t *testing.T) {
+	_, _, shared, cleanup := setupTestHost(t)
+	defer cleanup()
+	r := chi.NewRouter()
+	HostHandler(shared, r)
+
+	wild := strings.Replace(secretHost, "secret.example.com", "*.example.com", 1)
+	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "*.example.com", []byte(wild))); w.Code != http.StatusOK {
+		t.Fatalf("create wildcard: %d %s", w.Code, w.Body)
+	}
+	fresh := strings.Replace(secretHost, "real-jwt-secret-0123456789", "***", 1)
+	w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "secret.example.com", []byte(fresh)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("placeholder was filled from the wildcard host: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -131,43 +170,5 @@ route "/" {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("HCL with %s: %d %s", placeholder, w.Code, w.Body)
 		}
-	}
-}
-
-// A new host under a wildcard must not inherit the wildcard host's credentials.
-func TestHostSave_DoesNotBorrowWildcardSecrets(t *testing.T) {
-	_, _, shared, cleanup := setupTestHost(t)
-	defer cleanup()
-	r := chi.NewRouter()
-	HostHandler(shared, r)
-
-	wild := strings.Replace(secretHost, "secret.example.com", "*.example.com", 1)
-	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "*.example.com", []byte(wild))); w.Code != http.StatusOK {
-		t.Fatalf("create wildcard: %d %s", w.Code, w.Body)
-	}
-	fresh := strings.Replace(secretHost, "real-jwt-secret-0123456789", "***", 1)
-	w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "secret.example.com", []byte(fresh)))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("placeholder was filled from the wildcard host: %d %s", w.Code, w.Body)
-	}
-}
-
-func TestHostSave_AcceptsTCPOnlyHost(t *testing.T) {
-	_, _, shared, cleanup := setupTestHost(t)
-	defer cleanup()
-	r := chi.NewRouter()
-	HostHandler(shared, r)
-
-	good := `{"domains":["db.example.com"],"proxies":[{"enabled":"on","name":"pg","listen":":15432","backends":[{"address":"127.0.0.1:5432"}]}]}`
-	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "db.example.com", []byte(good))); w.Code != http.StatusOK {
-		t.Fatalf("tcp host refused: %d %s", w.Code, w.Body)
-	}
-	shown := getHostJSON(t, r, "db.example.com")
-	if code, body := previewJSON(t, r, "db.example.com", shown, true); code != http.StatusOK || !bytes.Contains(body, []byte(`"identical":true`)) {
-		t.Fatalf("tcp host does not round-trip: %d %s", code, body)
-	}
-	bad := strings.Replace(good, `":15432"`, `"15432"`, 1)
-	if w := hostRequest(t, r, http.MethodPost, "/discovery", "application/json", hostBody(t, "db.example.com", []byte(bad))); w.Code != http.StatusBadRequest {
-		t.Fatalf("bad listen address accepted: %d %s", w.Code, w.Body)
 	}
 }

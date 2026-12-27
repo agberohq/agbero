@@ -18,7 +18,9 @@ func SocketPath(dataDir string) string {
 	return `\\.\pipe\agbero-` + hex.EncodeToString(sum[:8])
 }
 
-func prepareControlPath(string) error { return nil }
+func dialControl(path string, timeout time.Duration) (net.Conn, error) {
+	return winio.DialPipe(path, &timeout)
+}
 
 func listenControl(path string) (net.Listener, error) {
 	return winio.ListenPipe(path, &winio.PipeConfig{
@@ -26,9 +28,8 @@ func listenControl(path string) (net.Listener, error) {
 	})
 }
 
-func dialControl(path string, timeout time.Duration) (net.Conn, error) {
-	return winio.DialPipe(path, &timeout)
-}
+func prepareControlPath(string) error { return nil }
+
+func removeControlPath(string) error { return nil }
 
 func secureControlPath(string) error { return nil }
-func removeControlPath(string) error { return nil }

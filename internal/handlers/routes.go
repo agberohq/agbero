@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -21,7 +23,7 @@ import (
 	"github.com/agberohq/agbero/internal/handlers/web"
 	"github.com/agberohq/agbero/internal/handlers/xhttp"
 	"github.com/agberohq/agbero/internal/handlers/xserverless"
-	resource "github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/middleware/attic"
 	"github.com/agberohq/agbero/internal/middleware/auth"
 	"github.com/agberohq/agbero/internal/middleware/compress"
@@ -35,7 +37,6 @@ import (
 	"github.com/agberohq/agbero/internal/middleware/waf"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
 	"github.com/agberohq/agbero/internal/pkg/wellknown"
-	"github.com/olekukonko/ll"
 )
 
 type Route struct {
@@ -84,109 +85,194 @@ func NewRoute(cfg resource.Proxy, route *alaye.Route) *Route {
 	return wrapHandler(cfg, route, primary)
 }
 
-// routeStreams reports whether any backend on the route opts into streaming.
-func routeStreams(route *alaye.Route) bool {
-	for _, s := range route.Backends.Servers {
-		if s.Streaming.Enabled.Active() {
-			return true
+func (h *Route) Close() error {
+	if h.Proxy != nil {
+		h.Proxy.Stop()
+	}
+	if len(h.Backends) > 0 {
+		drainTimeout := def.DefaultTransportDrainTimeout
+		if h.global != nil && h.global.Timeouts.Read > 0 {
+			drainTimeout = max(
+				h.global.Timeouts.Read.StdDuration()+def.DefaultTransportResponseHeaderTimeout,
+				def.DefaultTransportDrainTimeout,
+			)
+		}
+		for _, b := range h.Backends {
+			if b != nil {
+				be := b
+				go func() {
+					be.Drain(drainTimeout)
+					be.Stop()
+				}()
+			}
 		}
 	}
-	return false
+	return nil
 }
 
-func wrapHandler(cfg resource.Proxy, route *alaye.Route, primary http.Handler) *Route {
-	chain := primary
-	ipMgr := zulu.NewIPManager(cfg.Global.Security.Allow.Proxies)
-
-	// ORDERING INVARIANT — read before adding middleware here.
-	//
-	// This function builds the chain by wrapping: the FIRST middleware applied is
-	// the INNERMOST one and therefore the LAST to see a request. The cache must be
-	// innermost so that authentication, IP allow-lists, WAF, firewall and rate
-	// limiting all run (and can short-circuit) before a cached response can be
-	// served. When attic was applied after the auth block it ran *outside* them,
-	// which let an anonymous request receive a response cached for an authenticated
-	// user (cache key carries no identity material).
-	//
-	// Execution order, outermost first:
-	//   rewrite -> cors -> errorpages -> headers -> compress -> waf -> firewall
-	//   -> ratelimit -> oauth -> forward_auth -> basic -> jwt -> ipallow
-	//   -> cache(attic) -> backend/web/serverless
-	//
-	// Pass resource.Background pool so stale-while-revalidate revalidation
-	// is submitted to an accountable pool that drains cleanly on shutdown.
-	chain = attic.New(&route.Cache, cfg.Resource.Logger,
-		attic.WithPool(cfg.Resource.Background),
-	)(chain)
-
-	if len(route.AllowedIPs) > 0 {
-		chain = ipallow.New(route.AllowedIPs, cfg.Resource.Logger, ipMgr)(chain)
+func (h *Route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h == nil || h.handler == nil {
+		http.Error(w, "route handler not initialized", http.StatusBadGateway)
+		return
 	}
-	chain = auth.JWT(&route.JWTAuth)(chain)
-	chain = auth.Basic(&route.BasicAuth, cfg.Resource.Logger)(chain)
-	chain = auth.Protect(&route.Protect, route.Path, cfg.Resource, cfg.Resource.Logger)(chain)
-	chain = auth.Forward(cfg.Resource, &route.ForwardAuth)(chain)
-	chain = auth.OAuth(&route.OAuth)(chain)
+	h.handler.ServeHTTP(w, r)
+}
 
-	if rl := buildRouteLimiter(&route.RateLimit, &cfg.Global.RateLimits, ipMgr, cfg.SharedState, cfg.Resource.Logger); rl != nil {
-		chain = rl.Handler(chain)
-	}
-
-	// Route-level Firewall: after rate limiting, before WAF. The global
-	// firewall engine is reused here with the per-route FirewallRoute context
-	// so that route-specific rules (IP blocks, UA bans, etc.) are enforced.
-	// Without this, route.Firewall configuration is silently ignored.
-	if cfg.Firewall != nil && route.Firewall.Status.Active() {
-		chain = cfg.Firewall.Handler(chain, &route.Firewall)
-	}
-
-	// WAF: after rate limiting, before cache. Blocked requests never hit the backend or cache.
-	wafEngine, err := waf.NewForRoute(waf.RouteConfig{
-		Global: &cfg.Global.Security.WAF,
-		Route:  &route.WAF,
-		Logger: cfg.Resource.Logger,
-	})
-	if err != nil {
-		cfg.Resource.Logger.Fields("path", route.Path, "err", err).Error("waf: failed to build engine, skipping")
-	}
-	chain = wafEngine.Middleware(chain) // nil-safe: no-op when wafEngine is nil
-
-	chain = headers.Headers(&route.Headers)(chain)
-	chain = compress.Compress(route)(chain)
-
-	errCfg := errorpages.Config{
-		RoutePages:  route.ErrorPages,
-		HostPages:   cfg.Host.ErrorPages,
-		GlobalPages: cfg.Global.ErrorPages,
-	}
-	chain = errorpages.New(errCfg)(chain)
-	chain = cors.New(&route.CORS)(chain)
-	chain = rewrite.New(cfg.Resource.Logger, route.StripPrefixes, route.Rewrites)(chain)
-
-	// A streaming route must outlive the listener's WriteTimeout (a deadline on
-	// the entire response write) and ReadTimeout (the entire request read).
-	// Clear both here, outermost in the chain: the Coraza WAF wrapper below this
-	// point does not implement Unwrap(), so http.ResponseController cannot reach
-	// the connection from the backend handler. The route's timeouts.request still
-	// bounds the handler context.
-	inner := chain
-	chain = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if routeStreams(route) {
-			rc := http.NewResponseController(w)
-			_ = rc.SetWriteDeadline(time.Time{})
-			_ = rc.SetReadDeadline(time.Time{})
-		}
-		// SSE is self-identifying: clear the deadlines when the Content-Type
-		// arrives, so a route that forgot the streaming flag still streams.
-		inner.ServeHTTP(newSSEDeadlineWriter(w), r)
-	})
-
+func FallbackRoute(msg string) *Route {
 	return &Route{
-		handler:  chain,
-		ipMgr:    ipMgr,
-		global:   cfg.Global,
-		resource: cfg.Resource,
+		handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, msg, http.StatusBadGateway)
+		}),
 	}
+}
+
+func buildFallbackHandler(fallback *alaye.Fallback, logger *ll.Logger, transport ...http.RoundTripper) http.Handler {
+	var rt http.RoundTripper = http.DefaultTransport
+	if len(transport) > 0 && transport[0] != nil {
+		rt = transport[0]
+	}
+	switch strings.ToLower(fallback.Type) {
+	case "static":
+		body := []byte(fallback.Body)
+		contentType := fallback.ContentType
+		statusCode := fallback.StatusCode
+		cacheTTL := fallback.CacheTTL
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if contentType != "" {
+				w.Header().Set("Content-Type", contentType)
+			}
+			if cacheTTL > 0 {
+				w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(cacheTTL))
+			}
+			w.WriteHeader(statusCode)
+			if len(body) > 0 {
+				_, _ = w.Write(body)
+			}
+		})
+	case "redirect":
+		redirectURL := fallback.RedirectURL
+		statusCode := fallback.StatusCode
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, redirectURL, statusCode)
+		})
+	case "proxy":
+		proxyURL, err := url.Parse(fallback.ProxyURL)
+		if err != nil {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "Fallback configuration error", http.StatusInternalServerError)
+			})
+		}
+		proxy := &httputil.ReverseProxy{
+			Transport: rt,
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetXForwarded()
+				pr.SetURL(proxyURL)
+			},
+		}
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			logger.Fields("err", err, "fallback_proxy", fallback.ProxyURL).Error("fallback proxy failed")
+			http.Error(w, "Fallback service unavailable", http.StatusBadGateway)
+		}
+		return proxy
+	default:
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+		})
+	}
+}
+
+func buildNonceStores(route *alaye.Route) map[string]*nonce.Store {
+	stores := make(map[string]*nonce.Store)
+	for _, r := range route.Serverless.Replay {
+		if r.Enabled.Active() && r.IsReplayMode() && r.Auth.Enabled.Active() && r.Auth.Method == "meta" {
+			stores[r.Name] = nonce.NewStore(0)
+		}
+	}
+	return stores
+}
+
+func buildRouteLimiter(rlc *alaye.RateRoute, global *alaye.RateGlobal, ipMgr *zulu.IPManager, sharedState woos.SharedState, logger ...*ll.Logger) *ratelimit.RateLimiter {
+	if rlc == nil || (!rlc.Enabled.Active() && rlc.UsePolicy == "") {
+		return nil
+	}
+	ttl := def.DefaultRateTTL
+	maxEntries := def.DefaultRateMaxEntries
+	if global != nil {
+		if global.TTL > 0 {
+			ttl = global.TTL.StdDuration()
+		}
+		if global.MaxEntries > 0 {
+			maxEntries = global.MaxEntries
+		}
+	}
+	var rules []alaye.RateRule
+	if rlc.UsePolicy != "" && global != nil {
+		for _, pol := range global.Policies {
+			if pol.Name == rlc.UsePolicy {
+				rules = append(rules, alaye.RateRule{
+					Name:     pol.Name,
+					Requests: pol.Requests,
+					Window:   pol.Window,
+					Burst:    pol.Burst,
+					Key:      pol.Key,
+				})
+				break
+			}
+		}
+	}
+	if rlc.Rule.Enabled.Active() {
+		rules = append(rules, rlc.Rule)
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	policy := func(r *http.Request) (bucket string, pol ratelimit.RatePolicy, ok bool) {
+		p := r.URL.Path
+		if wellknown.IsACMEChallengePrefix(p) {
+			return "", ratelimit.RatePolicy{}, false
+		}
+		for _, rule := range rules {
+			if len(rule.Methods) > 0 {
+				methodMatch := false
+				for _, m := range rule.Methods {
+					if strings.EqualFold(m, r.Method) {
+						methodMatch = true
+						break
+					}
+				}
+				if !methodMatch {
+					continue
+				}
+			}
+			if len(rule.Prefixes) > 0 {
+				prefixMatch := false
+				for _, pref := range rule.Prefixes {
+					if strings.HasPrefix(p, pref) {
+						prefixMatch = true
+						break
+					}
+				}
+				if !prefixMatch {
+					continue
+				}
+			}
+			return rule.Name, ratelimit.RatePolicy{
+				Requests: rule.Requests,
+				Window:   rule.Window.StdDuration(),
+				Burst:    rule.Burst,
+				KeySpec:  rule.Key,
+			}, true
+		}
+		return "", ratelimit.RatePolicy{}, false
+	}
+	return ratelimit.New(ratelimit.Config{
+		TTL:         ttl,
+		MaxEntries:  maxEntries,
+		Policy:      policy,
+		IPManager:   ipMgr,
+		SharedState: sharedState,
+		Logger:      optionalLogger(logger),
+	})
 }
 
 func newProxyRoute(cfg resource.Proxy, route *alaye.Route) *Route {
@@ -293,35 +379,11 @@ func newProxyRoute(cfg resource.Proxy, route *alaye.Route) *Route {
 	return wrapHandler(cfg, route, loadBalancer)
 }
 
-func (h *Route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.handler == nil {
-		http.Error(w, "route handler not initialized", http.StatusBadGateway)
-		return
-	}
-	h.handler.ServeHTTP(w, r)
-}
-
-func (h *Route) Close() error {
-	if h.Proxy != nil {
-		h.Proxy.Stop()
-	}
-	if len(h.Backends) > 0 {
-		drainTimeout := def.DefaultTransportDrainTimeout
-		if h.global != nil && h.global.Timeouts.Read > 0 {
-			drainTimeout = max(
-				h.global.Timeouts.Read.StdDuration()+def.DefaultTransportResponseHeaderTimeout,
-				def.DefaultTransportDrainTimeout,
-			)
-		}
-		for _, b := range h.Backends {
-			if b != nil {
-				be := b
-				go func() {
-					be.Drain(drainTimeout)
-					be.Stop()
-				}()
-			}
-		}
+// optionalLogger returns the first logger passed to a variadic logger argument,
+// or nil so ratelimit.New falls back to a disabled logger.
+func optionalLogger(loggers []*ll.Logger) *ll.Logger {
+	if len(loggers) > 0 {
+		return loggers[0]
 	}
 	return nil
 }
@@ -334,172 +396,6 @@ func resolveFallback(routeFallback, globalFallback *alaye.Fallback) *alaye.Fallb
 		return globalFallback
 	}
 	return routeFallback
-}
-
-func buildFallbackHandler(fallback *alaye.Fallback, logger *ll.Logger, transport ...http.RoundTripper) http.Handler {
-	var rt http.RoundTripper = http.DefaultTransport
-	if len(transport) > 0 && transport[0] != nil {
-		rt = transport[0]
-	}
-	switch strings.ToLower(fallback.Type) {
-	case "static":
-		body := []byte(fallback.Body)
-		contentType := fallback.ContentType
-		statusCode := fallback.StatusCode
-		cacheTTL := fallback.CacheTTL
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if contentType != "" {
-				w.Header().Set("Content-Type", contentType)
-			}
-			if cacheTTL > 0 {
-				w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(cacheTTL))
-			}
-			w.WriteHeader(statusCode)
-			if len(body) > 0 {
-				_, _ = w.Write(body)
-			}
-		})
-	case "redirect":
-		redirectURL := fallback.RedirectURL
-		statusCode := fallback.StatusCode
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, redirectURL, statusCode)
-		})
-	case "proxy":
-		proxyURL, err := url.Parse(fallback.ProxyURL)
-		if err != nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				http.Error(w, "Fallback configuration error", http.StatusInternalServerError)
-			})
-		}
-		proxy := &httputil.ReverseProxy{
-			Transport: rt,
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetXForwarded()
-				pr.SetURL(proxyURL)
-			},
-		}
-		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-			logger.Fields("err", err, "fallback_proxy", fallback.ProxyURL).Error("fallback proxy failed")
-			http.Error(w, "Fallback service unavailable", http.StatusBadGateway)
-		}
-		return proxy
-	default:
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
-		})
-	}
-}
-
-func FallbackRoute(msg string) *Route {
-	return &Route{
-		handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, msg, http.StatusBadGateway)
-		}),
-	}
-}
-
-func buildRouteLimiter(rlc *alaye.RateRoute, global *alaye.RateGlobal, ipMgr *zulu.IPManager, sharedState woos.SharedState, logger ...*ll.Logger) *ratelimit.RateLimiter {
-	if rlc == nil || (!rlc.Enabled.Active() && rlc.UsePolicy == "") {
-		return nil
-	}
-	ttl := def.DefaultRateTTL
-	maxEntries := def.DefaultRateMaxEntries
-	if global != nil {
-		if global.TTL > 0 {
-			ttl = global.TTL.StdDuration()
-		}
-		if global.MaxEntries > 0 {
-			maxEntries = global.MaxEntries
-		}
-	}
-	var rules []alaye.RateRule
-	if rlc.UsePolicy != "" && global != nil {
-		for _, pol := range global.Policies {
-			if pol.Name == rlc.UsePolicy {
-				rules = append(rules, alaye.RateRule{
-					Name:     pol.Name,
-					Requests: pol.Requests,
-					Window:   pol.Window,
-					Burst:    pol.Burst,
-					Key:      pol.Key,
-				})
-				break
-			}
-		}
-	}
-	if rlc.Rule.Enabled.Active() {
-		rules = append(rules, rlc.Rule)
-	}
-	if len(rules) == 0 {
-		return nil
-	}
-	policy := func(r *http.Request) (bucket string, pol ratelimit.RatePolicy, ok bool) {
-		p := r.URL.Path
-		if wellknown.IsACMEChallengePrefix(p) {
-			return "", ratelimit.RatePolicy{}, false
-		}
-		for _, rule := range rules {
-			if len(rule.Methods) > 0 {
-				methodMatch := false
-				for _, m := range rule.Methods {
-					if strings.EqualFold(m, r.Method) {
-						methodMatch = true
-						break
-					}
-				}
-				if !methodMatch {
-					continue
-				}
-			}
-			if len(rule.Prefixes) > 0 {
-				prefixMatch := false
-				for _, pref := range rule.Prefixes {
-					if strings.HasPrefix(p, pref) {
-						prefixMatch = true
-						break
-					}
-				}
-				if !prefixMatch {
-					continue
-				}
-			}
-			return rule.Name, ratelimit.RatePolicy{
-				Requests: rule.Requests,
-				Window:   rule.Window.StdDuration(),
-				Burst:    rule.Burst,
-				KeySpec:  rule.Key,
-			}, true
-		}
-		return "", ratelimit.RatePolicy{}, false
-	}
-	return ratelimit.New(ratelimit.Config{
-		TTL:         ttl,
-		MaxEntries:  maxEntries,
-		Policy:      policy,
-		IPManager:   ipMgr,
-		SharedState: sharedState,
-		Logger:      optionalLogger(logger),
-	})
-}
-
-// optionalLogger returns the first logger passed to a variadic logger argument,
-// or nil so ratelimit.New falls back to a disabled logger.
-func optionalLogger(loggers []*ll.Logger) *ll.Logger {
-	if len(loggers) > 0 {
-		return loggers[0]
-	}
-	return nil
-}
-
-func buildNonceStores(route *alaye.Route) map[string]*nonce.Store {
-	stores := make(map[string]*nonce.Store)
-	for _, r := range route.Serverless.Replay {
-		if r.Enabled.Active() && r.IsReplayMode() && r.Auth.Enabled.Active() && r.Auth.Method == "meta" {
-			stores[r.Name] = nonce.NewStore(0)
-		}
-	}
-	return stores
 }
 
 // resolveTunnelPool returns the tunnel.Pool for a backend block, or nil if
@@ -527,4 +423,109 @@ func resolveTunnelPool(b alaye.Backend, pools map[string]*tunnel.Pool, logger *l
 	}
 	// No tunnel configured — direct connection.
 	return nil, nil
+}
+
+// routeStreams reports whether any backend on the route opts into streaming.
+func routeStreams(route *alaye.Route) bool {
+	for _, s := range route.Backends.Servers {
+		if s.Streaming.Enabled.Active() {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapHandler(cfg resource.Proxy, route *alaye.Route, primary http.Handler) *Route {
+	chain := primary
+	ipMgr := zulu.NewIPManager(cfg.Global.Security.Allow.Proxies)
+
+	// ORDERING INVARIANT — read before adding middleware here.
+	//
+	// This function builds the chain by wrapping: the FIRST middleware applied is
+	// the INNERMOST one and therefore the LAST to see a request. The cache must be
+	// innermost so that authentication, IP allow-lists, WAF, firewall and rate
+	// limiting all run (and can short-circuit) before a cached response can be
+	// served. When attic was applied after the auth block it ran *outside* them,
+	// which let an anonymous request receive a response cached for an authenticated
+	// user (cache key carries no identity material).
+	//
+	// Execution order, outermost first:
+	//   rewrite -> cors -> errorpages -> headers -> compress -> waf -> firewall
+	//   -> ratelimit -> oauth -> forward_auth -> basic -> jwt -> ipallow
+	//   -> cache(attic) -> backend/web/serverless
+	//
+	// Pass resource.Background pool so stale-while-revalidate revalidation
+	// is submitted to an accountable pool that drains cleanly on shutdown.
+	chain = attic.New(&route.Cache, cfg.Resource.Logger,
+		attic.WithPool(cfg.Resource.Background),
+	)(chain)
+
+	if len(route.AllowedIPs) > 0 {
+		chain = ipallow.New(route.AllowedIPs, cfg.Resource.Logger, ipMgr)(chain)
+	}
+	chain = auth.JWT(&route.JWTAuth)(chain)
+	chain = auth.Basic(&route.BasicAuth, cfg.Resource.Logger)(chain)
+	chain = auth.Protect(&route.Protect, route.Path, cfg.Resource, cfg.Resource.Logger)(chain)
+	chain = auth.Forward(cfg.Resource, &route.ForwardAuth)(chain)
+	chain = auth.OAuth(&route.OAuth)(chain)
+
+	if rl := buildRouteLimiter(&route.RateLimit, &cfg.Global.RateLimits, ipMgr, cfg.SharedState, cfg.Resource.Logger); rl != nil {
+		chain = rl.Handler(chain)
+	}
+
+	// Route-level Firewall: after rate limiting, before WAF. The global
+	// firewall engine is reused here with the per-route FirewallRoute context
+	// so that route-specific rules (IP blocks, UA bans, etc.) are enforced.
+	// Without this, route.Firewall configuration is silently ignored.
+	if cfg.Firewall != nil && route.Firewall.Status.Active() {
+		chain = cfg.Firewall.Handler(chain, &route.Firewall)
+	}
+
+	// WAF: after rate limiting, before cache. Blocked requests never hit the backend or cache.
+	wafEngine, err := waf.NewForRoute(waf.RouteConfig{
+		Global: &cfg.Global.Security.WAF,
+		Route:  &route.WAF,
+		Logger: cfg.Resource.Logger,
+	})
+	if err != nil {
+		cfg.Resource.Logger.Fields("path", route.Path, "err", err).Error("waf: failed to build engine, skipping")
+	}
+	chain = wafEngine.Middleware(chain) // nil-safe: no-op when wafEngine is nil
+
+	chain = headers.Headers(&route.Headers)(chain)
+	chain = compress.Compress(route)(chain)
+
+	errCfg := errorpages.Config{
+		RoutePages:  route.ErrorPages,
+		HostPages:   cfg.Host.ErrorPages,
+		GlobalPages: cfg.Global.ErrorPages,
+	}
+	chain = errorpages.New(errCfg)(chain)
+	chain = cors.New(&route.CORS)(chain)
+	chain = rewrite.New(cfg.Resource.Logger, route.StripPrefixes, route.Rewrites)(chain)
+
+	// A streaming route must outlive the listener's WriteTimeout (a deadline on
+	// the entire response write) and ReadTimeout (the entire request read).
+	// Clear both here, outermost in the chain: the Coraza WAF wrapper below this
+	// point does not implement Unwrap(), so http.ResponseController cannot reach
+	// the connection from the backend handler. The route's timeouts.request still
+	// bounds the handler context.
+	inner := chain
+	chain = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if routeStreams(route) {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Time{})
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+		// SSE is self-identifying: clear the deadlines when the Content-Type
+		// arrives, so a route that forgot the streaming flag still streams.
+		inner.ServeHTTP(newSSEDeadlineWriter(w), r)
+	})
+
+	return &Route{
+		handler:  chain,
+		ipMgr:    ipMgr,
+		global:   cfg.Global,
+		resource: cfg.Resource,
+	}
 }

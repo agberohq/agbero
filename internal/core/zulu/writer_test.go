@@ -85,107 +85,6 @@ func (m *mockHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return client, rw, nil
 }
 
-func TestResponseWriter_ReadFrom_NoInfiniteRecursion(t *testing.T) {
-	underlying := &dumbWriter{}
-
-	wrapper := &ResponseWriter{
-		ResponseWriter: underlying,
-		StatusCode:     200,
-	}
-
-	srcData := "Hello, World! This simulates a static file or proxy body."
-	reader := onlyReader{strings.NewReader(srcData)}
-
-	n, err := wrapper.ReadFrom(reader)
-
-	if err != nil {
-		t.Fatalf("ReadFrom returned error: %v", err)
-	}
-	if n != int64(len(srcData)) {
-		t.Errorf("Expected %d bytes written, got %d", len(srcData), n)
-	}
-	if wrapper.BytesWritten != int64(len(srcData)) {
-		t.Errorf("Wrapper metric BytesWritten mismatch. Expected %d, got %d", len(srcData), wrapper.BytesWritten)
-	}
-	if underlying.buf.String() != srcData {
-		t.Errorf("Underlying writer did not receive correct data")
-	}
-}
-
-func TestResponseWriter_ReadFrom_FastPath(t *testing.T) {
-	underlying := &mockReaderFrom{
-		dumbWriter: dumbWriter{buf: &bytes.Buffer{}},
-	}
-
-	wrapper := &ResponseWriter{
-		ResponseWriter: underlying,
-		StatusCode:     200,
-	}
-
-	srcData := "Fast Path Data"
-	reader := strings.NewReader(srcData)
-
-	n, err := wrapper.ReadFrom(reader)
-
-	if err != nil {
-		t.Fatalf("ReadFrom error: %v", err)
-	}
-	if !underlying.readFromCalled {
-		t.Error("Expected underlying ReadFrom to be called (Fast Path optimization failed)")
-	}
-	if n != int64(len(srcData)) {
-		t.Errorf("Bytes mismatch: %d", n)
-	}
-}
-
-func TestResponseWriter_WriteHeader_WritesOnce(t *testing.T) {
-	u := &dumbWriter{}
-	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
-
-	rw.WriteHeader(http.StatusCreated)
-	rw.WriteHeader(http.StatusInternalServerError) // must be ignored
-
-	if rw.StatusCode != http.StatusCreated {
-		t.Errorf("StatusCode = %d, want %d", rw.StatusCode, http.StatusCreated)
-	}
-	if u.code != http.StatusCreated {
-		t.Errorf("underlying code = %d, want %d", u.code, http.StatusCreated)
-	}
-	if !rw.WroteHeader {
-		t.Error("WroteHeader should be true after first WriteHeader")
-	}
-}
-
-func TestResponseWriter_Write_SetsDefaultStatus(t *testing.T) {
-	u := &dumbWriter{}
-	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
-
-	_, _ = rw.Write([]byte("hello"))
-
-	if u.code != http.StatusOK {
-		t.Errorf("implicit WriteHeader = %d, want 200", u.code)
-	}
-	if rw.BytesWritten != 5 {
-		t.Errorf("BytesWritten = %d, want 5", rw.BytesWritten)
-	}
-}
-
-func TestResponseWriter_Write_AccumulatesBytes(t *testing.T) {
-	u := &dumbWriter{}
-	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
-
-	for _, chunk := range []string{"foo", "bar", "baz"} {
-		_, _ = rw.Write([]byte(chunk))
-	}
-
-	if rw.BytesWritten != 9 {
-		t.Errorf("BytesWritten = %d, want 9", rw.BytesWritten)
-	}
-	if u.buf.String() != "foobarbaz" {
-		t.Errorf("body = %q, want %q", u.buf.String(), "foobarbaz")
-	}
-}
-
 func TestResponseWriter_Flush_DelegatesWhenSupported(t *testing.T) {
 	u := &mockFlusher{}
 	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
@@ -228,18 +127,11 @@ func TestResponseWriter_Hijack_Delegates(t *testing.T) {
 	conn.Close()
 }
 
-// TestResponseWriter_Hijack_PropagatesError verifies that errors returned by
-// the underlying Hijacker are surfaced rather than swallowed.
-func TestResponseWriter_Hijack_PropagatesError(t *testing.T) {
-	want := errors.New("hijack failed: connection already closed")
-	u := &mockHijacker{hijackErr: want}
-	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
-
-	_, _, err := rw.Hijack()
-
-	if !errors.Is(err, want) {
-		t.Errorf("Hijack() error = %v, want %v", err, want)
-	}
+// TestResponseWriter_Hijack_ImplementsInterface is a compile-time assertion
+// that *ResponseWriter satisfies http.Hijacker. If this assignment compiles,
+// the interface is fully implemented.
+func TestResponseWriter_Hijack_ImplementsInterface(t *testing.T) {
+	var _ http.Hijacker = &ResponseWriter{}
 }
 
 // TestResponseWriter_Hijack_NotSupported verifies that when the underlying
@@ -260,11 +152,18 @@ func TestResponseWriter_Hijack_NotSupported(t *testing.T) {
 	}
 }
 
-// TestResponseWriter_Hijack_ImplementsInterface is a compile-time assertion
-// that *ResponseWriter satisfies http.Hijacker. If this assignment compiles,
-// the interface is fully implemented.
-func TestResponseWriter_Hijack_ImplementsInterface(t *testing.T) {
-	var _ http.Hijacker = &ResponseWriter{}
+// TestResponseWriter_Hijack_PropagatesError verifies that errors returned by
+// the underlying Hijacker are surfaced rather than swallowed.
+func TestResponseWriter_Hijack_PropagatesError(t *testing.T) {
+	want := errors.New("hijack failed: connection already closed")
+	u := &mockHijacker{hijackErr: want}
+	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
+
+	_, _, err := rw.Hijack()
+
+	if !errors.Is(err, want) {
+		t.Errorf("Hijack() error = %v, want %v", err, want)
+	}
 }
 
 func TestResponseWriter_HijackCountsTunnelBytes(t *testing.T) {
@@ -298,5 +197,106 @@ func TestResponseWriter_HijackCountsTunnelBytes(t *testing.T) {
 	}
 	if got := rw.HijackedBytesIn.Load(); got != 2 {
 		t.Fatalf("hijacked bytes in = %d, want 2", got)
+	}
+}
+
+func TestResponseWriter_ReadFrom_FastPath(t *testing.T) {
+	underlying := &mockReaderFrom{
+		dumbWriter: dumbWriter{buf: &bytes.Buffer{}},
+	}
+
+	wrapper := &ResponseWriter{
+		ResponseWriter: underlying,
+		StatusCode:     200,
+	}
+
+	srcData := "Fast Path Data"
+	reader := strings.NewReader(srcData)
+
+	n, err := wrapper.ReadFrom(reader)
+
+	if err != nil {
+		t.Fatalf("ReadFrom error: %v", err)
+	}
+	if !underlying.readFromCalled {
+		t.Error("Expected underlying ReadFrom to be called (Fast Path optimization failed)")
+	}
+	if n != int64(len(srcData)) {
+		t.Errorf("Bytes mismatch: %d", n)
+	}
+}
+
+func TestResponseWriter_ReadFrom_NoInfiniteRecursion(t *testing.T) {
+	underlying := &dumbWriter{}
+
+	wrapper := &ResponseWriter{
+		ResponseWriter: underlying,
+		StatusCode:     200,
+	}
+
+	srcData := "Hello, World! This simulates a static file or proxy body."
+	reader := onlyReader{strings.NewReader(srcData)}
+
+	n, err := wrapper.ReadFrom(reader)
+
+	if err != nil {
+		t.Fatalf("ReadFrom returned error: %v", err)
+	}
+	if n != int64(len(srcData)) {
+		t.Errorf("Expected %d bytes written, got %d", len(srcData), n)
+	}
+	if wrapper.BytesWritten != int64(len(srcData)) {
+		t.Errorf("Wrapper metric BytesWritten mismatch. Expected %d, got %d", len(srcData), wrapper.BytesWritten)
+	}
+	if underlying.buf.String() != srcData {
+		t.Errorf("Underlying writer did not receive correct data")
+	}
+}
+
+func TestResponseWriter_Write_AccumulatesBytes(t *testing.T) {
+	u := &dumbWriter{}
+	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
+
+	for _, chunk := range []string{"foo", "bar", "baz"} {
+		_, _ = rw.Write([]byte(chunk))
+	}
+
+	if rw.BytesWritten != 9 {
+		t.Errorf("BytesWritten = %d, want 9", rw.BytesWritten)
+	}
+	if u.buf.String() != "foobarbaz" {
+		t.Errorf("body = %q, want %q", u.buf.String(), "foobarbaz")
+	}
+}
+
+func TestResponseWriter_Write_SetsDefaultStatus(t *testing.T) {
+	u := &dumbWriter{}
+	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
+
+	_, _ = rw.Write([]byte("hello"))
+
+	if u.code != http.StatusOK {
+		t.Errorf("implicit WriteHeader = %d, want 200", u.code)
+	}
+	if rw.BytesWritten != 5 {
+		t.Errorf("BytesWritten = %d, want 5", rw.BytesWritten)
+	}
+}
+
+func TestResponseWriter_WriteHeader_WritesOnce(t *testing.T) {
+	u := &dumbWriter{}
+	rw := &ResponseWriter{ResponseWriter: u, StatusCode: http.StatusOK}
+
+	rw.WriteHeader(http.StatusCreated)
+	rw.WriteHeader(http.StatusInternalServerError) // must be ignored
+
+	if rw.StatusCode != http.StatusCreated {
+		t.Errorf("StatusCode = %d, want %d", rw.StatusCode, http.StatusCreated)
+	}
+	if u.code != http.StatusCreated {
+		t.Errorf("underlying code = %d, want %d", u.code, http.StatusCreated)
+	}
+	if !rw.WroteHeader {
+		t.Error("WroteHeader should be true after first WriteHeader")
 	}
 }

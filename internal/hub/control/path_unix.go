@@ -25,15 +25,16 @@ func SocketPath(dataDir string) string {
 	return filepath.Join(os.TempDir(), name)
 }
 
-func prepareControlPath(path string) error {
-	return os.MkdirAll(filepath.Dir(path), 0700)
-}
-
-func listenControl(path string) (net.Listener, error) { return net.Listen("unix", path) }
-
 func dialControl(path string, timeout time.Duration) (net.Conn, error) {
 	return net.DialTimeout("unix", path, timeout)
 }
 
-func secureControlPath(path string) error { return os.Chmod(path, def.FileModePrivate) }
+func listenControl(path string) (net.Listener, error) { return net.Listen("unix", path) }
+
+func prepareControlPath(path string) error {
+	return os.MkdirAll(filepath.Dir(path), 0700)
+}
+
 func removeControlPath(path string) error { return os.Remove(path) }
+
+func secureControlPath(path string) error { return os.Chmod(path, def.FileModePrivate) }

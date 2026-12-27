@@ -22,6 +22,39 @@ type testServer struct {
 	mu    sync.Mutex
 }
 
+// acceptLoop accepts incoming connections from the test listener
+// and stores them to keep alive for the full test duration
+func (ts *testServer) acceptLoop() {
+	for {
+		conn, err := ts.ln.Accept()
+		if err != nil {
+			select {
+			case <-ts.done:
+				return
+			default:
+				continue
+			}
+		}
+		ts.mu.Lock()
+		ts.conns = append(ts.conns, conn)
+		ts.mu.Unlock()
+	}
+}
+
+// close terminates the listener and all accepted connections
+// to ensure clean shutdown after tests
+func (ts *testServer) close() {
+	close(ts.done)
+	ts.ln.Close()
+
+	ts.mu.Lock()
+	for _, c := range ts.conns {
+		_ = c.Close()
+	}
+	ts.conns = nil
+	ts.mu.Unlock()
+}
+
 func newTestServer(t *testing.T) *testServer {
 	port := zulu.PortFree()
 	addr := fmt.Sprintf("localhost:%d", port)
@@ -63,37 +96,24 @@ func newTestServerForBench() (*testServer, error) {
 	return ts, nil
 }
 
-// acceptLoop accepts incoming connections from the test listener
-// and stores them to keep alive for the full test duration
-func (ts *testServer) acceptLoop() {
-	for {
-		conn, err := ts.ln.Accept()
-		if err != nil {
-			select {
-			case <-ts.done:
+func startTCPServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
 				return
-			default:
-				continue
 			}
+			// keep connection open so it stays usable
+			go func(c net.Conn) { buf := make([]byte, 1); c.Read(buf); c.Close() }(c)
 		}
-		ts.mu.Lock()
-		ts.conns = append(ts.conns, conn)
-		ts.mu.Unlock()
-	}
-}
-
-// close terminates the listener and all accepted connections
-// to ensure clean shutdown after tests
-func (ts *testServer) close() {
-	close(ts.done)
-	ts.ln.Close()
-
-	ts.mu.Lock()
-	for _, c := range ts.conns {
-		_ = c.Close()
-	}
-	ts.conns = nil
-	ts.mu.Unlock()
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String()
 }
 
 func TestConnPoolBasic(t *testing.T) {
@@ -132,7 +152,65 @@ func TestConnPoolBasic(t *testing.T) {
 	}
 }
 
-func TestConnPoolMaxSize(t *testing.T) {
+func TestConnPoolConcurrent(t *testing.T) {
+	server := newTestServer(t)
+	defer server.close()
+
+	pool := newConnPool(server.addr, 10, time.Second)
+	defer pool.close()
+
+	ctx := context.Background()
+	done := make(chan struct{})
+	workers := 20
+	iterations := 100
+
+	for w := 0; w < workers; w++ {
+		go func() {
+			for i := 0; i < iterations; i++ {
+				pc, err := pool.get(ctx)
+				if err == nil {
+					// Simulate work
+					time.Sleep(time.Millisecond)
+					pool.put(pc)
+				}
+			}
+			done <- struct{}{}
+		}()
+	}
+
+	// Wait for all workers
+	for w := 0; w < workers; w++ {
+		<-done
+	}
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+
+	if len(pool.all) > pool.maxSize {
+		t.Errorf("Pool size %d exceeds max %d", len(pool.all), pool.maxSize)
+	}
+}
+
+func TestConnPoolDialWithContext(t *testing.T) {
+	server := newTestServer(t)
+	defer server.close()
+
+	pool := newConnPool(server.addr, 2, time.Second)
+	defer pool.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+
+	// Let context expire
+	time.Sleep(time.Millisecond)
+
+	_, err := pool.get(ctx)
+	if err == nil {
+		t.Error("Expected error from expired context")
+	}
+}
+
+func TestConnPoolFailedConnection(t *testing.T) {
 	server := newTestServer(t)
 	defer server.close()
 
@@ -141,32 +219,23 @@ func TestConnPoolMaxSize(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Fill pool to max
-	conns := make([]*pooledConn, 2)
-	for i := 0; i < 2; i++ {
-		conn, err := pool.get(ctx)
-		if err != nil {
-			t.Fatalf("Failed to get connection %d: %v", i, err)
-		}
-		conns[i] = conn
-	}
-
-	// Try to get another connection (should fail)
-	_, err := pool.get(ctx)
-	if err != errPoolFull {
-		t.Errorf("Expected errPoolFull, got: %v", err)
-	}
-
-	// Return one connection
-	pool.put(conns[0])
-
-	// Now should succeed
-	conn, err := pool.get(ctx)
+	// Get connection
+	pc, err := pool.get(ctx)
 	if err != nil {
-		t.Fatalf("Failed to get connection after return: %v", err)
+		t.Fatalf("Failed to get connection: %v", err)
 	}
-	if conn == nil {
-		t.Fatal("Got nil connection")
+
+	// Mark as failed
+	pc.failed.Store(true)
+	pool.put(pc)
+
+	// Get should create new connection
+	pc2, err := pool.get(ctx)
+	if err != nil {
+		t.Fatalf("Failed to get new connection: %v", err)
+	}
+	if pc2.Conn == pc.Conn {
+		t.Error("Got failed connection")
 	}
 }
 
@@ -211,7 +280,43 @@ func TestConnPoolIdleTimeout(t *testing.T) {
 	}
 }
 
-func TestConnPoolFailedConnection(t *testing.T) {
+func TestConnPoolIsAlive(t *testing.T) {
+	server := newTestServer(t)
+	defer server.close()
+
+	pool := newConnPool(server.addr, 2, time.Second)
+	defer pool.close()
+
+	// Create real connection first
+	realConn, err := net.DialTimeout("tcp", server.addr, time.Second)
+	if err != nil {
+		t.Fatalf("Failed to create real connection: %v", err)
+	}
+	defer realConn.Close()
+
+	// Real connection should be alive
+	if !pool.isAlive(realConn) {
+		t.Error("isAlive should return true for real connection")
+	}
+
+	// Create closed connection
+	closedConn, err := net.DialTimeout("tcp", server.addr, time.Second)
+	if err != nil {
+		t.Fatalf("Failed to create closed test connection: %v", err)
+	}
+	closedConn.Close()
+
+	// Windows needs a moment for TCP state to propagate
+	if runtime.GOOS == "windows" {
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if pool.isAlive(closedConn) {
+		t.Error("isAlive should return false for closed connection")
+	}
+}
+
+func TestConnPoolMaxSize(t *testing.T) {
 	server := newTestServer(t)
 	defer server.close()
 
@@ -220,62 +325,68 @@ func TestConnPoolFailedConnection(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Get connection
+	// Fill pool to max
+	conns := make([]*pooledConn, 2)
+	for i := 0; i < 2; i++ {
+		conn, err := pool.get(ctx)
+		if err != nil {
+			t.Fatalf("Failed to get connection %d: %v", i, err)
+		}
+		conns[i] = conn
+	}
+
+	// Try to get another connection (should fail)
+	_, err := pool.get(ctx)
+	if err != errPoolFull {
+		t.Errorf("Expected errPoolFull, got: %v", err)
+	}
+
+	// Return one connection
+	pool.put(conns[0])
+
+	// Now should succeed
+	conn, err := pool.get(ctx)
+	if err != nil {
+		t.Fatalf("Failed to get connection after return: %v", err)
+	}
+	if conn == nil {
+		t.Fatal("Got nil connection")
+	}
+}
+
+func TestConnPoolReplaceDuringGet(t *testing.T) {
+	server := newTestServer(t)
+	defer server.close()
+
+	pool := newConnPool(server.addr, 2, time.Second)
+	defer pool.close()
+
+	ctx := context.Background()
+
+	// Fill pool
+	conns := make([]*pooledConn, 2)
+	for i := 0; i < 2; i++ {
+		conn, err := pool.get(ctx)
+		if err != nil {
+			t.Fatalf("Failed to get connection %d: %v", i, err)
+		}
+		conns[i] = conn
+	}
+
+	// Return both but mark one as expired
+	pool.put(conns[0])
+	pool.mu.Lock()
+	conns[0].lastUsed.Store(time.Now().Add(-(idleTimeoutLimit + time.Hour)).UnixNano())
+	pool.mu.Unlock()
+	pool.put(conns[1])
+
+	// Get should replace expired connection
 	pc, err := pool.get(ctx)
 	if err != nil {
 		t.Fatalf("Failed to get connection: %v", err)
 	}
-
-	// Mark as failed
-	pc.failed.Store(true)
-	pool.put(pc)
-
-	// Get should create new connection
-	pc2, err := pool.get(ctx)
-	if err != nil {
-		t.Fatalf("Failed to get new connection: %v", err)
-	}
-	if pc2.Conn == pc.Conn {
-		t.Error("Got failed connection")
-	}
-}
-
-func TestConnPoolConcurrent(t *testing.T) {
-	server := newTestServer(t)
-	defer server.close()
-
-	pool := newConnPool(server.addr, 10, time.Second)
-	defer pool.close()
-
-	ctx := context.Background()
-	done := make(chan struct{})
-	workers := 20
-	iterations := 100
-
-	for w := 0; w < workers; w++ {
-		go func() {
-			for i := 0; i < iterations; i++ {
-				pc, err := pool.get(ctx)
-				if err == nil {
-					// Simulate work
-					time.Sleep(time.Millisecond)
-					pool.put(pc)
-				}
-			}
-			done <- struct{}{}
-		}()
-	}
-
-	// Wait for all workers
-	for w := 0; w < workers; w++ {
-		<-done
-	}
-
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	if len(pool.all) > pool.maxSize {
-		t.Errorf("Pool size %d exceeds max %d", len(pool.all), pool.maxSize)
+	if pc.Conn == conns[0].Conn {
+		t.Error("Got expired connection")
 	}
 }
 
@@ -315,76 +426,6 @@ func TestConnPoolReplaceFailedOnFull(t *testing.T) {
 	}
 }
 
-func TestConnPoolSweeperShutdown(t *testing.T) {
-	server := newTestServer(t)
-	pool := newConnPool(server.addr, 5, time.Second)
-
-	// Close pool immediately
-	pool.close()
-	server.close()
-
-	// Sweeper should exit cleanly
-	time.Sleep(100 * time.Millisecond)
-
-	// Should be able to call close again
-	pool.close()
-}
-
-func TestConnPoolDialWithContext(t *testing.T) {
-	server := newTestServer(t)
-	defer server.close()
-
-	pool := newConnPool(server.addr, 2, time.Second)
-	defer pool.close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-	defer cancel()
-
-	// Let context expire
-	time.Sleep(time.Millisecond)
-
-	_, err := pool.get(ctx)
-	if err == nil {
-		t.Error("Expected error from expired context")
-	}
-}
-
-func TestConnPoolIsAlive(t *testing.T) {
-	server := newTestServer(t)
-	defer server.close()
-
-	pool := newConnPool(server.addr, 2, time.Second)
-	defer pool.close()
-
-	// Create real connection first
-	realConn, err := net.DialTimeout("tcp", server.addr, time.Second)
-	if err != nil {
-		t.Fatalf("Failed to create real connection: %v", err)
-	}
-	defer realConn.Close()
-
-	// Real connection should be alive
-	if !pool.isAlive(realConn) {
-		t.Error("isAlive should return true for real connection")
-	}
-
-	// Create closed connection
-	closedConn, err := net.DialTimeout("tcp", server.addr, time.Second)
-	if err != nil {
-		t.Fatalf("Failed to create closed test connection: %v", err)
-	}
-	closedConn.Close()
-
-	// Windows needs a moment for TCP state to propagate
-	if runtime.GOOS == "windows" {
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	if pool.isAlive(closedConn) {
-		t.Error("isAlive should return false for closed connection")
-	}
-}
-
 func TestConnPoolSweepEmpty(t *testing.T) {
 	server := newTestServer(t)
 	defer server.close()
@@ -400,6 +441,21 @@ func TestConnPoolSweepEmpty(t *testing.T) {
 		t.Errorf("Expected empty pool, got %d", len(pool.all))
 	}
 	pool.mu.Unlock()
+}
+
+func TestConnPoolSweeperShutdown(t *testing.T) {
+	server := newTestServer(t)
+	pool := newConnPool(server.addr, 5, time.Second)
+
+	// Close pool immediately
+	pool.close()
+	server.close()
+
+	// Sweeper should exit cleanly
+	time.Sleep(100 * time.Millisecond)
+
+	// Should be able to call close again
+	pool.close()
 }
 
 func TestConnPoolSweepWithActiveConnections(t *testing.T) {
@@ -460,101 +516,6 @@ func TestConnPoolSweepWithActiveConnections(t *testing.T) {
 	}
 }
 
-func TestConnPoolReplaceDuringGet(t *testing.T) {
-	server := newTestServer(t)
-	defer server.close()
-
-	pool := newConnPool(server.addr, 2, time.Second)
-	defer pool.close()
-
-	ctx := context.Background()
-
-	// Fill pool
-	conns := make([]*pooledConn, 2)
-	for i := 0; i < 2; i++ {
-		conn, err := pool.get(ctx)
-		if err != nil {
-			t.Fatalf("Failed to get connection %d: %v", i, err)
-		}
-		conns[i] = conn
-	}
-
-	// Return both but mark one as expired
-	pool.put(conns[0])
-	pool.mu.Lock()
-	conns[0].lastUsed.Store(time.Now().Add(-(idleTimeoutLimit + time.Hour)).UnixNano())
-	pool.mu.Unlock()
-	pool.put(conns[1])
-
-	// Get should replace expired connection
-	pc, err := pool.get(ctx)
-	if err != nil {
-		t.Fatalf("Failed to get connection: %v", err)
-	}
-	if pc.Conn == conns[0].Conn {
-		t.Error("Got expired connection")
-	}
-}
-
-// BenchmarkConnPoolGet benchmarks connection acquisition
-func BenchmarkConnPoolGet(b *testing.B) {
-	server, err := newTestServerForBench()
-	if err != nil {
-		b.Fatalf("Failed to start test server: %v", err)
-	}
-	defer server.close()
-
-	pool := newConnPool(server.addr, 100, time.Second)
-	defer pool.close()
-	ctx := context.Background()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		pc, _ := pool.get(ctx)
-		pool.put(pc)
-	}
-}
-
-// BenchmarkConnPoolConcurrent benchmarks concurrent access
-func BenchmarkConnPoolConcurrent(b *testing.B) {
-	server, err := newTestServerForBench()
-	if err != nil {
-		b.Fatalf("Failed to start test server: %v", err)
-	}
-	defer server.close()
-
-	pool := newConnPool(server.addr, 100, time.Second)
-	defer pool.close()
-	ctx := context.Background()
-
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			pc, _ := pool.get(ctx)
-			pool.put(pc)
-		}
-	})
-}
-
-func startTCPServer(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			// keep connection open so it stays usable
-			go func(c net.Conn) { buf := make([]byte, 1); c.Read(buf); c.Close() }(c)
-		}
-	}()
-	t.Cleanup(func() { ln.Close() })
-	return ln.Addr().String()
-}
-
 // TestSweep_ClosesInUseConnection proves that sweep() closes a connection
 // that get() has already acquired and marked inUse=true.
 //
@@ -595,5 +556,44 @@ func TestSweep_ClosesInUseConnection(t *testing.T) {
 	err = pc.Conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
 	if err != nil {
 		t.Fatalf("SetDeadline failed — connection was closed by sweep: %v", err)
+	}
+}
+
+// BenchmarkConnPoolConcurrent benchmarks concurrent access
+func BenchmarkConnPoolConcurrent(b *testing.B) {
+	server, err := newTestServerForBench()
+	if err != nil {
+		b.Fatalf("Failed to start test server: %v", err)
+	}
+	defer server.close()
+
+	pool := newConnPool(server.addr, 100, time.Second)
+	defer pool.close()
+	ctx := context.Background()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			pc, _ := pool.get(ctx)
+			pool.put(pc)
+		}
+	})
+}
+
+// BenchmarkConnPoolGet benchmarks connection acquisition
+func BenchmarkConnPoolGet(b *testing.B) {
+	server, err := newTestServerForBench()
+	if err != nil {
+		b.Fatalf("Failed to start test server: %v", err)
+	}
+	defer server.close()
+
+	pool := newConnPool(server.addr, 100, time.Second)
+	defer pool.close()
+	ctx := context.Background()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pc, _ := pool.get(ctx)
+		pool.put(pc)
 	}
 }

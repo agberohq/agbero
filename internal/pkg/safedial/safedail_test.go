@@ -16,6 +16,38 @@ func dialer() *net.Dialer {
 	return &net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}
 }
 
+// TestNew_AllowsPublicIP verifies that a public IP is allowed through
+// (we test this by checking the error is NOT an SSRF block — it may
+// fail with connection refused, which is fine).
+func TestNew_AllowsPublicIP(t *testing.T) {
+	dial := safedial.New(dialer(), "test")
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := dial(ctx, "tcp", "8.8.8.8:53")
+	// We expect either success or a non-SSRF error (connection refused,
+	// timeout, etc.). An SSRF block error here would be the bug.
+	if err != nil && strings.Contains(err.Error(), "SSRF protection") {
+		t.Errorf("public IP 8.8.8.8 should not be blocked by SSRF guard: %v", err)
+	}
+}
+
+// TestNew_BlocksHostnameResolvingToPrivate verifies that a hostname that
+// resolves to a private IP is blocked (DNS-based private address attack).
+func TestNew_BlocksHostnameResolvingToPrivate(t *testing.T) {
+	// Start a local listener to act as a fake DNS-like test:
+	// use localhost which resolves to 127.0.0.1.
+	dial := safedial.New(dialer(), "test")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := dial(ctx, "tcp", "localhost:80")
+	if err == nil {
+		t.Fatal("expected block for localhost (resolves to 127.0.0.1)")
+	}
+	if !strings.Contains(err.Error(), "SSRF protection") {
+		t.Errorf("unexpected error for localhost: %v", err)
+	}
+}
+
 // TestNew_BlocksLoopbackIP verifies that a raw loopback IP is blocked.
 func TestNew_BlocksLoopbackIP(t *testing.T) {
 	dial := safedial.New(dialer(), "test")
@@ -65,47 +97,15 @@ func TestNew_BlocksPrivateIPv6(t *testing.T) {
 	}
 }
 
-// TestNew_AllowsPublicIP verifies that a public IP is allowed through
-// (we test this by checking the error is NOT an SSRF block — it may
-// fail with connection refused, which is fine).
-func TestNew_AllowsPublicIP(t *testing.T) {
+// TestNew_ContextCancellation verifies that a cancelled context is respected
+// when dialling a public address.
+func TestNew_ContextCancellation(t *testing.T) {
 	dial := safedial.New(dialer(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel immediately
 	_, err := dial(ctx, "tcp", "8.8.8.8:53")
-	// We expect either success or a non-SSRF error (connection refused,
-	// timeout, etc.). An SSRF block error here would be the bug.
-	if err != nil && strings.Contains(err.Error(), "SSRF protection") {
-		t.Errorf("public IP 8.8.8.8 should not be blocked by SSRF guard: %v", err)
-	}
-}
-
-// TestNew_PrefixInErrorMessage verifies the caller prefix appears in errors.
-func TestNew_PrefixInErrorMessage(t *testing.T) {
-	dial := safedial.New(dialer(), "my-component")
-	_, err := dial(context.Background(), "tcp", "127.0.0.1:80")
 	if err == nil {
-		t.Fatal("expected error")
-	}
-	if !strings.Contains(err.Error(), "my-component") {
-		t.Errorf("expected prefix 'my-component' in error %q", err.Error())
-	}
-}
-
-// TestNew_BlocksHostnameResolvingToPrivate verifies that a hostname that
-// resolves to a private IP is blocked (DNS-based private address attack).
-func TestNew_BlocksHostnameResolvingToPrivate(t *testing.T) {
-	// Start a local listener to act as a fake DNS-like test:
-	// use localhost which resolves to 127.0.0.1.
-	dial := safedial.New(dialer(), "test")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, err := dial(ctx, "tcp", "localhost:80")
-	if err == nil {
-		t.Fatal("expected block for localhost (resolves to 127.0.0.1)")
-	}
-	if !strings.Contains(err.Error(), "SSRF protection") {
-		t.Errorf("unexpected error for localhost: %v", err)
+		t.Fatal("expected error with cancelled context")
 	}
 }
 
@@ -118,15 +118,34 @@ func TestNew_InvalidAddress(t *testing.T) {
 	}
 }
 
-// TestNew_ContextCancellation verifies that a cancelled context is respected
-// when dialling a public address.
-func TestNew_ContextCancellation(t *testing.T) {
-	dial := safedial.New(dialer(), "test")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel immediately
-	_, err := dial(ctx, "tcp", "8.8.8.8:53")
+// TestNew_PlainTransportAllowsLoopback confirms the inverse: a transport
+// without the safe dialer reaches the httptest.Server fine.
+func TestNew_PlainTransportAllowsLoopback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("expected plain transport to reach loopback server: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+// TestNew_PrefixInErrorMessage verifies the caller prefix appears in errors.
+func TestNew_PrefixInErrorMessage(t *testing.T) {
+	dial := safedial.New(dialer(), "my-component")
+	_, err := dial(context.Background(), "tcp", "127.0.0.1:80")
 	if err == nil {
-		t.Fatal("expected error with cancelled context")
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "my-component") {
+		t.Errorf("expected prefix 'my-component' in error %q", err.Error())
 	}
 }
 
@@ -159,24 +178,5 @@ func TestNew_TransportBlocksLoopback(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "SSRF protection") {
 		t.Errorf("unexpected error (expected SSRF block): %v", err)
-	}
-}
-
-// TestNew_PlainTransportAllowsLoopback confirms the inverse: a transport
-// without the safe dialer reaches the httptest.Server fine.
-func TestNew_PlainTransportAllowsLoopback(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(srv.URL)
-	if err != nil {
-		t.Fatalf("expected plain transport to reach loopback server: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("expected 200, got %d", resp.StatusCode)
 	}
 }

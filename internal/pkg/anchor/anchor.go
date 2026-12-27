@@ -16,13 +16,13 @@ import (
 	"time"
 )
 
-type Role string
-
 const (
-	RoleService Role = "service"
-	RoleCLI     Role = "cli"
 	RoleAnchor  Role = "anchor"
+	RoleCLI     Role = "cli"
+	RoleService Role = "service"
 )
+
+type Role string
 
 type Options struct {
 	Exclusive bool
@@ -32,31 +32,6 @@ type Options struct {
 
 type Handler interface {
 	Handle(method string, params json.RawMessage) (any, error)
-}
-
-type HandlerFunc func(method string, params json.RawMessage) (any, error)
-
-func (f HandlerFunc) Handle(method string, params json.RawMessage) (any, error) {
-	return f(method, params)
-}
-
-type Anchor struct {
-	Name string
-	Dir  string
-}
-
-type Owner struct {
-	anchor *Anchor
-	ln     net.Listener
-	client *Client
-	once   sync.Once
-}
-
-type Client struct {
-	conn net.Conn
-	mu   sync.Mutex
-	enc  *json.Encoder
-	dec  *json.Decoder
 }
 
 type request struct {
@@ -78,12 +53,20 @@ type ownerFile struct {
 	Since string `json:"since"`
 }
 
+type HandlerFunc func(method string, params json.RawMessage) (any, error)
+
+func (f HandlerFunc) Handle(method string, params json.RawMessage) (any, error) {
+	return f(method, params)
+}
+
+type Anchor struct {
+	Name string
+	Dir  string
+}
+
 func New(name, dir string) *Anchor {
 	return &Anchor{Name: name, Dir: dir}
 }
-
-func (a *Anchor) ownerPath() string { return filepath.Join(a.Dir, a.Name+".owner") }
-func (a *Anchor) endpoint() string  { return endpointPath(a.Dir, a.Name) }
 
 // Open attaches to an existing owner, or becomes the owner when none exists.
 // The returned release function is safe to call more than once.
@@ -158,6 +141,54 @@ func (a *Anchor) becomeOwner(opts Options, h Handler) (*Client, func(), bool, er
 	return client, o.Close, true, nil
 }
 
+func (a *Anchor) dial() (*Client, error) {
+	conn, err := dialEndpoint(a.endpoint(), 250*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{conn: conn, enc: json.NewEncoder(conn), dec: json.NewDecoder(conn)}, nil
+}
+
+func (a *Anchor) endpoint() string { return endpointPath(a.Dir, a.Name) }
+
+func (a *Anchor) ownerPath() string { return filepath.Join(a.Dir, a.Name+".owner") }
+
+func (a *Anchor) readRole() Role {
+	data, err := os.ReadFile(a.ownerPath())
+	if err != nil {
+		return ""
+	}
+	var o ownerFile
+	if json.Unmarshal(data, &o) != nil {
+		return ""
+	}
+	return o.Role
+}
+
+func (a *Anchor) waitForFree(ctx context.Context, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		if a.readRole() == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("anchor %q is still owned by %s", a.Name, a.readRole())
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+type Owner struct {
+	anchor *Anchor
+	ln     net.Listener
+	client *Client
+	once   sync.Once
+}
+
 func (o *Owner) Close() {
 	o.once.Do(func() {
 		if o.client != nil {
@@ -180,6 +211,49 @@ func (o *Owner) serve(h Handler) {
 		go serveConn(conn, h)
 	}
 }
+
+type Client struct {
+	conn net.Conn
+	mu   sync.Mutex
+	enc  *json.Encoder
+	dec  *json.Decoder
+}
+
+func (c *Client) Call(ctx context.Context, method string, params, reply any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if params != nil {
+		data, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		raw = data
+	}
+	if err := c.enc.Encode(request{ID: 1, Method: method, Params: raw}); err != nil {
+		return err
+	}
+	var resp response
+	if err := c.dec.Decode(&resp); err != nil {
+		return err
+	}
+	if !resp.OK {
+		return errors.New(resp.Error)
+	}
+	if reply != nil && len(resp.Value) > 0 {
+		return json.Unmarshal(resp.Value, reply)
+	}
+	return nil
+}
+
+func (c *Client) Close() error { return c.conn.Close() }
+
+func PathFor(dir, name string) string { return endpointPath(dir, name) }
+
+func PID() string { return strconv.Itoa(os.Getpid()) }
 
 func serveConn(conn net.Conn, h Handler) {
 	defer conn.Close()
@@ -216,75 +290,3 @@ func serveConn(conn net.Conn, h Handler) {
 		}
 	}
 }
-
-func (a *Anchor) dial() (*Client, error) {
-	conn, err := dialEndpoint(a.endpoint(), 250*time.Millisecond)
-	if err != nil {
-		return nil, err
-	}
-	return &Client{conn: conn, enc: json.NewEncoder(conn), dec: json.NewDecoder(conn)}, nil
-}
-
-func (a *Anchor) waitForFree(ctx context.Context, wait time.Duration) error {
-	deadline := time.Now().Add(wait)
-	for {
-		if a.readRole() == "" {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("anchor %q is still owned by %s", a.Name, a.readRole())
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-func (a *Anchor) readRole() Role {
-	data, err := os.ReadFile(a.ownerPath())
-	if err != nil {
-		return ""
-	}
-	var o ownerFile
-	if json.Unmarshal(data, &o) != nil {
-		return ""
-	}
-	return o.Role
-}
-
-func (c *Client) Call(ctx context.Context, method string, params, reply any) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var raw json.RawMessage
-	if params != nil {
-		data, err := json.Marshal(params)
-		if err != nil {
-			return err
-		}
-		raw = data
-	}
-	if err := c.enc.Encode(request{ID: 1, Method: method, Params: raw}); err != nil {
-		return err
-	}
-	var resp response
-	if err := c.dec.Decode(&resp); err != nil {
-		return err
-	}
-	if !resp.OK {
-		return errors.New(resp.Error)
-	}
-	if reply != nil && len(resp.Value) > 0 {
-		return json.Unmarshal(resp.Value, reply)
-	}
-	return nil
-}
-
-func (c *Client) Close() error { return c.conn.Close() }
-
-func PathFor(dir, name string) string { return endpointPath(dir, name) }
-func PID() string                     { return strconv.Itoa(os.Getpid()) }

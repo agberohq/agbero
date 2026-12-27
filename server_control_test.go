@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/jack"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/control"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	"github.com/olekukonko/jack"
 )
 
 func TestServer_ControlSocketRevokesToken(t *testing.T) {

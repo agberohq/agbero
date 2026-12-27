@@ -6,10 +6,11 @@ import (
 	"net/textproto"
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
-	"github.com/olekukonko/errors"
 )
 
 type Conditions struct {

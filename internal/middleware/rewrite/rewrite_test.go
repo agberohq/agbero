@@ -6,8 +6,9 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 var (
@@ -195,6 +196,41 @@ func TestRewriteChain(t *testing.T) {
 	}
 }
 
+func BenchmarkMultiplePrefixes(b *testing.B) {
+	handler := New(testLogger, []string{"/api", "/v1", "/internal", "/service"}, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/service/users", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		handler.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkMultipleRewrites(b *testing.B) {
+	rewrites := []alaye.Rewrite{
+		{Pattern: "^/api/(.*)", Target: "/internal/$1", Regex: regexp.MustCompile("^/api/(.*)")},
+		{Pattern: "^/v1/(.*)", Target: "/v2/$1", Regex: regexp.MustCompile("^/v1/(.*)")},
+		{Pattern: "^/old/(.*)", Target: "/new/$1", Regex: regexp.MustCompile("^/old/(.*)")},
+	}
+	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/v1/users", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		handler.ServeHTTP(rec, req)
+	}
+}
+
 // Benchmarks for hot path optimization analysis
 
 func BenchmarkNoRewrite(b *testing.B) {
@@ -203,6 +239,83 @@ func BenchmarkNoRewrite(b *testing.B) {
 	}))
 
 	req := httptest.NewRequest("GET", "/api/users", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		handler.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkParallelRegexRewrite(b *testing.B) {
+	rewrites := []alaye.Rewrite{
+		{Pattern: "^/users/(\\d+)", Target: "/u/$1", Regex: regexp.MustCompile("^/users/(\\d+)")},
+	}
+	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := httptest.NewRequest("GET", "/users/123", nil)
+		rec := httptest.NewRecorder()
+		for pb.Next() {
+			handler.ServeHTTP(rec, req)
+			req = httptest.NewRequest("GET", "/users/123", nil)
+			rec = httptest.NewRecorder()
+		}
+	})
+}
+
+func BenchmarkParallelStripPrefix(b *testing.B) {
+	handler := New(testLogger, []string{"/api"}, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		// Each goroutine gets its own req/rec to avoid data races
+		req := httptest.NewRequest("GET", "/api/users", nil)
+		rec := httptest.NewRecorder()
+		for pb.Next() {
+			handler.ServeHTTP(rec, req)
+			// Reset for next iteration
+			req = httptest.NewRequest("GET", "/api/users", nil)
+			rec = httptest.NewRecorder()
+		}
+	})
+}
+
+func BenchmarkRegexNoMatch(b *testing.B) {
+	rewrites := []alaye.Rewrite{
+		{Pattern: "^/admin", Target: "/hidden", Regex: regexp.MustCompile("^/admin")},
+	}
+	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/public", nil)
+	rec := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		handler.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkRegexRewrite(b *testing.B) {
+	rewrites := []alaye.Rewrite{
+		{Pattern: "^/old/(.*)", Target: "/new/$1", Regex: regexp.MustCompile("^/old/(.*)")},
+	}
+	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/old/page", nil)
 	rec := httptest.NewRecorder()
 
 	b.ReportAllocs()
@@ -242,42 +355,6 @@ func BenchmarkStripPrefixNoMatch(b *testing.B) {
 	}
 }
 
-func BenchmarkRegexRewrite(b *testing.B) {
-	rewrites := []alaye.Rewrite{
-		{Pattern: "^/old/(.*)", Target: "/new/$1", Regex: regexp.MustCompile("^/old/(.*)")},
-	}
-	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/old/page", nil)
-	rec := httptest.NewRecorder()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		handler.ServeHTTP(rec, req)
-	}
-}
-
-func BenchmarkRegexNoMatch(b *testing.B) {
-	rewrites := []alaye.Rewrite{
-		{Pattern: "^/admin", Target: "/hidden", Regex: regexp.MustCompile("^/admin")},
-	}
-	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/public", nil)
-	rec := httptest.NewRecorder()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		handler.ServeHTTP(rec, req)
-	}
-}
-
 func BenchmarkStripThenRewrite(b *testing.B) {
 	rewrites := []alaye.Rewrite{
 		{Pattern: "^/v1/(.*)", Target: "/v2/$1", Regex: regexp.MustCompile("^/v1/(.*)")},
@@ -294,80 +371,4 @@ func BenchmarkStripThenRewrite(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		handler.ServeHTTP(rec, req)
 	}
-}
-
-func BenchmarkMultiplePrefixes(b *testing.B) {
-	handler := New(testLogger, []string{"/api", "/v1", "/internal", "/service"}, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/service/users", nil)
-	rec := httptest.NewRecorder()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		handler.ServeHTTP(rec, req)
-	}
-}
-
-func BenchmarkMultipleRewrites(b *testing.B) {
-	rewrites := []alaye.Rewrite{
-		{Pattern: "^/api/(.*)", Target: "/internal/$1", Regex: regexp.MustCompile("^/api/(.*)")},
-		{Pattern: "^/v1/(.*)", Target: "/v2/$1", Regex: regexp.MustCompile("^/v1/(.*)")},
-		{Pattern: "^/old/(.*)", Target: "/new/$1", Regex: regexp.MustCompile("^/old/(.*)")},
-	}
-	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/v1/users", nil)
-	rec := httptest.NewRecorder()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		handler.ServeHTTP(rec, req)
-	}
-}
-
-func BenchmarkParallelStripPrefix(b *testing.B) {
-	handler := New(testLogger, []string{"/api"}, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		// Each goroutine gets its own req/rec to avoid data races
-		req := httptest.NewRequest("GET", "/api/users", nil)
-		rec := httptest.NewRecorder()
-		for pb.Next() {
-			handler.ServeHTTP(rec, req)
-			// Reset for next iteration
-			req = httptest.NewRequest("GET", "/api/users", nil)
-			rec = httptest.NewRecorder()
-		}
-	})
-}
-
-func BenchmarkParallelRegexRewrite(b *testing.B) {
-	rewrites := []alaye.Rewrite{
-		{Pattern: "^/users/(\\d+)", Target: "/u/$1", Regex: regexp.MustCompile("^/users/(\\d+)")},
-	}
-	handler := New(testLogger, nil, rewrites)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		req := httptest.NewRequest("GET", "/users/123", nil)
-		rec := httptest.NewRecorder()
-		for pb.Next() {
-			handler.ServeHTTP(rec, req)
-			req = httptest.NewRequest("GET", "/users/123", nil)
-			rec = httptest.NewRecorder()
-		}
-	})
 }

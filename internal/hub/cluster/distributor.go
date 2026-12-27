@@ -14,10 +14,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/parser"
-	"github.com/olekukonko/ll"
 )
 
 type Distributor struct {
@@ -37,32 +38,6 @@ func NewDistributor(logger *ll.Logger, localDir expect.Folder) *Distributor {
 	}
 	cm.LoadExistingChecksums()
 	return cm
-}
-
-// LoadExistingChecksums scans the local directory for configuration files.
-// It caches the checksums to prevent unnecessary synchronization loops on startup.
-func (c *Distributor) LoadExistingChecksums() {
-	files, err := c.localDir.ReadFiles()
-	if err != nil {
-		c.logger.Fields("err", err).Debug("config_sync: failed to read local dir")
-		return
-	}
-
-	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), def.ConfigHCLExtension) {
-			continue
-		}
-
-		data, err := os.ReadFile(c.localDir.FilePath(file.Name()))
-		if err != nil {
-			continue
-		}
-
-		domain := strings.TrimSuffix(file.Name(), def.ConfigHCLExtension)
-		c.checksums[domain] = c.calculateChecksum(data)
-	}
-
-	c.logger.Fields("count", len(c.checksums)).Debug("config_sync: loaded existing checksums")
 }
 
 // Apply writes or deletes a configuration file based on a cluster payload.
@@ -109,6 +84,32 @@ func (c *Distributor) Apply(payload ConfigPayload) {
 
 	c.checksums[payload.Domain] = payload.Checksum
 	c.logger.Fields("domain", payload.Domain).Info("cluster config applied")
+}
+
+// LoadExistingChecksums scans the local directory for configuration files.
+// It caches the checksums to prevent unnecessary synchronization loops on startup.
+func (c *Distributor) LoadExistingChecksums() {
+	files, err := c.localDir.ReadFiles()
+	if err != nil {
+		c.logger.Fields("err", err).Debug("config_sync: failed to read local dir")
+		return
+	}
+
+	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), def.ConfigHCLExtension) {
+			continue
+		}
+
+		data, err := os.ReadFile(c.localDir.FilePath(file.Name()))
+		if err != nil {
+			continue
+		}
+
+		domain := strings.TrimSuffix(file.Name(), def.ConfigHCLExtension)
+		c.checksums[domain] = c.calculateChecksum(data)
+	}
+
+	c.logger.Fields("count", len(c.checksums)).Debug("config_sync: loaded existing checksums")
 }
 
 // PreparePayload creates a compressed configuration payload for cluster distribution.
@@ -184,46 +185,6 @@ func (c *Distributor) UpdateChecksum(domain string, content []byte) {
 	c.checksums[domain] = c.calculateChecksum(content)
 }
 
-// validateHCL performs a dry-run parsing to ensure syntax correctness.
-// Drops bad gossip payloads before they overwrite functional configurations.
-func (c *Distributor) validateHCL(targetPath string, rawHCL []byte) error {
-	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create directory: %w", err)
-	}
-
-	tempPath := filepath.Join(dir, ".validate.tmp.hcl")
-	if err := os.WriteFile(tempPath, rawHCL, def.ConfigFilePerm); err != nil {
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	defer os.Remove(tempPath)
-
-	if err := parser.ValidateHCL(rawHCL); err != nil {
-		return fmt.Errorf("syntax validation: %w", err)
-	}
-
-	_, err := parser.ParseHostConfig(tempPath)
-	if err != nil {
-		return fmt.Errorf("parse host config: %w", err)
-	}
-	return nil
-}
-
-// writeAtomic writes configuration data safely to disk.
-// Uses temp files and renaming to avoid partial writes during crashes.
-func (c *Distributor) writeAtomic(targetPath string, data []byte) error {
-	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	tempPath := targetPath + def.ConfigTempSuffix
-	if err := os.WriteFile(tempPath, data, def.ConfigFilePerm); err != nil {
-		return err
-	}
-	return os.Rename(tempPath, targetPath)
-}
-
 // calculateChecksum returns the SHA256 string for the provided content.
 // Used to compare configurations and detect state drifts.
 func (c *Distributor) calculateChecksum(data []byte) string {
@@ -271,6 +232,46 @@ func (c *Distributor) decompress(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("decompressed config exceeds maximum allowed size of %d bytes", def.MaxDecompressedConfigSize)
 	}
 	return result, nil
+}
+
+// validateHCL performs a dry-run parsing to ensure syntax correctness.
+// Drops bad gossip payloads before they overwrite functional configurations.
+func (c *Distributor) validateHCL(targetPath string, rawHCL []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create directory: %w", err)
+	}
+
+	tempPath := filepath.Join(dir, ".validate.tmp.hcl")
+	if err := os.WriteFile(tempPath, rawHCL, def.ConfigFilePerm); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	defer os.Remove(tempPath)
+
+	if err := parser.ValidateHCL(rawHCL); err != nil {
+		return fmt.Errorf("syntax validation: %w", err)
+	}
+
+	_, err := parser.ParseHostConfig(tempPath)
+	if err != nil {
+		return fmt.Errorf("parse host config: %w", err)
+	}
+	return nil
+}
+
+// writeAtomic writes configuration data safely to disk.
+// Uses temp files and renaming to avoid partial writes during crashes.
+func (c *Distributor) writeAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	tempPath := targetPath + def.ConfigTempSuffix
+	if err := os.WriteFile(tempPath, data, def.ConfigFilePerm); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, targetPath)
 }
 
 // validateDomain rejects domain values that could escape the localDir via path traversal.

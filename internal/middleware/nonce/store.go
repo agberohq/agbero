@@ -33,11 +33,6 @@ type Store struct {
 	now    atomic.Value // stores func() time.Time
 }
 
-// nowTime safely loads and calls the current time function.
-func (s *Store) nowTime() time.Time {
-	return s.now.Load().(func() time.Time)()
-}
-
 // NewStore creates a Store with the given TTL. Zero → DefaultNonceTTL.
 func NewStore(ttl time.Duration) *Store {
 	if ttl <= 0 {
@@ -49,21 +44,6 @@ func NewStore(ttl time.Duration) *Store {
 	}
 	s.now.Store(time.Now)
 	return s
-}
-
-// Generate creates a cryptographically random nonce, stores it, and returns
-// its hex-encoded value. The nonce expires after the store's TTL.
-func (s *Store) Generate() (string, error) {
-	b := make([]byte, NonceBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	nonce := hex.EncodeToString(b)
-	s.nonces.Set(nonce, &nonceEntry{
-		value:   nonce,
-		expires: s.nowTime().Add(s.ttl),
-	})
-	return nonce, nil
 }
 
 // Consume validates and atomically removes the nonce in a single indivisible
@@ -90,6 +70,21 @@ func (s *Store) Consume(nonce string) bool {
 	return valid
 }
 
+// Generate creates a cryptographically random nonce, stores it, and returns
+// its hex-encoded value. The nonce expires after the store's TTL.
+func (s *Store) Generate() (string, error) {
+	b := make([]byte, NonceBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	nonce := hex.EncodeToString(b)
+	s.nonces.Set(nonce, &nonceEntry{
+		value:   nonce,
+		expires: s.nowTime().Add(s.ttl),
+	})
+	return nonce, nil
+}
+
 // Len returns the number of nonces currently in the store. For tests and monitoring.
 func (s *Store) Len() int {
 	count := 0
@@ -98,17 +93,6 @@ func (s *Store) Len() int {
 		return true
 	})
 	return count
-}
-
-// sweep removes all expired nonces.
-func (s *Store) sweep() {
-	now := s.nowTime()
-	s.nonces.Range(func(k string, e *nonceEntry) bool {
-		if now.After(e.expires) {
-			s.nonces.Delete(k)
-		}
-		return true
-	})
 }
 
 // StartSweeper launches a background goroutine that cleans up expired nonces
@@ -126,4 +110,20 @@ func (s *Store) StartSweeper(interval time.Duration, done <-chan struct{}) {
 			}
 		}
 	}()
+}
+
+// nowTime safely loads and calls the current time function.
+func (s *Store) nowTime() time.Time {
+	return s.now.Load().(func() time.Time)()
+}
+
+// sweep removes all expired nonces.
+func (s *Store) sweep() {
+	now := s.nowTime()
+	s.nonces.Range(func(k string, e *nonceEntry) bool {
+		if now.After(e.expires) {
+			s.nonces.Delete(k)
+		}
+		return true
+	})
 }

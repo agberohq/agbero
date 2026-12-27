@@ -3,23 +3,24 @@ package firewall
 import (
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/olekukonko/jack"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/zulu"
 )
 
 const (
-	counterShardCount = 64
 	counterCleanupInt = 1 * time.Minute
-	counterGCRoutine  = "fw-counters-gc"
 	counterGCPool     = 1
+	counterGCRoutine  = "fw-counters-gc"
 	counterIncrement  = 1
+	counterShardCount = 64
 )
-
-var counterBits = []uint8{40, 24}
 
 // correctly when the expiry timestamp elapses.
 const counterMaxValue = (1 << 24) - 1
+
+var counterBits = []uint8{40, 24}
 
 type atomicCounter struct {
 	state zulu.AtomicPacked
@@ -44,15 +45,6 @@ func NewCounters() *Counters {
 	c.scheduler = sched
 
 	return c
-}
-
-// Stop terminates the background cleanup scheduler safely
-// Clears all map data to prevent memory leaks during hot reloads
-func (c *Counters) Stop() {
-	if c.scheduler != nil {
-		_ = c.scheduler.Terminate(true) // with its worker pool
-	}
-	c.data.Clear()
 }
 
 // Increment safely adds to the key counter using a lock-free compare-and-swap loop
@@ -99,6 +91,15 @@ func (c *Counters) Increment(ruleID, key string, window time.Duration) int64 {
 	})
 
 	return result
+}
+
+// Stop terminates the background cleanup scheduler safely
+// Clears all map data to prevent memory leaks during hot reloads
+func (c *Counters) Stop() {
+	if c.scheduler != nil {
+		_ = c.scheduler.Terminate(true) // with its worker pool
+	}
+	c.data.Clear()
 }
 
 // cleanup removes stale entries from the tracking map

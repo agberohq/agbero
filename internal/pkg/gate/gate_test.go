@@ -10,6 +10,28 @@ import (
 	"time"
 )
 
+func TestGate_FullAndCancelled(t *testing.T) {
+	g := NewGroup(1, 20*time.Millisecond)
+	if err := g.Gate("a").Enter(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Gate("a").Enter(context.Background()); !errors.Is(err, ErrFull) {
+		t.Errorf("full gate: %v, want ErrFull", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := g.Gate("a").Enter(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+	if err := g.Gate("b").Enter(context.Background()); err != nil {
+		t.Errorf("another name must have its own slots: %v", err)
+	}
+	g.Gate("a").Leave()
+	if err := g.Gate("a").Enter(context.Background()); err != nil {
+		t.Errorf("slot was not given back: %v", err)
+	}
+}
+
 // Under contention every caller must get through: a slot that is given back while
 // another caller starts to wait used to be lost, and that caller waited forever.
 func TestGate_NoLostWakeups(t *testing.T) {
@@ -42,27 +64,5 @@ func TestGate_NoLostWakeups(t *testing.T) {
 	}
 	if failed.Load() > 0 {
 		t.Fatalf("%d callers failed", failed.Load())
-	}
-}
-
-func TestGate_FullAndCancelled(t *testing.T) {
-	g := NewGroup(1, 20*time.Millisecond)
-	if err := g.Gate("a").Enter(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.Gate("a").Enter(context.Background()); !errors.Is(err, ErrFull) {
-		t.Errorf("full gate: %v, want ErrFull", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := g.Gate("a").Enter(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled: %v", err)
-	}
-	if err := g.Gate("b").Enter(context.Background()); err != nil {
-		t.Errorf("another name must have its own slots: %v", err)
-	}
-	g.Gate("a").Leave()
-	if err := g.Gate("a").Enter(context.Background()); err != nil {
-		t.Errorf("slot was not given back: %v", err)
 	}
 }

@@ -2,24 +2,22 @@ package expect
 
 import "regexp"
 
-type SecretScheme string
-
 // Standard URI Schemes
 const (
-	SchemeSS     SecretScheme = "ss"
-	SchemeVault  SecretScheme = "vault"
-	SchemeKeeper SecretScheme = "keeper"
+	AliasB64    = "b64."
+	AliasEnv    = "env."
+	AliasKeeper = "keeper."
+	// Dot-notation Aliases
+	AliasSS                   = "ss."
 	SchemeCerts  SecretScheme = "certs"
-	SchemeSecret SecretScheme = "secret"
 	SchemeEnv    SecretScheme = "env"
 	SchemeFile   SecretScheme = "file"
-	SchemeSpaces SecretScheme = "spaces"
+	SchemeKeeper SecretScheme = "keeper"
 
-	// Dot-notation Aliases
-	AliasSS     = "ss."
-	AliasKeeper = "keeper."
-	AliasEnv    = "env."
-	AliasB64    = "b64."
+	SchemeSecret SecretScheme = "secret"
+	SchemeSpaces SecretScheme = "spaces"
+	SchemeSS     SecretScheme = "ss"
+	SchemeVault  SecretScheme = "vault"
 )
 
 // KeeperStorePrefixes contains all prefixes that must be resolved via the Keeper
@@ -38,3 +36,5 @@ var (
 	RegexSecretKey = regexp.MustCompile(`^[a-zA-Z0-9_.\-]+$`)
 	RegexSubKey    = regexp.MustCompile(`^[a-zA-Z0-9_\-]+$`)
 )
+
+type SecretScheme string

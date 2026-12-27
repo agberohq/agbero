@@ -5,8 +5,8 @@ import (
 )
 
 const (
-	envDelimiter = "="
 	emptyString  = ""
+	envDelimiter = "="
 )
 
 // CompileEnv merges levels of environment variables into a final process environment.

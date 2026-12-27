@@ -19,6 +19,43 @@ import (
 	"github.com/agberohq/agbero/internal/hub/discovery"
 )
 
+// generateExpiringCert creates a self-signed certificate with the given expiration relative to now.
+// expiresIn: positive = expires in the future, negative = expired in the past.
+func generateExpiringCert(t *testing.T, domain string, expiresIn time.Duration) ([]byte, []byte) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			Organization: []string{"Test Expiry Org"},
+			CommonName:   domain,
+		},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(expiresIn),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{domain},
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	privBytes, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("failed to marshal private key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
+
+	return certPEM, keyPEM
+}
+
 func TestManager_RenewalLogic(t *testing.T) {
 	tmpDir := t.TempDir()
 	dataDir := expect.NewFolder(filepath.Join(tmpDir, "data"))
@@ -89,41 +126,4 @@ func TestManager_RenewalLogic(t *testing.T) {
 		t.Fatal("certificate was not renewed")
 	}
 	t.Logf("Successfully renewed! Old Serial: %s, New Serial: %s", oldSerial, newSerial)
-}
-
-// generateExpiringCert creates a self-signed certificate with the given expiration relative to now.
-// expiresIn: positive = expires in the future, negative = expired in the past.
-func generateExpiringCert(t *testing.T, domain string, expiresIn time.Duration) ([]byte, []byte) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	template := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject: pkix.Name{
-			Organization: []string{"Test Expiry Org"},
-			CommonName:   domain,
-		},
-		NotBefore:             time.Now().Add(-24 * time.Hour),
-		NotAfter:              time.Now().Add(expiresIn),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		DNSNames:              []string{domain},
-	}
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
-	if err != nil {
-		t.Fatalf("failed to create certificate: %v", err)
-	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-	privBytes, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		t.Fatalf("failed to marshal private key: %v", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
-
-	return certPEM, keyPEM
 }

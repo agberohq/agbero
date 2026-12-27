@@ -9,6 +9,14 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func TestDefaultGit_DisabledDoesNotSetMode(t *testing.T) {
+	g := alaye.Git{Enabled: expect.Inactive}
+	defaultGit(&g)
+	if g.Mode != "" {
+		t.Fatalf("disabled git mode = %q, want empty", g.Mode)
+	}
+}
+
 func TestDefaultGit_ModeDefaultsToAuto(t *testing.T) {
 	g := alaye.Git{
 		Enabled:  expect.Active,
@@ -36,13 +44,5 @@ func TestDefaultGit_PreservesExplicitMode(t *testing.T) {
 	defaultGit(&g)
 	if g.Mode != def.GitModePush {
 		t.Fatalf("mode = %q, want %q", g.Mode, def.GitModePush)
-	}
-}
-
-func TestDefaultGit_DisabledDoesNotSetMode(t *testing.T) {
-	g := alaye.Git{Enabled: expect.Inactive}
-	defaultGit(&g)
-	if g.Mode != "" {
-		t.Fatalf("disabled git mode = %q, want empty", g.Mode)
 	}
 }

@@ -4,9 +4,10 @@ import (
 	"net/mail"
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type TLS struct {
@@ -17,6 +18,16 @@ type TLS struct {
 	Local       LocalCert     `hcl:"local,block" json:"local"`
 	LetsEncrypt LetsEncrypt   `hcl:"letsencrypt,block" json:"lets_encrypt"`
 	CustomCA    CustomCA      `hcl:"custom_ca,block" json:"custom_ca"`
+}
+
+func (t TLS) IsZero() bool {
+	return t.Enabled.IsZero() &&
+		t.Mode == "" &&
+		t.ClientAuth == "" &&
+		len(t.ClientCAs) == 0 &&
+		t.Local.IsZero() &&
+		t.LetsEncrypt.IsZero() &&
+		t.CustomCA.IsZero()
 }
 
 // Validate checks the TLS mode, client auth setting, and delegates to the relevant sub-block.
@@ -65,20 +76,14 @@ func (t *TLS) Validate() error {
 	}
 }
 
-func (t TLS) IsZero() bool {
-	return t.Enabled.IsZero() &&
-		t.Mode == "" &&
-		t.ClientAuth == "" &&
-		len(t.ClientCAs) == 0 &&
-		t.Local.IsZero() &&
-		t.LetsEncrypt.IsZero() &&
-		t.CustomCA.IsZero()
-}
-
 type LocalCert struct {
 	Enabled  expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	CertFile string        `hcl:"cert_file,attr" json:"cert_file"`
 	KeyFile  string        `hcl:"key_file,attr" json:"key_file"`
+}
+
+func (l LocalCert) IsZero() bool {
+	return l.Enabled.IsZero() && l.CertFile == "" && l.KeyFile == ""
 }
 
 // Validate checks that cert and key file paths are absolute when local TLS is enabled.
@@ -101,16 +106,20 @@ func (l *LocalCert) Validate() error {
 	return nil
 }
 
-func (l LocalCert) IsZero() bool {
-	return l.Enabled.IsZero() && l.CertFile == "" && l.KeyFile == ""
-}
-
 type Pebble struct {
 	Enabled    expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	URL        string        `hcl:"url,attr" json:"url"`
 	Insecure   expect.Toggle `hcl:"insecure,attr" json:"insecure"`
 	ChallSrv   string        `hcl:"chall_srv,attr" json:"chall_srv"`
 	MgmtServer string        `hcl:"mgmt_server,attr" json:"mgmt_server"`
+}
+
+func (p Pebble) IsZero() bool {
+	return p.Enabled.IsZero() &&
+		p.URL == "" &&
+		p.Insecure.IsZero() &&
+		p.ChallSrv == "" &&
+		p.MgmtServer == ""
 }
 
 // Validate checks Pebble configuration and applies sensible URL defaults when enabled.
@@ -130,20 +139,20 @@ func (p *Pebble) Validate() error {
 	return nil
 }
 
-func (p Pebble) IsZero() bool {
-	return p.Enabled.IsZero() &&
-		p.URL == "" &&
-		p.Insecure.IsZero() &&
-		p.ChallSrv == "" &&
-		p.MgmtServer == ""
-}
-
 type LetsEncrypt struct {
 	Enabled    expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	Staging    expect.Toggle `hcl:"staging,attr" json:"staging"`
 	Email      string        `hcl:"email,attr" json:"email"`
 	ShortLived bool          `hcl:"short_lived,attr" json:"short_lived"`
 	Pebble     Pebble        `hcl:"pebble,block" json:"pebble"`
+}
+
+func (l LetsEncrypt) IsZero() bool {
+	return l.Enabled.IsZero() &&
+		l.Staging.IsZero() &&
+		l.Email == "" &&
+		!l.ShortLived &&
+		l.Pebble.IsZero()
 }
 
 // Validate checks that the email address is valid when Let's Encrypt is enabled.
@@ -171,17 +180,13 @@ func (l *LetsEncrypt) Validate() error {
 	return nil
 }
 
-func (l LetsEncrypt) IsZero() bool {
-	return l.Enabled.IsZero() &&
-		l.Staging.IsZero() &&
-		l.Email == "" &&
-		!l.ShortLived &&
-		l.Pebble.IsZero()
-}
-
 type CustomCA struct {
 	Enabled expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	Root    string        `hcl:"root,attr" json:"root"`
+}
+
+func (c CustomCA) IsZero() bool {
+	return c.Enabled.IsZero() && c.Root == ""
 }
 
 // Validate checks that the root path is present and absolute when custom CA is enabled.
@@ -196,8 +201,4 @@ func (c *CustomCA) Validate() error {
 		return def.ErrRootAbsolute
 	}
 	return nil
-}
-
-func (c CustomCA) IsZero() bool {
-	return c.Enabled.IsZero() && c.Root == ""
 }

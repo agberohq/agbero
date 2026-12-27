@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/jack"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/handlers/xhttp"
 	"github.com/agberohq/agbero/internal/hub/resource"
-	"github.com/olekukonko/jack"
 )
 
 // TestBUG_HedgeLoserCannotWriteAfterWriterRelease is an end-to-end smoke test

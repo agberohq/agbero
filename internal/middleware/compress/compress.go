@@ -6,10 +6,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/gzip"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // Pool for default level (5) - most common case
@@ -20,30 +21,68 @@ var gzipWriterPool = sync.Pool{
 	},
 }
 
-// For custom levels, we can't use the pool effectively without level-specific pools
-// For now, create new writers for non-default levels
-func getGzipWriter(w io.Writer, level int) *gzip.Writer {
-	if level == 5 {
-		gzw := gzipWriterPool.Get().(*gzip.Writer)
-		gzw.Reset(w)
-		return gzw
-	}
-
-	gzw, _ := gzip.NewWriterLevel(w, level)
-	return gzw
-}
-
-func putGzipWriter(gzw *gzip.Writer, level int) {
-	if level == 5 {
-		gzw.Close()
-		gzipWriterPool.Put(gzw)
-	}
-}
-
 var brotliWriterPool = sync.Pool{
 	New: func() any {
 		return brotli.NewWriterLevel(io.Discard, brotli.DefaultCompression)
 	},
+}
+
+type compressWriter struct {
+	http.ResponseWriter
+	w        io.Writer
+	encoding string
+	header   bool
+	bypass   bool
+}
+
+func (cw *compressWriter) Flush() {
+	if !cw.bypass {
+		// Both *gzip.Writer and *brotli.Writer implement Flush() error,
+		// not Flush(). Asserting the zero-return interface always fails,
+		// leaving the compression buffer unflushed and breaking SSE/streaming.
+		if f, ok := cw.w.(interface{ Flush() error }); ok {
+			_ = f.Flush()
+		}
+	}
+	if f, ok := cw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap exposes the wrapped writer to http.ResponseController (streaming
+// route deadline clearing must reach the underlying connection).
+func (cw *compressWriter) Unwrap() http.ResponseWriter { return cw.ResponseWriter }
+
+func (cw *compressWriter) Write(b []byte) (int, error) {
+	if !cw.header {
+		cw.WriteHeader(http.StatusOK)
+	}
+	if cw.bypass {
+		return cw.ResponseWriter.Write(b)
+	}
+	return cw.w.Write(b)
+}
+
+func (cw *compressWriter) WriteHeader(code int) {
+	if cw.header {
+		return
+	}
+
+	// Bypass compression for responses that must not have a body
+	if cw.ResponseWriter.Header().Get("Content-Encoding") != "" ||
+		code == http.StatusNoContent ||
+		code == http.StatusNotModified ||
+		code < 200 {
+		cw.bypass = true
+	} else {
+		// Only set encoding if we are actually compressing
+		cw.ResponseWriter.Header().Set("Content-Encoding", cw.encoding)
+		// Delete Content-Length because compression changes it
+		cw.ResponseWriter.Header().Del("Content-Length")
+	}
+
+	cw.header = true
+	cw.ResponseWriter.WriteHeader(code)
 }
 
 func Compress(route *alaye.Route) func(http.Handler) http.Handler {
@@ -136,60 +175,22 @@ func Compress(route *alaye.Route) func(http.Handler) http.Handler {
 	}
 }
 
-type compressWriter struct {
-	http.ResponseWriter
-	w        io.Writer
-	encoding string
-	header   bool
-	bypass   bool
+// For custom levels, we can't use the pool effectively without level-specific pools
+// For now, create new writers for non-default levels
+func getGzipWriter(w io.Writer, level int) *gzip.Writer {
+	if level == 5 {
+		gzw := gzipWriterPool.Get().(*gzip.Writer)
+		gzw.Reset(w)
+		return gzw
+	}
+
+	gzw, _ := gzip.NewWriterLevel(w, level)
+	return gzw
 }
 
-// Unwrap exposes the wrapped writer to http.ResponseController (streaming
-// route deadline clearing must reach the underlying connection).
-func (cw *compressWriter) Unwrap() http.ResponseWriter { return cw.ResponseWriter }
-
-func (cw *compressWriter) WriteHeader(code int) {
-	if cw.header {
-		return
-	}
-
-	// Bypass compression for responses that must not have a body
-	if cw.ResponseWriter.Header().Get("Content-Encoding") != "" ||
-		code == http.StatusNoContent ||
-		code == http.StatusNotModified ||
-		code < 200 {
-		cw.bypass = true
-	} else {
-		// Only set encoding if we are actually compressing
-		cw.ResponseWriter.Header().Set("Content-Encoding", cw.encoding)
-		// Delete Content-Length because compression changes it
-		cw.ResponseWriter.Header().Del("Content-Length")
-	}
-
-	cw.header = true
-	cw.ResponseWriter.WriteHeader(code)
-}
-
-func (cw *compressWriter) Write(b []byte) (int, error) {
-	if !cw.header {
-		cw.WriteHeader(http.StatusOK)
-	}
-	if cw.bypass {
-		return cw.ResponseWriter.Write(b)
-	}
-	return cw.w.Write(b)
-}
-
-func (cw *compressWriter) Flush() {
-	if !cw.bypass {
-		// Both *gzip.Writer and *brotli.Writer implement Flush() error,
-		// not Flush(). Asserting the zero-return interface always fails,
-		// leaving the compression buffer unflushed and breaking SSE/streaming.
-		if f, ok := cw.w.(interface{ Flush() error }); ok {
-			_ = f.Flush()
-		}
-	}
-	if f, ok := cw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+func putGzipWriter(gzw *gzip.Writer, level int) {
+	if level == 5 {
+		gzw.Close()
+		gzipWriterPool.Put(gzw)
 	}
 }

@@ -26,16 +26,16 @@ func NewEarlyAbortController(enabled bool) *EarlyAbortController {
 	return eac
 }
 
-// Enable activates the early abort circuit breaker mechanism globally.
-// Restores rapid deterioration checks for all configured routing backends.
-func (eac *EarlyAbortController) Enable() {
-	eac.enabled.Store(true)
-}
-
 // Disable deactivates the early abort circuit breaker mechanism globally.
 // Permits traffic to flow regardless of rapid deterioration telemetry.
 func (eac *EarlyAbortController) Disable() {
 	eac.enabled.Store(false)
+}
+
+// Enable activates the early abort circuit breaker mechanism globally.
+// Restores rapid deterioration checks for all configured routing backends.
+func (eac *EarlyAbortController) Enable() {
+	eac.enabled.Store(true)
 }
 
 // ShouldAbort evaluates if traffic should be preemptively dropped before dialing.

@@ -22,6 +22,29 @@ var (
 	valueType    = reflect.TypeFor[expect.Value]()
 )
 
+// Fingerprint identifies the global settings route handlers are built from.
+func (g *Global) Fingerprint() string {
+	if g == nil {
+		return ""
+	}
+	return fingerprint(*g)
+}
+
+// Fingerprint identifies a combination of config values, for deciding whether
+// something built from them has to be rebuilt.
+func Fingerprint(values ...any) string { return fingerprint(values...) }
+
+// HostRouteKey identifies the handler for one route of one domain. Two hosts
+// never share a key, even when their routes are configured identically: the
+// handler carries the host's metrics labels, error pages and access rules.
+func HostRouteKey(domain string, h *Host, r *Route) string {
+	var pages ErrorPages
+	if h != nil {
+		pages = h.ErrorPages
+	}
+	return fingerprint(domain, pages, *r)
+}
+
 // fingerprint hashes every exported field of the given config values.
 //
 // It walks the structs instead of listing fields, so a setting added later is
@@ -39,19 +62,15 @@ func fingerprint(values ...any) string {
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// Fingerprint identifies a combination of config values, for deciding whether
-// something built from them has to be rebuilt.
-func Fingerprint(values ...any) string { return fingerprint(values...) }
-
-func hashString(h hash.Hash, s string) {
-	hashLen(h, len(s))
-	h.Write([]byte(s))
-}
-
 func hashLen(h hash.Hash, n int) {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], uint64(n))
 	h.Write(buf[:])
+}
+
+func hashString(h hash.Hash, s string) {
+	hashLen(h, len(s))
+	h.Write([]byte(s))
 }
 
 func hashValue(h hash.Hash, v reflect.Value) {
@@ -111,23 +130,4 @@ func hashValue(h hash.Hash, v reflect.Value) {
 	default:
 		hashString(h, fmt.Sprint(v.Interface()))
 	}
-}
-
-// Fingerprint identifies the global settings route handlers are built from.
-func (g *Global) Fingerprint() string {
-	if g == nil {
-		return ""
-	}
-	return fingerprint(*g)
-}
-
-// HostRouteKey identifies the handler for one route of one domain. Two hosts
-// never share a key, even when their routes are configured identically: the
-// handler carries the host's metrics labels, error pages and access rules.
-func HostRouteKey(domain string, h *Host, r *Route) string {
-	var pages ErrorPages
-	if h != nil {
-		pages = h.ErrorPages
-	}
-	return fingerprint(domain, pages, *r)
 }

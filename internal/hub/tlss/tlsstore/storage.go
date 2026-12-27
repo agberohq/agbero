@@ -1,36 +1,22 @@
 package tlsstore
 
 import (
+	"github.com/agberohq/keeper"
 	"github.com/olekukonko/errors"
 
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/agberohq/keeper"
 )
 
-var ErrCertNotFound = errors.New("certificate not found")
-
 const (
-	IssuerCustom = "custom"
 	IssuerACME   = "letsencrypt"
-	IssuerLocal  = "local"
 	IssuerCA     = "ca"
+	IssuerCustom = "custom"
+	IssuerLocal  = "local"
 	IssuerSystem = "system" // For ACME account keys, etc.
 )
 
-type Store interface {
-	// Save stores a certificate and key under a specific issuer namespace
-	Save(issuer, domain string, certPEM, keyPEM []byte) error
-
-	// Load searches across issuers (Custom -> ACME -> Local) to find the certificate
-	Load(domain string) (certPEM, keyPEM []byte, err error)
-
-	// List returns all domains across all issuers
-	List() ([]string, error)
-
-	// Delete removes the domain from ALL issuer namespaces
-	Delete(domain string) error
-}
+var ErrCertNotFound = errors.New("certificate not found")
 
 // Config holds configuration for storage backends
 type Config struct {
@@ -41,6 +27,20 @@ type Config struct {
 
 	// For Keeper storage
 	Keeper *keeper.Keeper // Use concrete type, not interface{}
+}
+
+type Store interface {
+	// Delete removes the domain from ALL issuer namespaces
+	Delete(domain string) error
+
+	// List returns all domains across all issuers
+	List() ([]string, error)
+
+	// Load searches across issuers (Custom -> ACME -> Local) to find the certificate
+	Load(domain string) (certPEM, keyPEM []byte, err error)
+
+	// Save stores a certificate and key under a specific issuer namespace
+	Save(issuer, domain string, certPEM, keyPEM []byte) error
 }
 
 // New creates the appropriate storage backend based on configuration

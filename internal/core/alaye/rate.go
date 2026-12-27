@@ -1,9 +1,10 @@
 package alaye
 
 import (
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type RateGlobal struct {
@@ -39,18 +40,18 @@ func (g *RateGlobal) Validate() error {
 	return nil
 }
 
-func (r RateRoute) IsZero() bool {
-	return r.Enabled.IsZero() &&
-		!r.IgnoreGlobal &&
-		r.UsePolicy == "" &&
-		r.Rule.IsZero()
-}
-
 type RateRoute struct {
 	Enabled      expect.Toggle `hcl:"enabled,attr" json:"enabled"`
 	IgnoreGlobal bool          `hcl:"ignore_global,attr" json:"ignore_global"`
 	UsePolicy    string        `hcl:"use_policy,attr" json:"use_policy"`
 	Rule         RateRule      `hcl:"rule,block" json:"rule"`
+}
+
+func (r RateRoute) IsZero() bool {
+	return r.Enabled.IsZero() &&
+		!r.IgnoreGlobal &&
+		r.UsePolicy == "" &&
+		r.Rule.IsZero()
 }
 
 // Validate checks the ad-hoc rule when route-level rate limiting is enabled.
@@ -96,6 +97,17 @@ type RateRule struct {
 	Key      string          `hcl:"key,attr" json:"key"`
 }
 
+func (r RateRule) IsZero() bool {
+	return r.Enabled.IsZero() &&
+		r.Name == "" &&
+		len(r.Prefixes) == 0 &&
+		len(r.Methods) == 0 &&
+		r.Requests == 0 &&
+		r.Window == 0 &&
+		r.Burst == 0 &&
+		r.Key == ""
+}
+
 // Validate checks requests, window, burst, and key format for a rate rule.
 // It does not set defaults — all defaults are applied by woos.defaultRateLimit.
 func (r *RateRule) Validate() error {
@@ -122,15 +134,4 @@ func (r *RateRule) Validate() error {
 		}
 	}
 	return nil
-}
-
-func (r RateRule) IsZero() bool {
-	return r.Enabled.IsZero() &&
-		r.Name == "" &&
-		len(r.Prefixes) == 0 &&
-		len(r.Methods) == 0 &&
-		r.Requests == 0 &&
-		r.Window == 0 &&
-		r.Burst == 0 &&
-		r.Key == ""
 }

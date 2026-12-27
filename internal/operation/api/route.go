@@ -6,25 +6,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/agberohq/keeper"
+	"github.com/go-chi/chi/v5"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/cluster"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	"github.com/agberohq/keeper"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
 )
-
-// RouterHandler registers all route management API endpoints directly on the provided chi.Router.
-// It wires POST and DELETE methods to dedicated handlers on the Route instance.
-func RouterHandler(s *Shared, r chi.Router) {
-	rt := NewRoute(s)
-
-	r.Group(func(r chi.Router) {
-		r.Post("/route", rt.addRoute)
-		r.Delete("/route", rt.deleteRoute)
-	})
-}
 
 // routePayload defines the expected JSON body for route registration requests.
 // It includes host, route definition, and optional TTL for automatic expiration.
@@ -177,4 +167,15 @@ func (rt *Route) jsonResponse(w http.ResponseWriter, code int, data any) {
 			rt.logger.Error("failed to encode response", "err", err)
 		}
 	}
+}
+
+// RouterHandler registers all route management API endpoints directly on the provided chi.Router.
+// It wires POST and DELETE methods to dedicated handlers on the Route instance.
+func RouterHandler(s *Shared, r chi.Router) {
+	rt := NewRoute(s)
+
+	r.Group(func(r chi.Router) {
+		r.Post("/route", rt.addRoute)
+		r.Delete("/route", rt.deleteRoute)
+	})
 }

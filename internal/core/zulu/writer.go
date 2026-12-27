@@ -8,6 +8,11 @@ import (
 	"sync/atomic"
 )
 
+// writerOnly hides the ReadFrom method from io.Copy to prevent infinite recursion
+type writerOnly struct {
+	io.Writer
+}
+
 // ResponseWriter wraps http.ResponseWriter to track status code and bytes written,
 // with safe header handling and support for flushing and efficient reading.
 type ResponseWriter struct {
@@ -21,53 +26,6 @@ type ResponseWriter struct {
 	HijackedBytesIn  atomic.Int64
 	HijackedBytesOut atomic.Int64
 }
-
-type hijackCountingConn struct {
-	net.Conn
-	rw *ResponseWriter
-}
-
-func (c *hijackCountingConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.rw.HijackedBytesIn.Add(int64(n))
-	}
-	return n, err
-}
-
-func (c *hijackCountingConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.rw.HijackedBytesOut.Add(int64(n))
-	}
-	return n, err
-}
-
-// writerOnly hides the ReadFrom method from io.Copy to prevent infinite recursion
-type writerOnly struct {
-	io.Writer
-}
-
-func (rw *ResponseWriter) WriteHeader(code int) {
-	if !rw.WroteHeader {
-		rw.StatusCode = code
-		rw.WroteHeader = true
-		rw.ResponseWriter.WriteHeader(code)
-	}
-}
-
-func (rw *ResponseWriter) Write(b []byte) (int, error) {
-	if !rw.WroteHeader {
-		rw.WriteHeader(http.StatusOK)
-	}
-	n, err := rw.ResponseWriter.Write(b)
-	rw.BytesWritten += int64(n)
-	return n, err
-}
-
-// Unwrap exposes the wrapped writer so http.ResponseController can reach the
-// connection deadlines, Flusher and Hijacker beneath this counter.
-func (rw *ResponseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
 
 func (rw *ResponseWriter) Flush() {
 	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
@@ -111,4 +69,46 @@ func (rw *ResponseWriter) ReadFrom(r io.Reader) (n int64, err error) {
 	// We MUST wrap 'rw' to hide this ReadFrom method, otherwise
 	// io.Copy detects it and calls us back, causing infinite recursion.
 	return io.Copy(writerOnly{rw}, r)
+}
+
+// Unwrap exposes the wrapped writer so http.ResponseController can reach the
+// connection deadlines, Flusher and Hijacker beneath this counter.
+func (rw *ResponseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
+
+func (rw *ResponseWriter) Write(b []byte) (int, error) {
+	if !rw.WroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	n, err := rw.ResponseWriter.Write(b)
+	rw.BytesWritten += int64(n)
+	return n, err
+}
+
+func (rw *ResponseWriter) WriteHeader(code int) {
+	if !rw.WroteHeader {
+		rw.StatusCode = code
+		rw.WroteHeader = true
+		rw.ResponseWriter.WriteHeader(code)
+	}
+}
+
+type hijackCountingConn struct {
+	net.Conn
+	rw *ResponseWriter
+}
+
+func (c *hijackCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.rw.HijackedBytesIn.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *hijackCountingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.rw.HijackedBytesOut.Add(int64(n))
+	}
+	return n, err
 }

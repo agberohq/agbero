@@ -18,11 +18,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/olekukonko/errors"
 	"github.com/olekukonko/ll"
 	"github.com/smallstep/truststore"
+
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 )
 
 const (
@@ -53,10 +54,28 @@ func NewLocal(logger *ll.Logger, store tlsstore.Store) *Local {
 	}
 }
 
-// SetHosts configures the hosts and port for certificate generation.
-func (ci *Local) SetHosts(hosts []string, port int) {
-	ci.certHosts = hosts
+// CAExists is the public API for checking CA presence in storage.
+func (ci *Local) CAExists() bool {
+	return ci.caExists()
+}
+
+// CAExistsInSystem is the public API for checking CA trust store presence.
+func (ci *Local) CAExistsInSystem() bool {
+	return ci.caExistsInSystem()
+}
+
+// EnsureForHost ensures a certificate exists for a specific host and port.
+func (ci *Local) EnsureForHost(host string, port int) (certFile, keyFile string, err error) {
+	return ci.EnsureForHosts([]string{host}, port)
+}
+
+// EnsureForHosts generates one certificate covering every name in hosts.
+func (ci *Local) EnsureForHosts(hosts []string, port int) (certFile, keyFile string, err error) {
+	ci.mu.Lock()
+	defer ci.mu.Unlock()
+	ci.certHosts = append([]string(nil), hosts...)
 	ci.port = port
+	return ci.ensureLocalhostCertUnlocked()
 }
 
 // EnsureLocalhostCert ensures a local development certificate exists for the configured hosts.
@@ -65,6 +84,11 @@ func (ci *Local) EnsureLocalhostCert() (string, string, error) {
 	ci.mu.Lock()
 	defer ci.mu.Unlock()
 	return ci.ensureLocalhostCertUnlocked()
+}
+
+// HasCertutil reports whether certutil is available on the system.
+func (ci *Local) HasCertutil() bool {
+	return hasCertutil()
 }
 
 // InstallCARootIfNeeded generates a CA root if missing and installs it to system trust stores.
@@ -87,6 +111,38 @@ func (ci *Local) InstallCARootIfNeeded() error {
 	// new user profile, or mock mode). Sync to trust store.
 	ci.logger.Info("CA root exists in storage, synchronizing with system trust stores")
 	return ci.installToTrustStore()
+}
+
+func (ci *Local) ListCertificates() ([]string, error) {
+	all, err := ci.store.List()
+	if err != nil {
+		return nil, err
+	}
+
+	var certs []string
+	for _, name := range all {
+		certs = append(certs, name)
+	}
+	return certs, nil
+}
+
+// RemoveCA deletes the CA certificate from storage.
+func (ci *Local) RemoveCA() {
+	_ = ci.store.Delete("ca")
+}
+
+// SetHosts configures the hosts and port for certificate generation.
+func (ci *Local) SetHosts(hosts []string, port int) {
+	ci.certHosts = hosts
+	ci.port = port
+}
+
+// SetMockMode enables or disables mock mode (skips system trust store operations).
+func (ci *Local) SetMockMode(mock bool) {
+	ci.mockMode = mock
+	if mock {
+		ci.logger.Debug("local: mock mode enabled, CA installation disabled")
+	}
 }
 
 func (ci *Local) UninstallCARoot() error {
@@ -123,51 +179,6 @@ func (ci *Local) UninstallCARoot() error {
 
 	ci.logger.Info("CA root uninstalled from system trust store")
 	return nil
-}
-
-// RemoveCA deletes the CA certificate from storage.
-func (ci *Local) RemoveCA() {
-	_ = ci.store.Delete("ca")
-}
-
-// SetMockMode enables or disables mock mode (skips system trust store operations).
-func (ci *Local) SetMockMode(mock bool) {
-	ci.mockMode = mock
-	if mock {
-		ci.logger.Debug("local: mock mode enabled, CA installation disabled")
-	}
-}
-
-// HasCertutil reports whether certutil is available on the system.
-func (ci *Local) HasCertutil() bool {
-	return hasCertutil()
-}
-
-// EnsureForHost ensures a certificate exists for a specific host and port.
-func (ci *Local) EnsureForHost(host string, port int) (certFile, keyFile string, err error) {
-	return ci.EnsureForHosts([]string{host}, port)
-}
-
-// EnsureForHosts generates one certificate covering every name in hosts.
-func (ci *Local) EnsureForHosts(hosts []string, port int) (certFile, keyFile string, err error) {
-	ci.mu.Lock()
-	defer ci.mu.Unlock()
-	ci.certHosts = append([]string(nil), hosts...)
-	ci.port = port
-	return ci.ensureLocalhostCertUnlocked()
-}
-
-func (ci *Local) ListCertificates() ([]string, error) {
-	all, err := ci.store.List()
-	if err != nil {
-		return nil, err
-	}
-
-	var certs []string
-	for _, name := range all {
-		certs = append(certs, name)
-	}
-	return certs, nil
 }
 
 // caExists reports whether a valid CA certificate is present in the store.
@@ -226,14 +237,74 @@ func (ci *Local) caExistsInSystem() bool {
 	return verifyErr == nil
 }
 
-// CAExists is the public API for checking CA presence in storage.
-func (ci *Local) CAExists() bool {
-	return ci.caExists()
+func (ci *Local) certPrefix() string {
+	if len(ci.certHosts) == 0 {
+		return def.Localhost
+	}
+	raw := strings.TrimSpace(ci.certHosts[0])
+	if raw == "" {
+		return def.Localhost
+	}
+	host, ok := normalizeHostForVerify(raw)
+	if !ok || host == "" {
+		return def.Localhost
+	}
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[0] != "" && parts[0] != "*" {
+		return parts[0]
+	}
+	return def.Localhost
 }
 
-// CAExistsInSystem is the public API for checking CA trust store presence.
-func (ci *Local) CAExistsInSystem() bool {
-	return ci.caExistsInSystem()
+func (ci *Local) ensureLocalhostCertUnlocked() (string, string, error) {
+
+	seen := make(map[string]bool)
+	var out []string
+	for _, h := range ci.certHosts {
+		h = strings.TrimSpace(h)
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	ci.certHosts = out
+
+	defaults := []string{def.Localhost, def.LocalhostWildcardSAN, def.IPv4LoopbackSAN, def.IPv6LoopbackSAN}
+	defaults = append(defaults, getLocalLANIPs()...)
+	for _, d := range defaults {
+		if !seen[d] {
+			ci.certHosts = append(ci.certHosts, d)
+			seen[d] = true
+		}
+	}
+
+	domain := ci.certPrefix()
+
+	certPEM, keyPEM, err := ci.store.Load(domain)
+	if err == nil {
+		if err := ci.validateCertificateBytes(certPEM, keyPEM); err == nil {
+			ci.logger.Fields("domain", domain).Debug("using existing local certificate")
+			return domain, domain, nil
+		}
+
+		_ = ci.store.Delete(domain)
+	}
+
+	if !ci.caExists() {
+		ci.logger.Info("CA root not found, generating and installing local CA")
+		if err := ci.generateAndInstallCA(); err != nil {
+			return "", "", err
+		}
+	}
+
+	if err := ci.generateLeaf(domain); err != nil {
+		return "", "", err
+	}
+
+	return domain, domain, nil
 }
 
 func (ci *Local) generateAndInstallCA() error {
@@ -291,42 +362,6 @@ func (ci *Local) generateCAFilesOnly() error {
 	}
 
 	ci.logger.Fields("cn", commonName, "algo", "ECDSA").Info("successfully generated CA certificate")
-	return nil
-}
-
-// installToTrustStore installs the CA certificate to system trust stores.
-func (ci *Local) installToTrustStore() error {
-	if ci.mockMode {
-		ci.logger.Debug("mock mode: skipping system trust store installation")
-		return nil
-	}
-
-	certPEM, _, err := ci.store.Load("ca")
-	if err != nil {
-		return errors.Newf("failed to load CA cert from store: %w", err)
-	}
-
-	block, _ := pem.Decode(certPEM)
-	if block == nil {
-		return errors.New("invalid CA certificate PEM")
-	}
-
-	caCert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return errors.Newf("failed to parse CA certificate: %w", err)
-	}
-
-	var opts []truststore.Option
-	opts = append(opts, truststore.WithJava())
-	if ci.HasCertutil() {
-		opts = append(opts, truststore.WithFirefox())
-	}
-
-	if err := truststore.Install(caCert, opts...); err != nil {
-		return errors.Newf("failed to install CA to system trust store: %w", err)
-	}
-
-	ci.logger.Info("CA root synchronized to system trust stores")
 	return nil
 }
 
@@ -407,6 +442,42 @@ func (ci *Local) generateLeaf(domain string) error {
 	}
 
 	ci.logger.Fields("domain", domain, "algo", "ECDSA").Info("successfully generated leaf certificate")
+	return nil
+}
+
+// installToTrustStore installs the CA certificate to system trust stores.
+func (ci *Local) installToTrustStore() error {
+	if ci.mockMode {
+		ci.logger.Debug("mock mode: skipping system trust store installation")
+		return nil
+	}
+
+	certPEM, _, err := ci.store.Load("ca")
+	if err != nil {
+		return errors.Newf("failed to load CA cert from store: %w", err)
+	}
+
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return errors.New("invalid CA certificate PEM")
+	}
+
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return errors.Newf("failed to parse CA certificate: %w", err)
+	}
+
+	var opts []truststore.Option
+	opts = append(opts, truststore.WithJava())
+	if ci.HasCertutil() {
+		opts = append(opts, truststore.WithFirefox())
+	}
+
+	if err := truststore.Install(caCert, opts...); err != nil {
+		return errors.Newf("failed to install CA to system trust store: %w", err)
+	}
+
+	ci.logger.Info("CA root synchronized to system trust stores")
 	return nil
 }
 
@@ -496,87 +567,6 @@ func (ci *Local) validateCertificateBytes(certData, keyData []byte) error {
 	return nil
 }
 
-func (ci *Local) certPrefix() string {
-	if len(ci.certHosts) == 0 {
-		return def.Localhost
-	}
-	raw := strings.TrimSpace(ci.certHosts[0])
-	if raw == "" {
-		return def.Localhost
-	}
-	host, ok := normalizeHostForVerify(raw)
-	if !ok || host == "" {
-		return def.Localhost
-	}
-	if net.ParseIP(host) != nil {
-		return host
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) > 0 && parts[0] != "" && parts[0] != "*" {
-		return parts[0]
-	}
-	return def.Localhost
-}
-
-func (ci *Local) ensureLocalhostCertUnlocked() (string, string, error) {
-
-	seen := make(map[string]bool)
-	var out []string
-	for _, h := range ci.certHosts {
-		h = strings.TrimSpace(h)
-		if h != "" && !seen[h] {
-			seen[h] = true
-			out = append(out, h)
-		}
-	}
-	ci.certHosts = out
-
-	defaults := []string{def.Localhost, def.LocalhostWildcardSAN, def.IPv4LoopbackSAN, def.IPv6LoopbackSAN}
-	defaults = append(defaults, getLocalLANIPs()...)
-	for _, d := range defaults {
-		if !seen[d] {
-			ci.certHosts = append(ci.certHosts, d)
-			seen[d] = true
-		}
-	}
-
-	domain := ci.certPrefix()
-
-	certPEM, keyPEM, err := ci.store.Load(domain)
-	if err == nil {
-		if err := ci.validateCertificateBytes(certPEM, keyPEM); err == nil {
-			ci.logger.Fields("domain", domain).Debug("using existing local certificate")
-			return domain, domain, nil
-		}
-
-		_ = ci.store.Delete(domain)
-	}
-
-	if !ci.caExists() {
-		ci.logger.Info("CA root not found, generating and installing local CA")
-		if err := ci.generateAndInstallCA(); err != nil {
-			return "", "", err
-		}
-	}
-
-	if err := ci.generateLeaf(domain); err != nil {
-		return "", "", err
-	}
-
-	return domain, domain, nil
-}
-
-// hasCertutil checks for certutil presence on the system.
-func hasCertutil() bool {
-	paths := certutilPaths()
-	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // certutilPaths returns platform-specific paths where certutil may be installed.
 func certutilPaths() []string {
 	switch runtime.GOOS {
@@ -598,28 +588,6 @@ func certutilPaths() []string {
 	}
 }
 
-// normalizeHostForVerify strips port and brackets from host strings for certificate validation.
-func normalizeHostForVerify(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", false
-	}
-	if strings.HasPrefix(s, def.IPv6BracketOpen) && strings.Contains(s, def.IPv6BracketClose) {
-		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
-			return h, true
-		}
-		s = strings.TrimPrefix(s, def.IPv6BracketOpen)
-		s = strings.TrimSuffix(s, def.IPv6BracketClose)
-		return s, s != ""
-	}
-	if strings.Count(s, def.Colon) == 1 {
-		if h, p, err := net.SplitHostPort(s); err == nil && h != "" && p != "" {
-			return h, true
-		}
-	}
-	return s, true
-}
-
 // getLocalLANIPs returns non-loopback IPv4 addresses on the local machine.
 func getLocalLANIPs() []string {
 	var ips []string
@@ -637,12 +605,36 @@ func getLocalLANIPs() []string {
 	return ips
 }
 
-// parsePrivateKey parses a private key from DER bytes, supporting PKCS#8 and SEC1 formats.
-func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
-	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
-		return key, nil
+// hasCertutil checks for certutil presence on the system.
+func hasCertutil() bool {
+	paths := certutilPaths()
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
 	}
-	return x509.ParseECPrivateKey(der)
+	return false
+}
+
+func leafHasName(leaf *x509.Certificate, name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	if ip := net.ParseIP(name); ip != nil {
+		for _, candidate := range leaf.IPAddresses {
+			if candidate.Equal(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, candidate := range leaf.DNSNames {
+		if strings.EqualFold(strings.TrimSpace(candidate), name) {
+			return true
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(leaf.Subject.CommonName), name)
 }
 
 func localCACommonName() string {
@@ -687,23 +679,32 @@ func localLeafOK(cert *tls.Certificate, host string) bool {
 	return true
 }
 
-func leafHasName(leaf *x509.Certificate, name string) bool {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" {
-		return false
+// normalizeHostForVerify strips port and brackets from host strings for certificate validation.
+func normalizeHostForVerify(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
 	}
-	if ip := net.ParseIP(name); ip != nil {
-		for _, candidate := range leaf.IPAddresses {
-			if candidate.Equal(ip) {
-				return true
-			}
+	if strings.HasPrefix(s, def.IPv6BracketOpen) && strings.Contains(s, def.IPv6BracketClose) {
+		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+			return h, true
 		}
-		return false
+		s = strings.TrimPrefix(s, def.IPv6BracketOpen)
+		s = strings.TrimSuffix(s, def.IPv6BracketClose)
+		return s, s != ""
 	}
-	for _, candidate := range leaf.DNSNames {
-		if strings.EqualFold(strings.TrimSpace(candidate), name) {
-			return true
+	if strings.Count(s, def.Colon) == 1 {
+		if h, p, err := net.SplitHostPort(s); err == nil && h != "" && p != "" {
+			return h, true
 		}
 	}
-	return strings.EqualFold(strings.TrimSpace(leaf.Subject.CommonName), name)
+	return s, true
+}
+
+// parsePrivateKey parses a private key from DER bytes, supporting PKCS#8 and SEC1 formats.
+func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
+	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		return key, nil
+	}
+	return x509.ParseECPrivateKey(der)
 }

@@ -5,70 +5,45 @@ import (
 	"testing"
 )
 
-func TestNew(t *testing.T) {
+func TestExpect_Domain(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    string
-		wantErr  bool
-		wantType KeyType
+		name    string
+		input   string
+		want    string
+		wantErr bool
 	}{
 		{
-			name:     "valid IP",
-			input:    "192.168.0.1",
-			wantErr:  false,
-			wantType: TypeIP,
+			name:    "valid domain",
+			input:   "example.com",
+			want:    "example.com",
+			wantErr: false,
 		},
 		{
-			name:     "valid domain",
-			input:    "dance.localhost",
-			wantErr:  false,
-			wantType: TypeDomain,
+			name:    "valid subdomain",
+			input:   "api.dance.localhost",
+			want:    "api.dance.localhost",
+			wantErr: false,
 		},
 		{
-			name:     "valid path",
-			input:    "/api/v1",
-			wantErr:  false,
-			wantType: TypePath,
+			name:    "domain with hyphen",
+			input:   "my-site.com",
+			want:    "my-site.com",
+			wantErr: false,
 		},
 		{
-			name:     "valid username",
-			input:    "admin",
-			wantErr:  false,
-			wantType: TypeUsername,
-		},
-		{
-			name:     "valid SSH",
-			input:    "user@host",
-			wantErr:  false,
-			wantType: TypeSSH,
-		},
-		{
-			name:     "valid secret URI",
-			input:    "ss://admin/jwt_secret",
-			wantErr:  false,
-			wantType: TypeSecret,
-		},
-		{
-			name:     "valid JWT",
-			input:    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-			wantErr:  false,
-			wantType: TypeJWT,
-		},
-		{
-			name:    "empty key",
-			input:   "",
+			name:    "invalid domain - no TLD",
+			input:   "example",
 			wantErr: true,
 		},
 		{
-			name:    "whitespace only",
-			input:   "   ",
+			name:    "invalid domain - starts with hyphen",
+			input:   "-example.com",
 			wantErr: true,
 		},
 		{
-			name:     "URL encoded",
-			input:    "admin%40example.com",
-			wantErr:  false,
-			wantType: TypeSSH,
+			name:    "domain too long",
+			input:   string(make([]byte, 254)),
+			wantErr: true,
 		},
 	}
 
@@ -78,13 +53,37 @@ func TestNew(t *testing.T) {
 			if e == nil {
 				t.Fatalf("New() returned nil")
 			}
-			hasErr := e.Error() != nil
-			if hasErr != tt.wantErr {
-				t.Errorf("New() error = %v, wantErr %v", e.Error(), tt.wantErr)
+
+			got, err := e.Domain()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Domain() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			if !tt.wantErr && e.Type() != tt.wantType {
-				t.Errorf("New() type = %v, want %v", e.Type(), tt.wantType)
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("Domain() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExpect_Error(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"empty", "", true},
+		{"whitespace", "   ", true},
+		{"invalid format", "!@#$%^", true},
+		{"valid", "admin", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := NewRaw(tt.input)
+			hasErr := e.Error() != nil
+			if hasErr != tt.wantErr {
+				t.Errorf("Error() = %v, wantErr %v", e.Error(), tt.wantErr)
 			}
 		})
 	}
@@ -150,44 +149,30 @@ func TestExpect_IP(t *testing.T) {
 	}
 }
 
-func TestExpect_Domain(t *testing.T) {
+func TestExpect_JWT(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   string
-		want    string
 		wantErr bool
 	}{
 		{
-			name:    "valid domain",
-			input:   "example.com",
-			want:    "example.com",
+			name:    "valid JWT",
+			input:   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
 			wantErr: false,
 		},
 		{
-			name:    "valid subdomain",
-			input:   "api.dance.localhost",
-			want:    "api.dance.localhost",
-			wantErr: false,
-		},
-		{
-			name:    "domain with hyphen",
-			input:   "my-site.com",
-			want:    "my-site.com",
-			wantErr: false,
-		},
-		{
-			name:    "invalid domain - no TLD",
-			input:   "example",
+			name:    "JWT secret too short",
+			input:   "short",
 			wantErr: true,
 		},
 		{
-			name:    "invalid domain - starts with hyphen",
-			input:   "-example.com",
+			name:    "invalid JWT format",
+			input:   "invalid.jwt.token",
 			wantErr: true,
 		},
 		{
-			name:    "domain too long",
-			input:   string(make([]byte, 254)),
+			name:    "not a JWT",
+			input:   "just-a-regular-string-that-is-long-enough-but-not-jwt",
 			wantErr: true,
 		},
 	}
@@ -199,88 +184,9 @@ func TestExpect_Domain(t *testing.T) {
 				t.Fatalf("New() returned nil")
 			}
 
-			got, err := e.Domain()
+			_, err := e.JWT()
 			if (err != nil) != tt.wantErr {
-				t.Errorf("Domain() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !tt.wantErr && got != tt.want {
-				t.Errorf("Domain() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestExpect_SSH(t *testing.T) {
-	tests := []struct {
-		name         string
-		input        string
-		wantUsername string
-		wantHost     string
-		wantErr      bool
-	}{
-		{
-			name:         "valid SSH user@host",
-			input:        "admin@example.com",
-			wantUsername: "admin",
-			wantHost:     "example.com",
-			wantErr:      false,
-		},
-		{
-			name:         "valid SSH with IP",
-			input:        "user@192.168.0.1",
-			wantUsername: "user",
-			wantHost:     "192.168.0.1",
-			wantErr:      false,
-		},
-		{
-			name:         "SSH with path",
-			input:        "admin@example.com/api/v1",
-			wantUsername: "admin",
-			wantHost:     "example.com",
-			wantErr:      false,
-		},
-		{
-			name:    "invalid SSH - missing @",
-			input:   "admin",
-			wantErr: true,
-		},
-		{
-			name:    "invalid SSH - empty username",
-			input:   "@example.com",
-			wantErr: true,
-		},
-		{
-			name:    "invalid SSH - empty host",
-			input:   "admin@",
-			wantErr: true,
-		},
-		{
-			name:    "invalid username format",
-			input:   "admin!@example.com",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			e := NewRaw(tt.input)
-			if e == nil {
-				t.Fatalf("New() returned nil")
-			}
-
-			username, host, err := e.SSH()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("SSH() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !tt.wantErr {
-				if username != tt.wantUsername {
-					t.Errorf("SSH() username = %v, want %v", username, tt.wantUsername)
-				}
-				if host != tt.wantHost {
-					t.Errorf("SSH() host = %v, want %v", host, tt.wantHost)
-				}
+				t.Errorf("JWT() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
 	}
@@ -341,107 +247,15 @@ func TestExpect_Path(t *testing.T) {
 	}
 }
 
-func TestExpect_Username(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		want    string
-		wantErr bool
-	}{
-		{
-			name:    "valid username",
-			input:   "john_doe",
-			want:    "john_doe",
-			wantErr: false,
-		},
-		{
-			name:    "username with hyphen",
-			input:   "john-doe",
-			want:    "john-doe",
-			wantErr: false,
-		},
-		{
-			name:    "username with dot",
-			input:   "john.doe",
-			want:    "john.doe",
-			wantErr: false,
-		},
-		{
-			name:    "username too short",
-			input:   "ab",
-			wantErr: true,
-		},
-		{
-			name:    "username too long",
-			input:   string(make([]byte, 65)),
-			wantErr: true,
-		},
-		{
-			name:    "invalid characters",
-			input:   "john@doe",
-			wantErr: true,
-		},
+func TestExpect_Raw(t *testing.T) {
+	input := "test-key"
+	e := NewRaw(input)
+	if e == nil {
+		t.Fatalf("New() returned nil")
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			e := NewRaw(tt.input)
-			if e == nil {
-				t.Fatalf("New() returned nil")
-			}
-
-			got, err := e.Username()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Username() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !tt.wantErr && got != tt.want {
-				t.Errorf("Username() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestExpect_JWT(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantErr bool
-	}{
-		{
-			name:    "valid JWT",
-			input:   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-			wantErr: false,
-		},
-		{
-			name:    "JWT secret too short",
-			input:   "short",
-			wantErr: true,
-		},
-		{
-			name:    "invalid JWT format",
-			input:   "invalid.jwt.token",
-			wantErr: true,
-		},
-		{
-			name:    "not a JWT",
-			input:   "just-a-regular-string-that-is-long-enough-but-not-jwt",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			e := NewRaw(tt.input)
-			if e == nil {
-				t.Fatalf("New() returned nil")
-			}
-
-			_, err := e.JWT()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("JWT() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
+	if e.Raw() != input {
+		t.Errorf("Raw() = %v, want %v", e.Raw(), input)
 	}
 }
 
@@ -606,15 +420,78 @@ func TestExpect_SecretHelpers(t *testing.T) {
 	}
 }
 
-func TestExpect_Raw(t *testing.T) {
-	input := "test-key"
-	e := NewRaw(input)
-	if e == nil {
-		t.Fatalf("New() returned nil")
+func TestExpect_SSH(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		wantUsername string
+		wantHost     string
+		wantErr      bool
+	}{
+		{
+			name:         "valid SSH user@host",
+			input:        "admin@example.com",
+			wantUsername: "admin",
+			wantHost:     "example.com",
+			wantErr:      false,
+		},
+		{
+			name:         "valid SSH with IP",
+			input:        "user@192.168.0.1",
+			wantUsername: "user",
+			wantHost:     "192.168.0.1",
+			wantErr:      false,
+		},
+		{
+			name:         "SSH with path",
+			input:        "admin@example.com/api/v1",
+			wantUsername: "admin",
+			wantHost:     "example.com",
+			wantErr:      false,
+		},
+		{
+			name:    "invalid SSH - missing @",
+			input:   "admin",
+			wantErr: true,
+		},
+		{
+			name:    "invalid SSH - empty username",
+			input:   "@example.com",
+			wantErr: true,
+		},
+		{
+			name:    "invalid SSH - empty host",
+			input:   "admin@",
+			wantErr: true,
+		},
+		{
+			name:    "invalid username format",
+			input:   "admin!@example.com",
+			wantErr: true,
+		},
 	}
 
-	if e.Raw() != input {
-		t.Errorf("Raw() = %v, want %v", e.Raw(), input)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := NewRaw(tt.input)
+			if e == nil {
+				t.Fatalf("New() returned nil")
+			}
+
+			username, host, err := e.SSH()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("SSH() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if !tt.wantErr {
+				if username != tt.wantUsername {
+					t.Errorf("SSH() username = %v, want %v", username, tt.wantUsername)
+				}
+				if host != tt.wantHost {
+					t.Errorf("SSH() host = %v, want %v", host, tt.wantHost)
+				}
+			}
+		})
 	}
 }
 
@@ -683,32 +560,157 @@ func TestExpect_URLEncoded(t *testing.T) {
 	}
 }
 
-func TestExpect_Error(t *testing.T) {
+func TestExpect_Username(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   string
+		want    string
 		wantErr bool
 	}{
-		{"empty", "", true},
-		{"whitespace", "   ", true},
-		{"invalid format", "!@#$%^", true},
-		{"valid", "admin", false},
+		{
+			name:    "valid username",
+			input:   "john_doe",
+			want:    "john_doe",
+			wantErr: false,
+		},
+		{
+			name:    "username with hyphen",
+			input:   "john-doe",
+			want:    "john-doe",
+			wantErr: false,
+		},
+		{
+			name:    "username with dot",
+			input:   "john.doe",
+			want:    "john.doe",
+			wantErr: false,
+		},
+		{
+			name:    "username too short",
+			input:   "ab",
+			wantErr: true,
+		},
+		{
+			name:    "username too long",
+			input:   string(make([]byte, 65)),
+			wantErr: true,
+		},
+		{
+			name:    "invalid characters",
+			input:   "john@doe",
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := NewRaw(tt.input)
-			hasErr := e.Error() != nil
-			if hasErr != tt.wantErr {
-				t.Errorf("Error() = %v, wantErr %v", e.Error(), tt.wantErr)
+			if e == nil {
+				t.Fatalf("New() returned nil")
+			}
+
+			got, err := e.Username()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Username() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("Username() = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-func BenchmarkExpect_New(b *testing.B) {
+func TestNew(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  bool
+		wantType KeyType
+	}{
+		{
+			name:     "valid IP",
+			input:    "192.168.0.1",
+			wantErr:  false,
+			wantType: TypeIP,
+		},
+		{
+			name:     "valid domain",
+			input:    "dance.localhost",
+			wantErr:  false,
+			wantType: TypeDomain,
+		},
+		{
+			name:     "valid path",
+			input:    "/api/v1",
+			wantErr:  false,
+			wantType: TypePath,
+		},
+		{
+			name:     "valid username",
+			input:    "admin",
+			wantErr:  false,
+			wantType: TypeUsername,
+		},
+		{
+			name:     "valid SSH",
+			input:    "user@host",
+			wantErr:  false,
+			wantType: TypeSSH,
+		},
+		{
+			name:     "valid secret URI",
+			input:    "ss://admin/jwt_secret",
+			wantErr:  false,
+			wantType: TypeSecret,
+		},
+		{
+			name:     "valid JWT",
+			input:    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+			wantErr:  false,
+			wantType: TypeJWT,
+		},
+		{
+			name:    "empty key",
+			input:   "",
+			wantErr: true,
+		},
+		{
+			name:    "whitespace only",
+			input:   "   ",
+			wantErr: true,
+		},
+		{
+			name:     "URL encoded",
+			input:    "admin%40example.com",
+			wantErr:  false,
+			wantType: TypeSSH,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := NewRaw(tt.input)
+			if e == nil {
+				t.Fatalf("New() returned nil")
+			}
+			hasErr := e.Error() != nil
+			if hasErr != tt.wantErr {
+				t.Errorf("New() error = %v, wantErr %v", e.Error(), tt.wantErr)
+				return
+			}
+			if !tt.wantErr && e.Type() != tt.wantType {
+				t.Errorf("New() type = %v, want %v", e.Type(), tt.wantType)
+			}
+		})
+	}
+}
+
+func BenchmarkExpect_Domain(b *testing.B) {
+	e := NewRaw("example.com")
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		NewRaw("ss://admin/jwt_secret/v1/primary")
+		_, _ = e.Domain()
 	}
 }
 
@@ -720,11 +722,9 @@ func BenchmarkExpect_IP(b *testing.B) {
 	}
 }
 
-func BenchmarkExpect_Domain(b *testing.B) {
-	e := NewRaw("example.com")
-	b.ResetTimer()
+func BenchmarkExpect_New(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		_, _ = e.Domain()
+		NewRaw("ss://admin/jwt_secret/v1/primary")
 	}
 }
 

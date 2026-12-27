@@ -21,8 +21,10 @@ type Result struct {
 }
 
 func (r *Result) GetCurrent() string { return r.Current }
-func (r *Result) GetLatest() string  { return r.Latest }
-func (r *Result) IsAvailable() bool  { return r.Available }
+
+func (r *Result) GetLatest() string { return r.Latest }
+
+func (r *Result) IsAvailable() bool { return r.Available }
 
 // Checker performs a single non-blocking update check at startup.
 // The result is stored atomically — safe to read from any goroutine.
@@ -43,6 +45,21 @@ func New(currentVersion, releaseURL string) *Checker {
 	initial := &Result{Current: currentVersion}
 	atomic.StorePointer(&c.result, unsafe.Pointer(initial))
 	return c
+}
+
+// GetCurrent implements api.UpdateChecker.
+func (c *Checker) GetCurrent() string {
+	return (*Result)(atomic.LoadPointer(&c.result)).Current
+}
+
+// GetLatest implements api.UpdateChecker.
+func (c *Checker) GetLatest() string {
+	return (*Result)(atomic.LoadPointer(&c.result)).Latest
+}
+
+// IsAvailable implements api.UpdateChecker.
+func (c *Checker) IsAvailable() bool {
+	return (*Result)(atomic.LoadPointer(&c.result)).Available
 }
 
 // Start launches a single background check with a 5-second timeout.
@@ -101,19 +118,4 @@ func (c *Checker) run() {
 
 func (c *Checker) store(r *Result) {
 	atomic.StorePointer(&c.result, unsafe.Pointer(r))
-}
-
-// GetCurrent implements api.UpdateChecker.
-func (c *Checker) GetCurrent() string {
-	return (*Result)(atomic.LoadPointer(&c.result)).Current
-}
-
-// GetLatest implements api.UpdateChecker.
-func (c *Checker) GetLatest() string {
-	return (*Result)(atomic.LoadPointer(&c.result)).Latest
-}
-
-// IsAvailable implements api.UpdateChecker.
-func (c *Checker) IsAvailable() bool {
-	return (*Result)(atomic.LoadPointer(&c.result)).Available
 }

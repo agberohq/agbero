@@ -7,12 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/handlers/upstream"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/health"
-	"github.com/olekukonko/ll"
 )
 
 // BackendConfig carries all parameters needed to construct a UDP backend.
@@ -91,6 +92,45 @@ func NewBackend(cfg BackendConfig) (*Backend, error) {
 	return b, nil
 }
 
+func (b *Backend) Alive() bool {
+	return b.Base.Alive()
+}
+
+// Snapshot returns a point-in-time health/metrics snapshot for this backend.
+// Used by the uptime handler.
+func (b *Backend) Snapshot() *Snapshot {
+	return &Snapshot{
+		Address:     b.Address,
+		Alive:       b.Alive(),
+		ActiveSess:  b.InFlight(),
+		Failures:    int64(b.Activity.Failures.Load()),
+		MaxSessions: b.MaxConns,
+		TotalReqs:   b.Activity.Requests.Load(),
+		BytesIn:     b.Activity.BytesIn.Load(),
+		BytesOut:    b.Activity.BytesOut.Load(),
+		Datagrams:   b.Activity.Datagrams.Load(),
+		Latency:     b.Activity.Latency.Snapshot(),
+	}
+}
+
+func (b *Backend) Status(up bool) {
+	b.Base.Status(up)
+}
+
+func (b *Backend) Stop() {
+	b.stopOnce.Do(func() {
+		close(b.stop)
+	})
+}
+
+func (b *Backend) Weight() int {
+	w := b.Base.Weight()
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
 // initHealth registers the health probe with the resource Doctor.
 func (b *Backend) initHealth(cfg BackendConfig) error {
 	probeCfg := health.DefaultProbeConfig()
@@ -136,43 +176,4 @@ func (b *Backend) initHealth(cfg BackendConfig) error {
 		}
 		return nil
 	}, nil)
-}
-
-func (b *Backend) Stop() {
-	b.stopOnce.Do(func() {
-		close(b.stop)
-	})
-}
-
-func (b *Backend) Alive() bool {
-	return b.Base.Alive()
-}
-
-func (b *Backend) Weight() int {
-	w := b.Base.Weight()
-	if w <= 0 {
-		return 1
-	}
-	return w
-}
-
-func (b *Backend) Status(up bool) {
-	b.Base.Status(up)
-}
-
-// Snapshot returns a point-in-time health/metrics snapshot for this backend.
-// Used by the uptime handler.
-func (b *Backend) Snapshot() *Snapshot {
-	return &Snapshot{
-		Address:     b.Address,
-		Alive:       b.Alive(),
-		ActiveSess:  b.InFlight(),
-		Failures:    int64(b.Activity.Failures.Load()),
-		MaxSessions: b.MaxConns,
-		TotalReqs:   b.Activity.Requests.Load(),
-		BytesIn:     b.Activity.BytesIn.Load(),
-		BytesOut:    b.Activity.BytesOut.Load(),
-		Datagrams:   b.Activity.Datagrams.Load(),
-		Latency:     b.Activity.Latency.Snapshot(),
-	}
 }

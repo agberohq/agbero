@@ -8,26 +8,6 @@ import (
 	"testing"
 )
 
-func TestAdminBodyLimitRejectsOversizedRequest(t *testing.T) {
-	var read int
-	h := adminBodyLimit(1024)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n, _ := io.Copy(io.Discard, r.Body)
-		read = int(n)
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/kv", strings.NewReader(strings.Repeat("x", 2048)))
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want 413", rr.Code)
-	}
-	if read != 0 {
-		t.Fatalf("handler read %d bytes from an oversized body; want 0", read)
-	}
-}
-
 func TestAdminBodyLimitAllowsNormalRequest(t *testing.T) {
 	h := adminBodyLimit(1024)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n, err := io.Copy(io.Discard, r.Body)
@@ -62,4 +42,24 @@ func TestAdminBodyLimitCapsChunkedRequest(t *testing.T) {
 	req.ContentLength = -1
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
+}
+
+func TestAdminBodyLimitRejectsOversizedRequest(t *testing.T) {
+	var read int
+	h := adminBodyLimit(1024)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		read = int(n)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/kv", strings.NewReader(strings.Repeat("x", 2048)))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rr.Code)
+	}
+	if read != 0 {
+		t.Fatalf("handler read %d bytes from an oversized body; want 0", read)
+	}
 }

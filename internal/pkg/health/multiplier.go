@@ -9,15 +9,6 @@ type Multiplier struct {
 	EarlyAbortEnabled   bool
 }
 
-func DefaultRoutingMultiplier() Multiplier {
-	return Multiplier{
-		DegradedMultiplier:  0.5,
-		UnhealthyMultiplier: 0.1,
-		DrainTimeout:        int64(30 * time.Second),
-		EarlyAbortEnabled:   true,
-	}
-}
-
 func (rw *Multiplier) EffectiveWeight(configuredWeight int, score *Score) int {
 	if configuredWeight <= 0 {
 		configuredWeight = 1
@@ -37,4 +28,13 @@ func (rw *Multiplier) EffectiveWeight(configuredWeight int, score *Score) int {
 		return 0
 	}
 	return configuredWeight
+}
+
+func DefaultRoutingMultiplier() Multiplier {
+	return Multiplier{
+		DegradedMultiplier:  0.5,
+		UnhealthyMultiplier: 0.1,
+		DrainTimeout:        int64(30 * time.Second),
+		EarlyAbortEnabled:   true,
+	}
 }

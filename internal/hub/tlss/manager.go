@@ -11,6 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agberohq/keeper"
+	"github.com/fsnotify/fsnotify"
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/olekukonko/mappo"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -18,17 +25,11 @@ import (
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/agberohq/keeper"
-	"github.com/fsnotify/fsnotify"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/olekukonko/mappo"
-	"golang.org/x/sync/singleflight"
 )
 
 type ClusterBroadcaster interface {
-	BroadcastChallenge(token, keyAuth string, deleted bool)
 	BroadcastCert(domain string, certPEM, keyPEM []byte) error
+	BroadcastChallenge(token, keyAuth string, deleted bool)
 	TryAcquireLock(key string) bool
 }
 
@@ -140,134 +141,62 @@ func NewManager(logger *ll.Logger, hm *discovery.Host, global *alaye.Global, kee
 	return m
 }
 
-func (m *Manager) ListCertificates() ([]string, error) {
-	if m.storage == nil {
-		return nil, nil
-	}
-	return m.storage.List()
-}
-
-func (m *Manager) LoadCertificate(domain string) (certPEM, keyPEM []byte, err error) {
-	if m.storage == nil {
-		return nil, nil, tlsstore.ErrCertNotFound
-	}
-	return m.storage.Load(domain)
-}
-
-func (m *Manager) startWatcher(dir expect.Folder) error {
-	if err := dir.Init(0755); err != nil {
-		return err
-	}
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return err
-	}
-	m.watcher = watcher
-
-	if err := m.watcher.Add(dir.Path()); err != nil {
-		m.watcher.Close()
-		return err
-	}
-
-	go m.watchLoop()
-	m.logger.Fields("dir", dir).Info("certificate directory watcher started")
-	return nil
-}
-
-func (m *Manager) watchLoop() {
-	for {
-		select {
-		case event, ok := <-m.watcher.Events:
-			if !ok {
-				return
-			}
-			if event.Has(fsnotify.Chmod) {
-				continue
-			}
-
-			name := filepath.Base(event.Name)
-			if !strings.HasSuffix(name, ".crt") && !strings.HasSuffix(name, ".key") && !strings.HasSuffix(name, ".enc") {
-				continue
-			}
-
-			domain := strings.TrimSuffix(name, ".crt")
-			domain = strings.TrimSuffix(domain, ".key")
-			domain = strings.TrimSuffix(domain, ".enc")
-			domain = strings.ReplaceAll(domain, "_wildcard_", "*")
-
-			m.scheduleCheck(domain)
-
-		case err, ok := <-m.watcher.Errors:
-			if !ok {
-				return
-			}
-			m.logger.Fields("err", err).Error("cert watcher error")
-		case <-m.quit:
-			return
-		}
-	}
-}
-
-func (m *Manager) scheduleCheck(domain string) {
-	m.pendingDomains.Set(domain, true)
-	m.debouncer.Do(m.processPending)
-}
-
-func (m *Manager) processPending() {
-	var domains []string
-	m.pendingDomains.Range(func(k string, v bool) bool {
-		domains = append(domains, k)
-		m.pendingDomains.Delete(k)
-		return true
-	})
-
-	for _, domain := range domains {
-		m.checkAndBroadcastCert(domain)
-	}
-}
-
-func (m *Manager) checkAndBroadcastCert(domain string) {
-	if domain == "ca-cert" || domain == "ca-key" || domain == "acme_account" {
-		return
-	}
-
-	certPEM, keyPEM, err := m.storage.Load(domain)
-	if err != nil {
-		return
-	}
-
+func (m *Manager) ApplyClusterCertificate(domain string, certPEM, keyPEM []byte) error {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return
+		return err
 	}
 
 	if len(cert.Certificate) > 0 {
-		leaf, err := x509.ParseCertificate(cert.Certificate[0])
-		if err == nil {
-			cert.Leaf = leaf
-			for _, ou := range leaf.Issuer.OrganizationalUnit {
-				if strings.Contains(ou, "Development") {
-					return
-				}
-			}
-		}
-	}
-
-	if cached, hit := m.cache.Get(domain); hit && cached.Leaf != nil && cert.Leaf != nil {
-		if cached.Leaf.SerialNumber.Cmp(cert.Leaf.SerialNumber) == 0 {
-			return
-		}
+		cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
 	}
 
 	m.cache.Set(domain, &cert)
 
-	if m.cluster != nil {
-		if err := m.cluster.BroadcastCert(domain, certPEM, keyPEM); err != nil {
-			m.logger.Fields("domain", domain, "err", err).Error("failed to broadcast certificate")
-		} else {
-			m.logger.Fields("domain", domain).Info("certificate broadcasted to cluster")
+	if m.storage != nil {
+		if err := m.storage.Save(tlsstore.IssuerCustom, domain, certPEM, keyPEM); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func (m *Manager) ApplyClusterChallenge(token, keyAuth string, deleted bool) {
+	m.Challenges.SyncFromCluster(token, keyAuth, deleted)
+}
+
+func (m *Manager) Close() {
+	m.closeOnce.Do(func() {
+		if m.quit != nil {
+			close(m.quit)
+		}
+		if m.watcher != nil {
+			_ = m.watcher.Close()
+		}
+		if m.debouncer != nil {
+			m.debouncer.Cancel()
+		}
+		m.cache.Clear()
+		m.pendingDomains.Clear()
+		m.renewingDomains.Clear()
+	})
+}
+
+func (m *Manager) DeleteCertificate(domain string) error {
+	if m.LikelyInternal(domain) {
+		return fmt.Errorf("cannot delete internal certificate %s", domain)
+	}
+
+	m.cache.Delete(domain)
+
+	if m.storage != nil {
+		if err := m.storage.Delete(domain); err != nil {
+			m.logger.Fields("domain", domain, "err", err).Warn("failed to delete cert from storage")
+		}
+	}
+
+	m.logger.Fields("domain", domain).Info("certificate deleted from TLS manager")
+	return nil
 }
 
 func (m *Manager) EnsureCertMagic(next http.Handler) (http.Handler, error) {
@@ -342,71 +271,233 @@ func (m *Manager) GetCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, er
 	return nil, def.ErrCertNotfound
 }
 
-func (m *Manager) needsRenewal(cert *tls.Certificate) bool {
-	if cert.Leaf == nil {
-		if len(cert.Certificate) > 0 {
-			cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
-		}
+func (m *Manager) GetConfigForClient(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
 	}
-	if cert.Leaf == nil {
-		return false
+	if chi.ServerName == "" {
+		return cfg, nil
 	}
 
-	now := time.Now()
-	if now.After(cert.Leaf.NotAfter) {
+	host := m.hostManager.GetDomain(chi.ServerName)
+	if host != nil && host.TLS.ClientAuth != "" {
+		switch strings.ToLower(host.TLS.ClientAuth) {
+		case def.TlsRequireAndVerify:
+			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		case def.TlsVerifyIfGiven:
+			cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		case def.TlsRequire:
+			cfg.ClientAuth = tls.RequireAnyClientCert
+		case def.TlsRequest:
+			cfg.ClientAuth = tls.RequestClientCert
+		default:
+			cfg.ClientAuth = tls.NoClientCert
+		}
+
+		if len(host.TLS.ClientCAs) > 0 {
+			pool := x509.NewCertPool()
+			for _, path := range host.TLS.ClientCAs {
+				if pem, err := os.ReadFile(path); err == nil {
+					pool.AppendCertsFromPEM(pem)
+				}
+			}
+			cfg.ClientCAs = pool
+		}
+	}
+	return cfg, nil
+}
+
+// LikelyInternal reports whether a stored entry belongs to agbero itself: its CA,
+// ACME account or admin certificate. The match is exact, because local certificates
+// are stored by short name and a host "cars.localhost" is listed as "cars".
+func (m *Manager) LikelyInternal(name string) bool {
+	switch name {
+	case "ca", "ca-cert", "ca-key", "acme_account", "admin", "admin.localhost":
 		return true
 	}
-
-	timeLeft := cert.Leaf.NotAfter.Sub(now)
-	totalLifetime := cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)
-
-	if totalLifetime < 24*time.Hour {
-		return timeLeft < (totalLifetime / 3)
-	}
-	if totalLifetime > 89*24*time.Hour {
-		return timeLeft < 30*24*time.Hour
-	}
-	return timeLeft < (totalLifetime / 3)
+	return false
 }
 
-func (m *Manager) renewCertificateSync(domain string) error {
-	host := m.hostManager.GetDomain(domain)
-	mode := m.determineTLSMode(host, domain)
-	switch mode {
-	case def.ModeLocalAuto:
-		_, err := m.getCertificateLocal(domain)
-		return err
-	case def.ModeLetsEncrypt:
-		if host == nil {
-			return fmt.Errorf("host configuration not found for domain %s", domain)
+func (m *Manager) ListCertificates() ([]string, error) {
+	if m.storage == nil {
+		return nil, nil
+	}
+	return m.storage.List()
+}
+
+func (m *Manager) LoadCertificate(domain string) (certPEM, keyPEM []byte, err error) {
+	if m.storage == nil {
+		return nil, nil, tlsstore.ErrCertNotFound
+	}
+	return m.storage.Load(domain)
+}
+
+// PreloadLocalCertificates generates and caches TLS certificates for all hosts
+// that use ModeLocalAuto before any listeners start.
+//
+// Calling this during server startup eliminates the first-request race
+// condition where concurrent browser connections all find an empty cache,
+// trigger parallel on-demand generation, and some receive nil mid-write.
+// getCertificateLocal continues to use localFlight as a safety net for domains
+// that are added dynamically after startup or that are not present at boot.
+//
+// Hosts whose certificate is already in the cache (loaded by loadFromStorage)
+// are skipped — no duplicate work is done.
+func (m *Manager) PreloadLocalCertificates(hosts map[string]*alaye.Host) {
+	for domain, host := range hosts {
+		if m.determineTLSMode(host, domain) != def.ModeLocalAuto {
+			continue
 		}
-		_, err := m.getCertificateACME(domain, host.TLS.LetsEncrypt)
-		return err
-	default:
-		return fmt.Errorf("renewal not supported for TLS mode %s", mode)
+		// Already loaded from persistent storage by loadFromStorage — skip.
+		if cached, hit := m.cache.Get(domain); hit {
+			if localLeafOK(cached, domain) {
+				m.logger.Fields("domain", domain).Debug("local cert already in cache, skipping preload")
+				continue
+			}
+			m.cache.Delete(domain)
+			m.logger.Fields("domain", domain).Debug("invalid local cert in cache; regenerating")
+		}
+		m.logger.Fields("domain", domain).Debug("preloading local TLS certificate")
+		if _, err := m.getCertificateLocal(domain); err != nil {
+			// Non-fatal: log and continue.  The cert will be generated on
+			// first request via the singleflight path.
+			m.logger.Fields("domain", domain, "err", err).Warn("failed to preload local cert")
+		}
 	}
 }
 
-func (m *Manager) triggerRenewal(domain string, onComplete func(response response)) {
-	if _, loaded := m.renewingDomains.SetIfAbsent(domain, true); loaded {
+func (m *Manager) SetCluster(c ClusterBroadcaster) {
+	m.cluster = c
+	m.Challenges.SetCluster(c)
+}
+
+func (m *Manager) SetUpdateCallback(fn func(domain string, certPEM, keyPEM []byte)) {
+	m.onUpdate = fn
+}
+
+func (m *Manager) UpdateCertificate(domain string, certPEM, keyPEM []byte) error {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return err
+	}
+
+	if len(cert.Certificate) > 0 {
+		cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
+	}
+
+	m.cache.Set(domain, &cert)
+
+	if m.storage != nil {
+		if err := m.storage.Save(tlsstore.IssuerCustom, domain, certPEM, keyPEM); err != nil {
+			return err
+		}
+	}
+	if m.onUpdate != nil {
+		go m.onUpdate(domain, certPEM, keyPEM)
+	}
+	return nil
+}
+
+func (m *Manager) checkAndBroadcastCert(domain string) {
+	if domain == "ca-cert" || domain == "ca-key" || domain == "acme_account" {
 		return
 	}
-	go func() {
-		var err error
-		defer m.renewingDomains.Delete(domain)
-		if m.cluster != nil && !m.cluster.TryAcquireLock("renew:"+domain) {
-			m.logger.Fields("domain", domain).Debug("cluster peer is already renewing certificate")
+
+	certPEM, keyPEM, err := m.storage.Load(domain)
+	if err != nil {
+		return
+	}
+
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return
+	}
+
+	if len(cert.Certificate) > 0 {
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err == nil {
+			cert.Leaf = leaf
+			for _, ou := range leaf.Issuer.OrganizationalUnit {
+				if strings.Contains(ou, "Development") {
+					return
+				}
+			}
+		}
+	}
+
+	if cached, hit := m.cache.Get(domain); hit && cached.Leaf != nil && cert.Leaf != nil {
+		if cached.Leaf.SerialNumber.Cmp(cert.Leaf.SerialNumber) == 0 {
 			return
 		}
-		m.logger.Fields("domain", domain).Info("certificate nearing expiration, starting background renewal")
-		if err = m.renewCertificateSync(domain); err != nil {
-			m.logger.Fields("domain", domain, "err", err).Error("failed to renew certificate")
+	}
+
+	m.cache.Set(domain, &cert)
+
+	if m.cluster != nil {
+		if err := m.cluster.BroadcastCert(domain, certPEM, keyPEM); err != nil {
+			m.logger.Fields("domain", domain, "err", err).Error("failed to broadcast certificate")
+		} else {
+			m.logger.Fields("domain", domain).Info("certificate broadcasted to cluster")
 		}
-		if onComplete == nil {
-			return
+	}
+}
+
+func (m *Manager) determineTLSMode(host *alaye.Host, domain string) def.TlsMode {
+	if host == nil {
+		return def.ModeLocalNone
+	}
+
+	if host.TLS.Mode != "" {
+		return host.TLS.Mode
+	}
+
+	if host.TLS.Local.CertFile != "" && host.TLS.Local.KeyFile != "" {
+		return def.ModeLocalCert
+	}
+
+	if host.TLS.LetsEncrypt.Enabled.Active() {
+		return def.ModeLetsEncrypt
+	}
+
+	// no need to generate tls for internal names
+	if strings.HasSuffix(strings.ToLower(domain), ".internal") {
+		return def.ModeLocalNone
+	}
+
+	if woos.IsLocalhost(domain) {
+		return def.ModeLocalAuto
+	}
+
+	if m.global.LetsEncrypt.Enabled.Active() {
+		return def.ModeLetsEncrypt
+	}
+
+	return def.ModeLocalNone
+}
+
+func (m *Manager) getCertificateACME(domain string, setting alaye.LetsEncrypt) (*tls.Certificate, error) {
+	v, err, _ := m.acmeFlight.Do(domain, func() (any, error) {
+		tlsCert, certPEM, keyPEM, err := m.acme.ObtainCert(domain, setting)
+		if err != nil {
+			return nil, fmt.Errorf("acme failure: %w", err)
 		}
-		onComplete(response{Domain: domain, Error: err})
-	}()
+
+		if len(tlsCert.Certificate) > 0 {
+			tlsCert.Leaf, _ = x509.ParseCertificate(tlsCert.Certificate[0])
+		}
+
+		m.cache.Set(domain, tlsCert)
+
+		if m.onUpdate != nil {
+			go m.onUpdate(domain, certPEM, keyPEM)
+		}
+		return tlsCert, nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+	return v.(*tls.Certificate), nil
 }
 
 // getCertificateLocal generates or loads a local TLS certificate for host.
@@ -460,31 +551,6 @@ func (m *Manager) getCertificateLocal(host string) (*tls.Certificate, error) {
 	return v.(*tls.Certificate), nil
 }
 
-func (m *Manager) getCertificateACME(domain string, setting alaye.LetsEncrypt) (*tls.Certificate, error) {
-	v, err, _ := m.acmeFlight.Do(domain, func() (any, error) {
-		tlsCert, certPEM, keyPEM, err := m.acme.ObtainCert(domain, setting)
-		if err != nil {
-			return nil, fmt.Errorf("acme failure: %w", err)
-		}
-
-		if len(tlsCert.Certificate) > 0 {
-			tlsCert.Leaf, _ = x509.ParseCertificate(tlsCert.Certificate[0])
-		}
-
-		m.cache.Set(domain, tlsCert)
-
-		if m.onUpdate != nil {
-			go m.onUpdate(domain, certPEM, keyPEM)
-		}
-		return tlsCert, nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-	return v.(*tls.Certificate), nil
-}
-
 func (m *Manager) loadFromStorage() {
 	if m.storage == nil {
 		return
@@ -506,208 +572,143 @@ func (m *Manager) loadFromStorage() {
 	}
 }
 
-// PreloadLocalCertificates generates and caches TLS certificates for all hosts
-// that use ModeLocalAuto before any listeners start.
-//
-// Calling this during server startup eliminates the first-request race
-// condition where concurrent browser connections all find an empty cache,
-// trigger parallel on-demand generation, and some receive nil mid-write.
-// getCertificateLocal continues to use localFlight as a safety net for domains
-// that are added dynamically after startup or that are not present at boot.
-//
-// Hosts whose certificate is already in the cache (loaded by loadFromStorage)
-// are skipped — no duplicate work is done.
-func (m *Manager) PreloadLocalCertificates(hosts map[string]*alaye.Host) {
-	for domain, host := range hosts {
-		if m.determineTLSMode(host, domain) != def.ModeLocalAuto {
-			continue
-		}
-		// Already loaded from persistent storage by loadFromStorage — skip.
-		if cached, hit := m.cache.Get(domain); hit {
-			if localLeafOK(cached, domain) {
-				m.logger.Fields("domain", domain).Debug("local cert already in cache, skipping preload")
-				continue
-			}
-			m.cache.Delete(domain)
-			m.logger.Fields("domain", domain).Debug("invalid local cert in cache; regenerating")
-		}
-		m.logger.Fields("domain", domain).Debug("preloading local TLS certificate")
-		if _, err := m.getCertificateLocal(domain); err != nil {
-			// Non-fatal: log and continue.  The cert will be generated on
-			// first request via the singleflight path.
-			m.logger.Fields("domain", domain, "err", err).Warn("failed to preload local cert")
+func (m *Manager) needsRenewal(cert *tls.Certificate) bool {
+	if cert.Leaf == nil {
+		if len(cert.Certificate) > 0 {
+			cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
 		}
 	}
-}
-
-func (m *Manager) GetConfigForClient(chi *tls.ClientHelloInfo) (*tls.Config, error) {
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-	}
-	if chi.ServerName == "" {
-		return cfg, nil
+	if cert.Leaf == nil {
+		return false
 	}
 
-	host := m.hostManager.GetDomain(chi.ServerName)
-	if host != nil && host.TLS.ClientAuth != "" {
-		switch strings.ToLower(host.TLS.ClientAuth) {
-		case def.TlsRequireAndVerify:
-			cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		case def.TlsVerifyIfGiven:
-			cfg.ClientAuth = tls.VerifyClientCertIfGiven
-		case def.TlsRequire:
-			cfg.ClientAuth = tls.RequireAnyClientCert
-		case def.TlsRequest:
-			cfg.ClientAuth = tls.RequestClientCert
-		default:
-			cfg.ClientAuth = tls.NoClientCert
-		}
-
-		if len(host.TLS.ClientCAs) > 0 {
-			pool := x509.NewCertPool()
-			for _, path := range host.TLS.ClientCAs {
-				if pem, err := os.ReadFile(path); err == nil {
-					pool.AppendCertsFromPEM(pem)
-				}
-			}
-			cfg.ClientCAs = pool
-		}
-	}
-	return cfg, nil
-}
-
-func (m *Manager) Close() {
-	m.closeOnce.Do(func() {
-		if m.quit != nil {
-			close(m.quit)
-		}
-		if m.watcher != nil {
-			_ = m.watcher.Close()
-		}
-		if m.debouncer != nil {
-			m.debouncer.Cancel()
-		}
-		m.cache.Clear()
-		m.pendingDomains.Clear()
-		m.renewingDomains.Clear()
-	})
-}
-
-func (m *Manager) SetUpdateCallback(fn func(domain string, certPEM, keyPEM []byte)) {
-	m.onUpdate = fn
-}
-
-func (m *Manager) SetCluster(c ClusterBroadcaster) {
-	m.cluster = c
-	m.Challenges.SetCluster(c)
-}
-
-func (m *Manager) ApplyClusterCertificate(domain string, certPEM, keyPEM []byte) error {
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return err
-	}
-
-	if len(cert.Certificate) > 0 {
-		cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
-	}
-
-	m.cache.Set(domain, &cert)
-
-	if m.storage != nil {
-		if err := m.storage.Save(tlsstore.IssuerCustom, domain, certPEM, keyPEM); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Manager) ApplyClusterChallenge(token, keyAuth string, deleted bool) {
-	m.Challenges.SyncFromCluster(token, keyAuth, deleted)
-}
-
-func (m *Manager) UpdateCertificate(domain string, certPEM, keyPEM []byte) error {
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return err
-	}
-
-	if len(cert.Certificate) > 0 {
-		cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
-	}
-
-	m.cache.Set(domain, &cert)
-
-	if m.storage != nil {
-		if err := m.storage.Save(tlsstore.IssuerCustom, domain, certPEM, keyPEM); err != nil {
-			return err
-		}
-	}
-	if m.onUpdate != nil {
-		go m.onUpdate(domain, certPEM, keyPEM)
-	}
-	return nil
-}
-
-func (m *Manager) DeleteCertificate(domain string) error {
-	if m.LikelyInternal(domain) {
-		return fmt.Errorf("cannot delete internal certificate %s", domain)
-	}
-
-	m.cache.Delete(domain)
-
-	if m.storage != nil {
-		if err := m.storage.Delete(domain); err != nil {
-			m.logger.Fields("domain", domain, "err", err).Warn("failed to delete cert from storage")
-		}
-	}
-
-	m.logger.Fields("domain", domain).Info("certificate deleted from TLS manager")
-	return nil
-}
-
-// LikelyInternal reports whether a stored entry belongs to agbero itself: its CA,
-// ACME account or admin certificate. The match is exact, because local certificates
-// are stored by short name and a host "cars.localhost" is listed as "cars".
-func (m *Manager) LikelyInternal(name string) bool {
-	switch name {
-	case "ca", "ca-cert", "ca-key", "acme_account", "admin", "admin.localhost":
+	now := time.Now()
+	if now.After(cert.Leaf.NotAfter) {
 		return true
 	}
-	return false
+
+	timeLeft := cert.Leaf.NotAfter.Sub(now)
+	totalLifetime := cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)
+
+	if totalLifetime < 24*time.Hour {
+		return timeLeft < (totalLifetime / 3)
+	}
+	if totalLifetime > 89*24*time.Hour {
+		return timeLeft < 30*24*time.Hour
+	}
+	return timeLeft < (totalLifetime / 3)
 }
 
-func (m *Manager) determineTLSMode(host *alaye.Host, domain string) def.TlsMode {
-	if host == nil {
-		return def.ModeLocalNone
+func (m *Manager) processPending() {
+	var domains []string
+	m.pendingDomains.Range(func(k string, v bool) bool {
+		domains = append(domains, k)
+		m.pendingDomains.Delete(k)
+		return true
+	})
+
+	for _, domain := range domains {
+		m.checkAndBroadcastCert(domain)
+	}
+}
+
+func (m *Manager) renewCertificateSync(domain string) error {
+	host := m.hostManager.GetDomain(domain)
+	mode := m.determineTLSMode(host, domain)
+	switch mode {
+	case def.ModeLocalAuto:
+		_, err := m.getCertificateLocal(domain)
+		return err
+	case def.ModeLetsEncrypt:
+		if host == nil {
+			return fmt.Errorf("host configuration not found for domain %s", domain)
+		}
+		_, err := m.getCertificateACME(domain, host.TLS.LetsEncrypt)
+		return err
+	default:
+		return fmt.Errorf("renewal not supported for TLS mode %s", mode)
+	}
+}
+
+func (m *Manager) scheduleCheck(domain string) {
+	m.pendingDomains.Set(domain, true)
+	m.debouncer.Do(m.processPending)
+}
+
+func (m *Manager) startWatcher(dir expect.Folder) error {
+	if err := dir.Init(0755); err != nil {
+		return err
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	m.watcher = watcher
+
+	if err := m.watcher.Add(dir.Path()); err != nil {
+		m.watcher.Close()
+		return err
 	}
 
-	if host.TLS.Mode != "" {
-		return host.TLS.Mode
-	}
+	go m.watchLoop()
+	m.logger.Fields("dir", dir).Info("certificate directory watcher started")
+	return nil
+}
 
-	if host.TLS.Local.CertFile != "" && host.TLS.Local.KeyFile != "" {
-		return def.ModeLocalCert
+func (m *Manager) triggerRenewal(domain string, onComplete func(response response)) {
+	if _, loaded := m.renewingDomains.SetIfAbsent(domain, true); loaded {
+		return
 	}
+	go func() {
+		var err error
+		defer m.renewingDomains.Delete(domain)
+		if m.cluster != nil && !m.cluster.TryAcquireLock("renew:"+domain) {
+			m.logger.Fields("domain", domain).Debug("cluster peer is already renewing certificate")
+			return
+		}
+		m.logger.Fields("domain", domain).Info("certificate nearing expiration, starting background renewal")
+		if err = m.renewCertificateSync(domain); err != nil {
+			m.logger.Fields("domain", domain, "err", err).Error("failed to renew certificate")
+		}
+		if onComplete == nil {
+			return
+		}
+		onComplete(response{Domain: domain, Error: err})
+	}()
+}
 
-	if host.TLS.LetsEncrypt.Enabled.Active() {
-		return def.ModeLetsEncrypt
+func (m *Manager) watchLoop() {
+	for {
+		select {
+		case event, ok := <-m.watcher.Events:
+			if !ok {
+				return
+			}
+			if event.Has(fsnotify.Chmod) {
+				continue
+			}
+
+			name := filepath.Base(event.Name)
+			if !strings.HasSuffix(name, ".crt") && !strings.HasSuffix(name, ".key") && !strings.HasSuffix(name, ".enc") {
+				continue
+			}
+
+			domain := strings.TrimSuffix(name, ".crt")
+			domain = strings.TrimSuffix(domain, ".key")
+			domain = strings.TrimSuffix(domain, ".enc")
+			domain = strings.ReplaceAll(domain, "_wildcard_", "*")
+
+			m.scheduleCheck(domain)
+
+		case err, ok := <-m.watcher.Errors:
+			if !ok {
+				return
+			}
+			m.logger.Fields("err", err).Error("cert watcher error")
+		case <-m.quit:
+			return
+		}
 	}
-
-	// no need to generate tls for internal names
-	if strings.HasSuffix(strings.ToLower(domain), ".internal") {
-		return def.ModeLocalNone
-	}
-
-	if woos.IsLocalhost(domain) {
-		return def.ModeLocalAuto
-	}
-
-	if m.global.LetsEncrypt.Enabled.Active() {
-		return def.ModeLetsEncrypt
-	}
-
-	return def.ModeLocalNone
 }
 
 // isValidSNI reports whether s is a syntactically valid TLS SNI hostname.

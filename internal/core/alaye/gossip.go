@@ -4,19 +4,11 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
-
-type Gossip struct {
-	Enabled     expect.Toggle `hcl:"enabled,attr" json:"enabled"`
-	Port        int           `hcl:"port,attr" json:"port"`
-	SecretKey   expect.Value  `hcl:"secret_key,attr" json:"secret-key"`
-	Seeds       []string      `hcl:"seeds,attr" json:"seeds"`
-	TTL         int           `hcl:"ttl,attr" json:"ttl"`
-	SharedState SharedState   `hcl:"shared_state,block" json:"shared_state"`
-}
 
 type SharedState struct {
 	Enabled expect.Toggle `hcl:"enabled,attr" json:"enabled"`
@@ -30,6 +22,15 @@ type RedisState struct {
 	Password  string `hcl:"password,attr" json:"password"`
 	DB        int    `hcl:"db,attr" json:"db"`
 	KeyPrefix string `hcl:"key_prefix,attr" json:"key_prefix"`
+}
+
+type Gossip struct {
+	Enabled     expect.Toggle `hcl:"enabled,attr" json:"enabled"`
+	Port        int           `hcl:"port,attr" json:"port"`
+	SecretKey   expect.Value  `hcl:"secret_key,attr" json:"secret-key"`
+	Seeds       []string      `hcl:"seeds,attr" json:"seeds"`
+	TTL         int           `hcl:"ttl,attr" json:"ttl"`
+	SharedState SharedState   `hcl:"shared_state,block" json:"shared_state"`
 }
 
 func (g *Gossip) Validate() error {

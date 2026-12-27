@@ -13,38 +13,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
+	"github.com/yeka/zip"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/pkg/ui"
-	"github.com/dustin/go-humanize"
-	"github.com/yeka/zip"
 )
-
-// Backup archives the configuration, certificates, and associated data files
-// referenced by configPath into outPath. When password is non-empty the archive
-// entries are AES-256 encrypted and an HMAC-SHA256 signature is stored so
-// Restore can detect tampering.
-//
-// Files outside agbero's own storage directories (e.g. TLS certificates managed
-// by Let's Encrypt, error pages in /var/www) are included — they are legitimate
-// — but listed as warnings so the operator can audit what will be restored and
-// to which absolute paths.
-// keeperPassphrasePaths returns the absolute paths that must never be included
-// in a backup: the configured keeper.passphrase_file (if any) and the default
-// file written by `agbero init` next to the config.
-func keeperPassphrasePaths(configPath, configured string) map[string]bool {
-	excluded := make(map[string]bool)
-	if pf := strings.TrimSpace(configured); pf != "" {
-		if abs, err := filepath.Abs(pf); err == nil {
-			excluded[abs] = true
-		}
-	}
-	if abs, err := filepath.Abs(filepath.Join(filepath.Dir(filepath.Clean(configPath)), "keeper.passphrase")); err == nil {
-		excluded[abs] = true
-	}
-	return excluded
-}
 
 func (s *System) Backup(configPath, outPath, password string) error {
 	global, err := loadGlobalConfig(configPath)
@@ -666,6 +642,28 @@ func (s *System) readAndVerifyManifest(zr *zip.ReadCloser, password string) (Bac
 	return manifest, nil
 }
 
+// buildAllowedRoots returns the unique set of parent directories present in
+// the manifest. It is used by tests and by the ZipSlip validation path.
+// It must NOT be used to derive security boundaries for the restore destination —
+// doing so is a tautology (every path is trivially its own parent's child).
+// Destination safety is enforced via live-config trusted roots; see Restore.
+func buildAllowedRoots(files []BackupEntry) []string {
+	seen := make(map[string]bool)
+	var roots []string
+	for _, fe := range files {
+		abs, err := filepath.Abs(fe.OriginalPath)
+		if err != nil {
+			continue
+		}
+		dir := filepath.Dir(abs)
+		if !seen[dir] {
+			seen[dir] = true
+			roots = append(roots, dir)
+		}
+	}
+	return roots
+}
+
 // computeManifestHMAC returns the hex-encoded HMAC-SHA256 of manifestBytes.
 //
 // Key derivation:
@@ -704,28 +702,6 @@ func computeManifestHMAC(manifestBytes []byte, password string, ts time.Time) st
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// buildAllowedRoots returns the unique set of parent directories present in
-// the manifest. It is used by tests and by the ZipSlip validation path.
-// It must NOT be used to derive security boundaries for the restore destination —
-// doing so is a tautology (every path is trivially its own parent's child).
-// Destination safety is enforced via live-config trusted roots; see Restore.
-func buildAllowedRoots(files []BackupEntry) []string {
-	seen := make(map[string]bool)
-	var roots []string
-	for _, fe := range files {
-		abs, err := filepath.Abs(fe.OriginalPath)
-		if err != nil {
-			continue
-		}
-		dir := filepath.Dir(abs)
-		if !seen[dir] {
-			seen[dir] = true
-			roots = append(roots, dir)
-		}
-	}
-	return roots
-}
-
 // isSafeRestorePath resolves target to an absolute path and verifies it falls
 // under at least one of allowedRoots. Returns an error if the path escapes all
 // roots (ZipSlip / path-traversal guard).
@@ -745,4 +721,29 @@ func isSafeRestorePath(target string, allowedRoots []string) error {
 		}
 	}
 	return fmt.Errorf("path %q escapes all allowed restore roots", target)
+}
+
+// Backup archives the configuration, certificates, and associated data files
+// referenced by configPath into outPath. When password is non-empty the archive
+// entries are AES-256 encrypted and an HMAC-SHA256 signature is stored so
+// Restore can detect tampering.
+//
+// Files outside agbero's own storage directories (e.g. TLS certificates managed
+// by Let's Encrypt, error pages in /var/www) are included — they are legitimate
+// — but listed as warnings so the operator can audit what will be restored and
+// to which absolute paths.
+// keeperPassphrasePaths returns the absolute paths that must never be included
+// in a backup: the configured keeper.passphrase_file (if any) and the default
+// file written by `agbero init` next to the config.
+func keeperPassphrasePaths(configPath, configured string) map[string]bool {
+	excluded := make(map[string]bool)
+	if pf := strings.TrimSpace(configured); pf != "" {
+		if abs, err := filepath.Abs(pf); err == nil {
+			excluded[abs] = true
+		}
+	}
+	if abs, err := filepath.Abs(filepath.Join(filepath.Dir(filepath.Clean(configPath)), "keeper.passphrase")); err == nil {
+		excluded[abs] = true
+	}
+	return excluded
 }

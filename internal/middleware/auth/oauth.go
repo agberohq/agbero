@@ -11,14 +11,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/markbates/goth"
 	"github.com/markbates/goth/providers/github"
 	"github.com/markbates/goth/providers/gitlab"
 	"github.com/markbates/goth/providers/google"
 	"github.com/markbates/goth/providers/openidConnect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 const cookieValueSeparator = "."
@@ -62,6 +63,32 @@ func OAuth(cfg *alaye.OAuth) func(http.Handler) http.Handler {
 	}
 }
 
+func clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     def.Slash,
+		MaxAge:   -1,
+		HttpOnly: true,
+	})
+}
+
+// computeHMAC returns the base64url-encoded HMAC-SHA256 of data under key.
+func computeHMAC(data string, key []byte) string {
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte(data))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// generateState produces a cryptographically random state string for CSRF protection.
+func generateState() (string, error) {
+	b := make([]byte, def.DefaultByteLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generateState: %w", err)
+	}
+	return base64.URLEncoding.EncodeToString(b), nil
+}
+
 // getProvider constructs the goth.Provider from the OAuth configuration.
 // Returns an error for unknown or misconfigured providers.
 func getProvider(cfg *alaye.OAuth) (goth.Provider, error) {
@@ -85,43 +112,6 @@ func getProvider(cfg *alaye.OAuth) (goth.Provider, error) {
 	default:
 		return nil, errors.Newf("%w: %s", def.ErrUnsupportedProvider, cfg.Provider)
 	}
-}
-
-// startGothFlow initiates the OAuth redirect flow and stores the provider session in a cookie.
-// The state cookie is short-lived and HttpOnly to prevent CSRF.
-func startGothFlow(w http.ResponseWriter, r *http.Request, provider goth.Provider) {
-	state, err := generateState()
-	if err != nil {
-		http.Error(w, "Failed to generate auth state", http.StatusInternalServerError)
-		return
-	}
-
-	sess, err := provider.BeginAuth(state)
-	if err != nil {
-		http.Error(w, "Failed to start auth: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	authURL, err := sess.GetAuthURL()
-	if err != nil {
-		http.Error(w, "Failed to get auth url: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	sessData := sess.Marshal()
-	encodedSess := base64.StdEncoding.EncodeToString([]byte(sessData))
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     def.GothSessionCookie,
-		Value:    encodedSess,
-		Path:     def.Slash,
-		HttpOnly: true,
-		Secure:   isSecure(r),
-		Expires:  time.Now().Add(def.StateTTL),
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
 
 // handleGothCallback completes the OAuth flow, validates the email domain if configured,
@@ -208,6 +198,18 @@ func handleGothCallback(w http.ResponseWriter, r *http.Request, provider goth.Pr
 	http.Redirect(w, r, def.Slash, http.StatusFound)
 }
 
+// isCallbackRequest returns true when the current request looks like an OAuth callback.
+func isCallbackRequest(r *http.Request, redirectURL string) bool {
+	return strings.Contains(redirectURL, r.URL.Path) && r.URL.Query().Get(def.CallBackCodeKey) != ""
+}
+
+// isSecure returns true when the request was received over TLS.
+// X-Forwarded-Proto is intentionally not trusted here; proxy trust is handled
+// at the IPManager layer before requests reach this middleware.
+func isSecure(r *http.Request) bool {
+	return r.TLS != nil
+}
+
 // signSessionCookie returns "<base64(token)>.<expiry_unix>.<base64(hmac)>".
 // The expiry (Unix seconds) is included inside the MAC so it cannot be
 // tampered with independently of the signature.
@@ -217,6 +219,43 @@ func signSessionCookie(token string, expiresAt time.Time, secret []byte) string 
 	payload := encoded + cookieValueSeparator + expiry
 	mac := computeHMAC(payload, secret)
 	return payload + cookieValueSeparator + mac
+}
+
+// startGothFlow initiates the OAuth redirect flow and stores the provider session in a cookie.
+// The state cookie is short-lived and HttpOnly to prevent CSRF.
+func startGothFlow(w http.ResponseWriter, r *http.Request, provider goth.Provider) {
+	state, err := generateState()
+	if err != nil {
+		http.Error(w, "Failed to generate auth state", http.StatusInternalServerError)
+		return
+	}
+
+	sess, err := provider.BeginAuth(state)
+	if err != nil {
+		http.Error(w, "Failed to start auth: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	authURL, err := sess.GetAuthURL()
+	if err != nil {
+		http.Error(w, "Failed to get auth url: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	sessData := sess.Marshal()
+	encodedSess := base64.StdEncoding.EncodeToString([]byte(sessData))
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     def.GothSessionCookie,
+		Value:    encodedSess,
+		Path:     def.Slash,
+		HttpOnly: true,
+		Secure:   isSecure(r),
+		Expires:  time.Now().Add(def.StateTTL),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
 
 // verifySessionCookie returns true only when the cookie carries a valid HMAC
@@ -256,42 +295,4 @@ func verifySessionCookie(value string, secret []byte) bool {
 	// Constant-time HMAC comparison prevents timing attacks.
 	wantMAC := computeHMAC(payload, secret)
 	return hmac.Equal([]byte(gotMAC), []byte(wantMAC))
-}
-
-// computeHMAC returns the base64url-encoded HMAC-SHA256 of data under key.
-func computeHMAC(data string, key []byte) string {
-	h := hmac.New(sha256.New, key)
-	h.Write([]byte(data))
-	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
-}
-
-// isCallbackRequest returns true when the current request looks like an OAuth callback.
-func isCallbackRequest(r *http.Request, redirectURL string) bool {
-	return strings.Contains(redirectURL, r.URL.Path) && r.URL.Query().Get(def.CallBackCodeKey) != ""
-}
-
-func clearCookie(w http.ResponseWriter, name string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    "",
-		Path:     def.Slash,
-		MaxAge:   -1,
-		HttpOnly: true,
-	})
-}
-
-// generateState produces a cryptographically random state string for CSRF protection.
-func generateState() (string, error) {
-	b := make([]byte, def.DefaultByteLen)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("generateState: %w", err)
-	}
-	return base64.URLEncoding.EncodeToString(b), nil
-}
-
-// isSecure returns true when the request was received over TLS.
-// X-Forwarded-Proto is intentionally not trusted here; proxy trust is handled
-// at the IPManager layer before requests reach this middleware.
-func isSecure(r *http.Request) bool {
-	return r.TLS != nil
 }

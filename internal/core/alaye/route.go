@@ -5,9 +5,10 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type Route struct {
@@ -55,6 +56,24 @@ type Route struct {
 	// HandlerKey is the HostRouteKey stamped by discovery when it publishes the
 	// route, so the request path never has to hash the configuration.
 	HandlerKey string `hcl:"-" json:"-" fingerprint:"-"`
+}
+
+// Key fingerprints the route's complete configuration. It is not host-scoped;
+// handler caches must use HostRouteKey.
+func (r *Route) Key() string {
+	return fingerprint(*r)
+}
+
+func (r *Route) KeyBackend(domain, backendAddr string) Key {
+	return r.backendKey(def.RouteProtocolHTTP, domain, backendAddr)
+}
+
+func (r *Route) KeyReplay(domain, replayName string) Key {
+	return r.backendKey("serverless", domain, replayName)
+}
+
+func (r *Route) KeyWorker(domain, workerName string) Key {
+	return r.backendKey("worker", domain, workerName)
 }
 
 func (r *Route) Validate() error {
@@ -156,6 +175,22 @@ func (r *Route) Validate() error {
 	return r.validateWebRoute()
 }
 
+func (r *Route) backendKey(protocol, domain, addr string) Key {
+	if domain == "" {
+		domain = "*"
+	}
+	path := r.Path
+	if path == "" {
+		path = "/"
+	}
+	return Key{
+		Protocol: protocol,
+		Domain:   domain,
+		Path:     path,
+		Addr:     addr,
+	}
+}
+
 func (r *Route) validateAuth() error {
 	// protect owns the browser session and login endpoints, so it cannot
 	// be layered with another primary auth mode. Existing combinations such as
@@ -199,33 +234,6 @@ func (r *Route) validatePlugins() error {
 		return errors.Newf("compression: %w", err)
 	}
 	return nil
-}
-
-func (r *Route) validateWebRoute() error {
-	if !r.Web.Root.IsSet() && !r.Web.Git.Enabled.Active() && len(r.Web.Mounts) == 0 {
-		return def.ErrWebRouteRootRequired
-	}
-	if err := r.Web.Validate(); err != nil {
-		return errors.Newf("web: %w", err)
-	}
-	if r.Backends.Strategy != "" && r.Backends.Strategy != def.StrategyRoundRobin {
-		return def.ErrWebRouteUnsupportedLB
-	}
-	if r.HealthCheck.Enabled.Active() {
-		return def.ErrWebRouteHealthCheck
-	}
-	if r.CircuitBreaker.Enabled.Active() {
-		return def.ErrWebRouteCircuitBreaker
-	}
-	if r.Timeouts.Enabled.Active() {
-		if err := r.Timeouts.Validate(); err != nil {
-			return errors.Newf("timeouts: %w", err)
-		}
-	}
-	if err := r.validateAuth(); err != nil {
-		return err
-	}
-	return r.validatePlugins()
 }
 
 func (r *Route) validateProxyRoute() error {
@@ -278,38 +286,31 @@ func (r *Route) validateProxyRoute() error {
 	return r.validatePlugins()
 }
 
-// Key fingerprints the route's complete configuration. It is not host-scoped;
-// handler caches must use HostRouteKey.
-func (r *Route) Key() string {
-	return fingerprint(*r)
-}
-
-func (r *Route) KeyBackend(domain, backendAddr string) Key {
-	return r.backendKey(def.RouteProtocolHTTP, domain, backendAddr)
-}
-
-func (r *Route) KeyReplay(domain, replayName string) Key {
-	return r.backendKey("serverless", domain, replayName)
-}
-
-func (r *Route) KeyWorker(domain, workerName string) Key {
-	return r.backendKey("worker", domain, workerName)
-}
-
-func (r *Route) backendKey(protocol, domain, addr string) Key {
-	if domain == "" {
-		domain = "*"
+func (r *Route) validateWebRoute() error {
+	if !r.Web.Root.IsSet() && !r.Web.Git.Enabled.Active() && len(r.Web.Mounts) == 0 {
+		return def.ErrWebRouteRootRequired
 	}
-	path := r.Path
-	if path == "" {
-		path = "/"
+	if err := r.Web.Validate(); err != nil {
+		return errors.Newf("web: %w", err)
 	}
-	return Key{
-		Protocol: protocol,
-		Domain:   domain,
-		Path:     path,
-		Addr:     addr,
+	if r.Backends.Strategy != "" && r.Backends.Strategy != def.StrategyRoundRobin {
+		return def.ErrWebRouteUnsupportedLB
 	}
+	if r.HealthCheck.Enabled.Active() {
+		return def.ErrWebRouteHealthCheck
+	}
+	if r.CircuitBreaker.Enabled.Active() {
+		return def.ErrWebRouteCircuitBreaker
+	}
+	if r.Timeouts.Enabled.Active() {
+		if err := r.Timeouts.Validate(); err != nil {
+			return errors.Newf("timeouts: %w", err)
+		}
+	}
+	if err := r.validateAuth(); err != nil {
+		return err
+	}
+	return r.validatePlugins()
 }
 
 // validateInlineTunnel checks that an inline tunnel= value is a valid socks5:// URI.

@@ -115,6 +115,18 @@ func (a *Auth) relayExpose(w http.ResponseWriter, r *http.Request) {
 	a.jsonResponse(w, http.StatusOK, map[string]any{"status": "ok", "host": domain, "route": routePath, "expose": body.ID})
 }
 
+func findLabeledBlock(body *hclwrite.Body, blockType, label string) *hclwrite.Block {
+	for _, block := range body.Blocks() {
+		if block.Type() != blockType {
+			continue
+		}
+		if l := block.Labels(); len(l) == 1 && l[0] == label {
+			return block
+		}
+	}
+	return nil
+}
+
 func mutateRelayAgent(src []byte, b relayAgentBody) ([]byte, error) {
 	file, diags := hclwrite.ParseConfig(src, "host.hcl", hcl.InitialPos)
 	if diags.HasErrors() {
@@ -189,18 +201,6 @@ func mutateRelayExpose(src []byte, b relayExposeBody) ([]byte, error) {
 	setOptionalString(body, "local_host", b.LocalHost)
 	setOptionalString(body, "local_path", b.LocalPath)
 	return file.Bytes(), nil
-}
-
-func findLabeledBlock(body *hclwrite.Body, blockType, label string) *hclwrite.Block {
-	for _, block := range body.Blocks() {
-		if block.Type() != blockType {
-			continue
-		}
-		if l := block.Labels(); len(l) == 1 && l[0] == label {
-			return block
-		}
-	}
-	return nil
 }
 
 func setOptionalBool(body *hclwrite.Body, name string, value *bool) {

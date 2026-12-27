@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/olekukonko/ll"
 )
 
 type mockHandler struct {
@@ -18,19 +19,6 @@ type mockHandler struct {
 	updates    map[string]string
 	certs      map[string]bool
 	challenges map[string]string
-}
-
-func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.updates == nil {
-		m.updates = make(map[string]string)
-	}
-	if deleted {
-		delete(m.updates, key)
-	} else {
-		m.updates[key] = string(append([]byte(nil), value...))
-	}
 }
 
 func (m *mockHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
@@ -56,6 +44,19 @@ func (m *mockHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
 	}
 }
 
+func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updates == nil {
+		m.updates = make(map[string]string)
+	}
+	if deleted {
+		delete(m.updates, key)
+	} else {
+		m.updates[key] = string(append([]byte(nil), value...))
+	}
+}
+
 func (m *mockHandler) get(key string) (string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -67,6 +68,66 @@ func (m *mockHandler) has(key string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	_, ok := m.updates[key]
+	return ok
+}
+
+type testHandler struct {
+	mu         sync.RWMutex
+	data       map[string][]byte
+	certs      map[string]bool
+	challenges map[string]string
+}
+
+func (h *testHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.certs == nil {
+		h.certs = make(map[string]bool)
+	}
+	h.certs[domain] = true
+	return nil
+}
+
+func (h *testHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.challenges == nil {
+		h.challenges = make(map[string]string)
+	}
+	if deleted {
+		delete(h.challenges, token)
+	} else {
+		h.challenges[token] = keyAuth
+	}
+}
+
+func (h *testHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.data == nil {
+		h.data = make(map[string][]byte)
+	}
+	if deleted {
+		delete(h.data, key)
+	} else {
+		h.data[key] = append([]byte(nil), value...)
+	}
+}
+
+func (h *testHandler) get(key string) ([]byte, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	v, ok := h.data[key]
+	if ok {
+		return append([]byte(nil), v...), true
+	}
+	return nil, false
+}
+
+func (h *testHandler) has(key string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.data[key]
 	return ok
 }
 
@@ -137,66 +198,6 @@ func TestClusterReplication(t *testing.T) {
 	}
 }
 
-type testHandler struct {
-	mu         sync.RWMutex
-	data       map[string][]byte
-	certs      map[string]bool
-	challenges map[string]string
-}
-
-func (h *testHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.data == nil {
-		h.data = make(map[string][]byte)
-	}
-	if deleted {
-		delete(h.data, key)
-	} else {
-		h.data[key] = append([]byte(nil), value...)
-	}
-}
-
-func (h *testHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.certs == nil {
-		h.certs = make(map[string]bool)
-	}
-	h.certs[domain] = true
-	return nil
-}
-
-func (h *testHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.challenges == nil {
-		h.challenges = make(map[string]string)
-	}
-	if deleted {
-		delete(h.challenges, token)
-	} else {
-		h.challenges[token] = keyAuth
-	}
-}
-
-func (h *testHandler) get(key string) ([]byte, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	v, ok := h.data[key]
-	if ok {
-		return append([]byte(nil), v...), true
-	}
-	return nil, false
-}
-
-func (h *testHandler) has(key string) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	_, ok := h.data[key]
-	return ok
-}
-
 func TestClusterSync(t *testing.T) {
 	logger := ll.New("test").Disable()
 
@@ -248,6 +249,104 @@ func TestClusterSync(t *testing.T) {
 	}
 	if h2.has(key) {
 		t.Fatal("node2 failed to delete local key")
+	}
+}
+
+func TestConfigManager_ChecksumEchoPrevention(t *testing.T) {
+	logger := ll.New("test").Disable()
+	tmpDir := t.TempDir()
+	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
+
+	domain := "test"
+	content := []byte("route / { backend { address \"http://localhost:8080\" } }")
+
+	if !cm.ShouldBroadcast(domain, content) {
+		t.Error("ShouldBroadcast should return true for genuinely new content")
+	}
+
+	_, _ = cm.PreparePayload(domain, content, false, "node1")
+
+	if cm.ShouldBroadcast(domain, content) {
+		t.Error("ShouldBroadcast should return false for identical content to prevent echo loops")
+	}
+
+	different := []byte("route /different { backend { address \"http://localhost:9090\" } }")
+	if !cm.ShouldBroadcast(domain, different) {
+		t.Error("ShouldBroadcast should return true for different content")
+	}
+}
+
+func TestConfigManager_CompressionRoundTrip(t *testing.T) {
+	logger := ll.New("test").Disable()
+	cm := NewDistributor(logger, "")
+
+	original := []byte(`route "/" { backend { address "http://localhost:8080" } }`)
+
+	compressed, err := cm.compress(original)
+	if err != nil {
+		t.Fatalf("compress failed: %v", err)
+	}
+
+	decompressed, err := cm.decompress(compressed)
+	if err != nil {
+		t.Fatalf("decompress failed: %v", err)
+	}
+
+	if string(decompressed) != string(original) {
+		t.Errorf("round-trip mismatch: got %q, want %q", decompressed, original)
+	}
+}
+
+func TestConfigManager_DeletionHandling(t *testing.T) {
+	logger := ll.New("test").Disable()
+	tmpDir := t.TempDir()
+	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
+
+	domain := "delete-test"
+	configPath := tmpDir + "/" + domain + ".hcl"
+
+	if err := cm.writeAtomic(configPath, []byte("test")); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+
+	payload := ConfigPayload{
+		Domain:    domain,
+		Deleted:   true,
+		Checksum:  cm.calculateChecksum(nil),
+		Timestamp: time.Now().UnixNano(),
+		NodeID:    "test-node",
+	}
+	cm.Apply(payload)
+
+	if _, err := os.Stat(configPath); err == nil {
+		t.Error("file should be deleted after Apply with Deleted=true")
+	}
+}
+
+func TestConfigManager_ValidationRejectsBadHCL(t *testing.T) {
+	logger := ll.New("test").Disable()
+	tmpDir := t.TempDir()
+	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
+
+	badHCL := []byte("invalid {{{ hcl syntax")
+	if err := cm.validateHCL(tmpDir+"/test.hcl", badHCL); err == nil {
+		t.Error("validateHCL should reject invalid HCL")
+	} else {
+		t.Logf("Bad HCL correctly rejected: %v", err)
+	}
+
+	// Valid host HCL with required fields (domains and route with backend)
+	goodHCL := []byte(`domains = ["test.com"]
+
+route "/" {
+  backend {
+    server {
+      address = "http://localhost:8080"
+    }
+  }
+}`)
+	if err := cm.validateHCL(tmpDir+"/test.hcl", goodHCL); err != nil {
+		t.Errorf("validateHCL should accept valid HCL: %v", err)
 	}
 }
 
@@ -313,104 +412,6 @@ func TestDelegate_LWW_and_Tombstones(t *testing.T) {
 	_, ok = del.get("foo")
 	if ok {
 		t.Fatalf("stale update revived deleted key")
-	}
-}
-
-func TestConfigManager_ChecksumEchoPrevention(t *testing.T) {
-	logger := ll.New("test").Disable()
-	tmpDir := t.TempDir()
-	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
-
-	domain := "test"
-	content := []byte("route / { backend { address \"http://localhost:8080\" } }")
-
-	if !cm.ShouldBroadcast(domain, content) {
-		t.Error("ShouldBroadcast should return true for genuinely new content")
-	}
-
-	_, _ = cm.PreparePayload(domain, content, false, "node1")
-
-	if cm.ShouldBroadcast(domain, content) {
-		t.Error("ShouldBroadcast should return false for identical content to prevent echo loops")
-	}
-
-	different := []byte("route /different { backend { address \"http://localhost:9090\" } }")
-	if !cm.ShouldBroadcast(domain, different) {
-		t.Error("ShouldBroadcast should return true for different content")
-	}
-}
-
-func TestConfigManager_ValidationRejectsBadHCL(t *testing.T) {
-	logger := ll.New("test").Disable()
-	tmpDir := t.TempDir()
-	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
-
-	badHCL := []byte("invalid {{{ hcl syntax")
-	if err := cm.validateHCL(tmpDir+"/test.hcl", badHCL); err == nil {
-		t.Error("validateHCL should reject invalid HCL")
-	} else {
-		t.Logf("Bad HCL correctly rejected: %v", err)
-	}
-
-	// Valid host HCL with required fields (domains and route with backend)
-	goodHCL := []byte(`domains = ["test.com"]
-
-route "/" {
-  backend {
-    server {
-      address = "http://localhost:8080"
-    }
-  }
-}`)
-	if err := cm.validateHCL(tmpDir+"/test.hcl", goodHCL); err != nil {
-		t.Errorf("validateHCL should accept valid HCL: %v", err)
-	}
-}
-
-func TestConfigManager_DeletionHandling(t *testing.T) {
-	logger := ll.New("test").Disable()
-	tmpDir := t.TempDir()
-	cm := NewDistributor(logger, expect.NewFolder(tmpDir))
-
-	domain := "delete-test"
-	configPath := tmpDir + "/" + domain + ".hcl"
-
-	if err := cm.writeAtomic(configPath, []byte("test")); err != nil {
-		t.Fatalf("failed to write test file: %v", err)
-	}
-
-	payload := ConfigPayload{
-		Domain:    domain,
-		Deleted:   true,
-		Checksum:  cm.calculateChecksum(nil),
-		Timestamp: time.Now().UnixNano(),
-		NodeID:    "test-node",
-	}
-	cm.Apply(payload)
-
-	if _, err := os.Stat(configPath); err == nil {
-		t.Error("file should be deleted after Apply with Deleted=true")
-	}
-}
-
-func TestConfigManager_CompressionRoundTrip(t *testing.T) {
-	logger := ll.New("test").Disable()
-	cm := NewDistributor(logger, "")
-
-	original := []byte(`route "/" { backend { address "http://localhost:8080" } }`)
-
-	compressed, err := cm.compress(original)
-	if err != nil {
-		t.Fatalf("compress failed: %v", err)
-	}
-
-	decompressed, err := cm.decompress(compressed)
-	if err != nil {
-		t.Fatalf("decompress failed: %v", err)
-	}
-
-	if string(decompressed) != string(original) {
-		t.Errorf("round-trip mismatch: got %q, want %q", decompressed, original)
 	}
 }
 

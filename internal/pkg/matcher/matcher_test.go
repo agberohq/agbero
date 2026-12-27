@@ -11,21 +11,16 @@ import (
 
 // paths
 const (
-	pSlash     = def.Slash
 	pApi       = "/api"
 	pApi2      = "/api2"
 	pApiID     = "/api/id"
+	pApiIDMore = "/api/id/anything"
 	pApis      = "/apis"
 	pApiSlash  = "/api/"
 	pApiX      = "/api/x"
-	pApiIDMore = "/api/id/anything"
+	pSlash     = def.Slash
 	pUnknown   = "/unknown"
 )
-
-// helpers
-func mkRoute(path string) *alaye.Route {
-	return &alaye.Route{Path: path}
-}
 
 func buildBasicTree(tb testing.TB) (*Tree, map[string]*alaye.Route) {
 	tb.Helper()
@@ -44,6 +39,81 @@ func buildBasicTree(tb testing.TB) (*Tree, map[string]*alaye.Route) {
 		}
 	}
 	return tr, routes
+}
+
+// helpers
+func mkRoute(path string) *alaye.Route {
+	return &alaye.Route{Path: path}
+}
+
+//
+// Benchmarks
+//
+
+// Old matcher (your deprecated code)
+func oldMatch(requestPath, pattern string) bool {
+	if pattern == def.Star {
+		return true
+	}
+
+	if before, ok := strings.CutSuffix(pattern, def.Star); ok {
+		prefix := before
+		return strings.HasPrefix(requestPath, prefix)
+	}
+
+	return requestPath == pattern
+}
+
+// Old-router-style scan: check all patterns, pick the longest match.
+func oldRouterFind(requestPath string, patterns []string) string {
+	best := def.Empty
+	bestLen := -1
+
+	for _, p := range patterns {
+		if !oldMatch(requestPath, p) {
+			continue
+		}
+		if len(p) > bestLen {
+			best = p
+			bestLen = len(p)
+		}
+	}
+	return best
+}
+
+func TestMatcher_CatchAll(t *testing.T) {
+	const (
+		pAll = "/files/*"
+		pHit = "/files/a/b/c"
+	)
+
+	tr := NewTree()
+	rRoot := mkRoute(pSlash)
+	rAll := mkRoute(pAll)
+
+	_ = tr.Insert(pSlash, rRoot)
+	_ = tr.Insert(pAll, rAll)
+
+	got := tr.Find(pHit)
+	if got.Route != rAll {
+		t.Fatalf("catch-all route failed: path=%q route=%v params=%v", pHit, got.Route, got.Params)
+	}
+	if got.Params == nil {
+		t.Fatalf("catch-all params missing: path=%q", pHit)
+	}
+
+	v, ok := got.Params[def.TemplateWildcardKey]
+	if !ok || v == def.Empty {
+		t.Fatalf("catch-all wildcard missing/Empty: path=%q params=%v", pHit, got.Params)
+	}
+
+	// Depending on implementation choice, wildcard may or may not include leading Slash.
+	// We accept both; but it must contain the remaining path.
+	const want1 = "a/b/c"
+	const want2 = "/a/b/c"
+	if v != want1 && v != want2 {
+		t.Fatalf("catch-all wildcard unexpected: got=%q want=%q or %q", v, want1, want2)
+	}
 }
 
 //
@@ -88,15 +158,15 @@ func TestMatcher_OrderAndFallback(t *testing.T) {
 
 func TestMatcher_TemplateAndRegex(t *testing.T) {
 	const (
-		pUser     = "/u/{id}"
-		pDigits   = "/d/{id:[0-9]+}"
-		pRegexSeg = "/r/~[a-z]+"
-
-		pUserHit    = "/u/alice"
+		pDigits     = "/d/{id:[0-9]+}"
 		pDigitsHit  = "/d/123"
 		pDigitsMiss = "/d/abc"
-		pRegexHit   = "/r/hello"
-		pRegexMiss  = "/r/HELLO"
+
+		pRegexHit  = "/r/hello"
+		pRegexMiss = "/r/HELLO"
+		pRegexSeg  = "/r/~[a-z]+"
+		pUser      = "/u/{id}"
+		pUserHit   = "/u/alice"
 	)
 
 	tr := NewTree()
@@ -164,74 +234,17 @@ func TestMatcher_TemplateAndRegex(t *testing.T) {
 	}
 }
 
-func TestMatcher_CatchAll(t *testing.T) {
-	const (
-		pAll = "/files/*"
-		pHit = "/files/a/b/c"
-	)
+func BenchmarkRouter_NewTree_ColdTraversalUnique(b *testing.B) {
+	tr, _ := buildBasicTree(b)
 
-	tr := NewTree()
-	rRoot := mkRoute(pSlash)
-	rAll := mkRoute(pAll)
+	const base = "/api/x/"
 
-	_ = tr.Insert(pSlash, rRoot)
-	_ = tr.Insert(pAll, rAll)
+	b.ReportAllocs()
+	b.ResetTimer()
 
-	got := tr.Find(pHit)
-	if got.Route != rAll {
-		t.Fatalf("catch-all route failed: path=%q route=%v params=%v", pHit, got.Route, got.Params)
+	for i := 0; i < b.N; i++ {
+		_ = tr.Find(base + strconv.Itoa(i))
 	}
-	if got.Params == nil {
-		t.Fatalf("catch-all params missing: path=%q", pHit)
-	}
-
-	v, ok := got.Params[def.TemplateWildcardKey]
-	if !ok || v == def.Empty {
-		t.Fatalf("catch-all wildcard missing/Empty: path=%q params=%v", pHit, got.Params)
-	}
-
-	// Depending on implementation choice, wildcard may or may not include leading Slash.
-	// We accept both; but it must contain the remaining path.
-	const want1 = "a/b/c"
-	const want2 = "/a/b/c"
-	if v != want1 && v != want2 {
-		t.Fatalf("catch-all wildcard unexpected: got=%q want=%q or %q", v, want1, want2)
-	}
-}
-
-//
-// Benchmarks
-//
-
-// Old matcher (your deprecated code)
-func oldMatch(requestPath, pattern string) bool {
-	if pattern == def.Star {
-		return true
-	}
-
-	if before, ok := strings.CutSuffix(pattern, def.Star); ok {
-		prefix := before
-		return strings.HasPrefix(requestPath, prefix)
-	}
-
-	return requestPath == pattern
-}
-
-// Old-router-style scan: check all patterns, pick the longest match.
-func oldRouterFind(requestPath string, patterns []string) string {
-	best := def.Empty
-	bestLen := -1
-
-	for _, p := range patterns {
-		if !oldMatch(requestPath, p) {
-			continue
-		}
-		if len(p) > bestLen {
-			best = p
-			bestLen = len(p)
-		}
-	}
-	return best
 }
 
 func BenchmarkRouter_NewTree_FastPathExact(b *testing.B) {
@@ -261,19 +274,6 @@ func BenchmarkRouter_NewTree_PrefixTraversal(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		_ = tr.Find(path)
-	}
-}
-
-func BenchmarkRouter_NewTree_ColdTraversalUnique(b *testing.B) {
-	tr, _ := buildBasicTree(b)
-
-	const base = "/api/x/"
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		_ = tr.Find(base + strconv.Itoa(i))
 	}
 }
 

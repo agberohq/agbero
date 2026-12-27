@@ -6,101 +6,17 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/dustin/go-humanize"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/tlss"
 	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/agberohq/agbero/internal/pkg/ui"
-	"github.com/dustin/go-humanize"
 )
 
 type Cert struct {
 	p *Helper
-}
-
-// newStore returns a tlsstore.Store backed by the keeper when one is injected
-// into the Helper, falling back to a disk-backed store from the config file.
-// This ensures cert CLI commands always work against the same backend as the
-// running server regardless of whether certs are stored in keeper or on disk.
-func (c *Cert) newStore(configPath string) (tlsstore.Store, expect.Folder) {
-	var certsDir expect.Folder
-	var dataDir expect.Folder
-
-	if global, err := loadGlobal(configPath); err == nil {
-		certsDir = global.Storage.CertsDir
-		dataDir = global.Storage.DataDir
-	}
-
-	if c.p.Store != nil {
-		store, err := tlsstore.NewKeeper(c.p.Store)
-		if err == nil {
-			return store, certsDir
-		}
-		c.p.UI().Warnf("failed to create keeper TLS store, falling back to disk: %v", err)
-	}
-
-	store, err := tlsstore.NewDisk(tlsstore.DiskConfig{
-		DataDir: dataDir,
-		CertDir: certsDir,
-	})
-	if err == nil {
-		return store, certsDir
-	}
-	return tlsstore.NewMemory(), certsDir
-}
-
-// newLocal returns a tlss.Local backed by the correct store (keeper or disk).
-func (c *Cert) newLocal(configPath string) *tlss.Local {
-	store, _ := c.newStore(configPath)
-	return tlss.NewLocal(c.p.Logger, store)
-}
-
-// Install installs the local CA certificate into the system trust store.
-// Pass force=true to remove and reinstall even when a CA already exists.
-func (c *Cert) Install(configPath string, force bool) {
-	loc := c.newLocal(configPath)
-
-	if force {
-		c.p.UI().Info("force flag: removing existing CA before reinstall")
-		_ = loc.UninstallCARoot()
-		loc.RemoveCA()
-	}
-
-	if err := loc.InstallCARootIfNeeded(); err != nil {
-		c.p.UI().Abort("failed to install CA: ", err)
-	}
-	c.p.UI().Info("CA root installed successfully")
-	c.printNSSHint(loc)
-}
-
-func (c *Cert) printNSSHint(loc *tlss.Local) {
-	if loc.HasCertutil() {
-		return
-	}
-	switch runtime.GOOS {
-	case def.Darwin:
-		c.p.UI().Warn(def.NSSInstallHintDarwin)
-	case def.Linux:
-		c.p.UI().Warn(def.NSSInstallHintLinux)
-	default:
-		c.p.UI().Warn(def.NSSInstallHintOther)
-	}
-}
-
-// Uninstall removes the CA from the system trust store and deletes the CA
-// certificate data from the active store (keeper or disk).
-func (c *Cert) Uninstall(configPath string) {
-	loc := c.newLocal(configPath)
-
-	c.p.UI().Info("removing CA from system trust store")
-	if err := loc.UninstallCARoot(); err != nil {
-		c.p.UI().Warnf("system trust store cleanup: %v (may already be removed)", err)
-	} else {
-		c.p.UI().Info("CA removed from system trust store")
-	}
-
-	loc.RemoveCA()
-	c.p.UI().Info("CA certificate removed from store")
 }
 
 // Delete removes a single domain's certificate from the active store.
@@ -115,34 +31,6 @@ func (c *Cert) Delete(configPath, domain string) {
 	u := ui.New()
 	u.Render(func() {
 		u.SuccessLine(fmt.Sprintf("certificate for %q deleted from store", domain))
-	})
-}
-
-// List prints all certificates held in the active store.
-func (c *Cert) List(configPath string) {
-	loc := c.newLocal(configPath)
-	certs, err := loc.ListCertificates()
-	if err != nil {
-		c.p.UI().Abort("failed to list certificates: ", err)
-	}
-
-	u := ui.New()
-	u.Render(func() {
-		u.SectionHeader("Certificates")
-	})
-
-	if len(certs) == 0 {
-		u.Render(func() { u.WarnLine("no certificates found") })
-		return
-	}
-
-	var rows [][]string
-	for _, name := range certs {
-		domain, kind := parseCertName(name)
-		rows = append(rows, []string{domain, kind, name})
-	}
-	u.Render(func() {
-		u.Table([]string{"Domain", "Type", "Key"}, rows)
 	})
 }
 
@@ -198,6 +86,119 @@ func (c *Cert) Info(configPath string) {
 	u.Render(func() {
 		u.Table([]string{"Domain", "Size", "Expires", "Issuer"}, rows)
 	})
+}
+
+// Install installs the local CA certificate into the system trust store.
+// Pass force=true to remove and reinstall even when a CA already exists.
+func (c *Cert) Install(configPath string, force bool) {
+	loc := c.newLocal(configPath)
+
+	if force {
+		c.p.UI().Info("force flag: removing existing CA before reinstall")
+		_ = loc.UninstallCARoot()
+		loc.RemoveCA()
+	}
+
+	if err := loc.InstallCARootIfNeeded(); err != nil {
+		c.p.UI().Abort("failed to install CA: ", err)
+	}
+	c.p.UI().Info("CA root installed successfully")
+	c.printNSSHint(loc)
+}
+
+// List prints all certificates held in the active store.
+func (c *Cert) List(configPath string) {
+	loc := c.newLocal(configPath)
+	certs, err := loc.ListCertificates()
+	if err != nil {
+		c.p.UI().Abort("failed to list certificates: ", err)
+	}
+
+	u := ui.New()
+	u.Render(func() {
+		u.SectionHeader("Certificates")
+	})
+
+	if len(certs) == 0 {
+		u.Render(func() { u.WarnLine("no certificates found") })
+		return
+	}
+
+	var rows [][]string
+	for _, name := range certs {
+		domain, kind := parseCertName(name)
+		rows = append(rows, []string{domain, kind, name})
+	}
+	u.Render(func() {
+		u.Table([]string{"Domain", "Type", "Key"}, rows)
+	})
+}
+
+// Uninstall removes the CA from the system trust store and deletes the CA
+// certificate data from the active store (keeper or disk).
+func (c *Cert) Uninstall(configPath string) {
+	loc := c.newLocal(configPath)
+
+	c.p.UI().Info("removing CA from system trust store")
+	if err := loc.UninstallCARoot(); err != nil {
+		c.p.UI().Warnf("system trust store cleanup: %v (may already be removed)", err)
+	} else {
+		c.p.UI().Info("CA removed from system trust store")
+	}
+
+	loc.RemoveCA()
+	c.p.UI().Info("CA certificate removed from store")
+}
+
+// newLocal returns a tlss.Local backed by the correct store (keeper or disk).
+func (c *Cert) newLocal(configPath string) *tlss.Local {
+	store, _ := c.newStore(configPath)
+	return tlss.NewLocal(c.p.Logger, store)
+}
+
+// newStore returns a tlsstore.Store backed by the keeper when one is injected
+// into the Helper, falling back to a disk-backed store from the config file.
+// This ensures cert CLI commands always work against the same backend as the
+// running server regardless of whether certs are stored in keeper or on disk.
+func (c *Cert) newStore(configPath string) (tlsstore.Store, expect.Folder) {
+	var certsDir expect.Folder
+	var dataDir expect.Folder
+
+	if global, err := loadGlobal(configPath); err == nil {
+		certsDir = global.Storage.CertsDir
+		dataDir = global.Storage.DataDir
+	}
+
+	if c.p.Store != nil {
+		store, err := tlsstore.NewKeeper(c.p.Store)
+		if err == nil {
+			return store, certsDir
+		}
+		c.p.UI().Warnf("failed to create keeper TLS store, falling back to disk: %v", err)
+	}
+
+	store, err := tlsstore.NewDisk(tlsstore.DiskConfig{
+		DataDir: dataDir,
+		CertDir: certsDir,
+	})
+	if err == nil {
+		return store, certsDir
+	}
+	return tlsstore.NewMemory(), certsDir
+}
+
+func (c *Cert) printNSSHint(loc *tlss.Local) {
+	if loc.HasCertutil() {
+		return
+	}
+	switch runtime.GOOS {
+	case def.Darwin:
+		c.p.UI().Warn(def.NSSInstallHintDarwin)
+	case def.Linux:
+		c.p.UI().Warn(def.NSSInstallHintLinux)
+	default:
+		c.p.UI().Warn(def.NSSInstallHintOther)
+	}
 }
 
 func parseCertName(name string) (domain, kind string) {

@@ -8,9 +8,9 @@ import (
 )
 
 const (
+	emptyReturnVal   = 0
 	maxHeaderKeySize = 1024
 	maxHeaderValSize = 4096
-	emptyReturnVal   = 0
 )
 
 type RequestContext struct {

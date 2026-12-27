@@ -1,10 +1,11 @@
 package lb
 
 import (
-	"github.com/agberohq/agbero/internal/core/def"
 	"math"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // TestBuildConsistentHash covers ring creation
@@ -59,6 +60,93 @@ func TestBuildConsistentHash(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBuildWheel covers weight wheel creation
+func TestBuildWheel(t *testing.T) {
+	t.Run("empty weights", func(t *testing.T) {
+		w := NewWheel([]int{})
+		if w.total != 0 {
+			t.Error("expected zero total for empty weights")
+		}
+	})
+
+	t.Run("uniform weights", func(t *testing.T) {
+		w := NewWheel([]int{1, 1, 1})
+		if w.cumul != nil {
+			t.Error("expected nil cumul for uniform weights")
+		}
+		if w.total != 3 {
+			t.Errorf("expected total 3, got %d", w.total)
+		}
+	})
+
+	t.Run("varying weights", func(t *testing.T) {
+		w := NewWheel([]int{1, 2, 3})
+		if w.cumul == nil {
+			t.Error("expected cumul for varying weights")
+		}
+		if w.total != 6 {
+			t.Errorf("expected total 6, got %d", w.total)
+		}
+		expected := []uint64{1, 3, 6}
+		for i, v := range expected {
+			if w.cumul[i] != v {
+				t.Errorf("cumul[%d] = %d, want %d", i, w.cumul[i], v)
+			}
+		}
+	})
+
+	t.Run("zero weights treated as one", func(t *testing.T) {
+		w := NewWheel([]int{0, 2, 0})
+		if w.total != 4 { // 1 + 2 + 1
+			t.Errorf("expected total 4, got %d", w.total)
+		}
+	})
+
+	t.Run("negative weights treated as one", func(t *testing.T) {
+		w := NewWheel([]int{-1, 2, -5})
+		if w.total != 4 { // 1 + 2 + 1
+			t.Errorf("expected total 4, got %d", w.total)
+		}
+	})
+}
+
+// TestConsistentHashMinimalRedistribution tests that adding/removing backends
+// minimizes key redistribution
+func TestConsistentHashMinimalRedistribution(t *testing.T) {
+	// Build initial ring with 4 backends
+	r1 := NewConsistent(4, 100)
+
+	// Map 1000 keys to backends
+	keyCount := 1000
+	initialMapping := make(map[int]int)
+	for i := range keyCount {
+		key := uint64(i * 1844674407370955161 / keyCount) // Spread across uint64 range
+		idx := r1.Get(key)
+		initialMapping[i] = idx
+	}
+
+	// Build new ring with 5 backends
+	r2 := NewConsistent(5, 100)
+
+	moved := 0
+	for i := range keyCount {
+		key := uint64(i * 1844674407370955161 / keyCount)
+		newIdx := r2.Get(key)
+		if newIdx != initialMapping[i] {
+			moved++
+		}
+	}
+
+	// Ideally, only 1/5 of keys should move (20%)
+	// Allow up to 30% for hash imperfections
+	moveRatio := float64(moved) / float64(keyCount)
+	if moveRatio > 0.30 {
+		t.Errorf("too much redistribution: %.2f%% keys moved", moveRatio*100)
+	}
+
+	t.Logf("Redistribution: %.2f%% keys moved (ideal ~20%%)", moveRatio*100)
 }
 
 // TestConsistentHashRingGet covers key lookup
@@ -128,56 +216,6 @@ func TestConsistentHashRingGet(t *testing.T) {
 			if counts[i] < avg/2 || counts[i] > avg*3/2 {
 				t.Logf("Warning: backend %d has %d hits (avg %d)", i, counts[i], avg)
 			}
-		}
-	})
-}
-
-// TestBuildWheel covers weight wheel creation
-func TestBuildWheel(t *testing.T) {
-	t.Run("empty weights", func(t *testing.T) {
-		w := NewWheel([]int{})
-		if w.total != 0 {
-			t.Error("expected zero total for empty weights")
-		}
-	})
-
-	t.Run("uniform weights", func(t *testing.T) {
-		w := NewWheel([]int{1, 1, 1})
-		if w.cumul != nil {
-			t.Error("expected nil cumul for uniform weights")
-		}
-		if w.total != 3 {
-			t.Errorf("expected total 3, got %d", w.total)
-		}
-	})
-
-	t.Run("varying weights", func(t *testing.T) {
-		w := NewWheel([]int{1, 2, 3})
-		if w.cumul == nil {
-			t.Error("expected cumul for varying weights")
-		}
-		if w.total != 6 {
-			t.Errorf("expected total 6, got %d", w.total)
-		}
-		expected := []uint64{1, 3, 6}
-		for i, v := range expected {
-			if w.cumul[i] != v {
-				t.Errorf("cumul[%d] = %d, want %d", i, w.cumul[i], v)
-			}
-		}
-	})
-
-	t.Run("zero weights treated as one", func(t *testing.T) {
-		w := NewWheel([]int{0, 2, 0})
-		if w.total != 4 { // 1 + 2 + 1
-			t.Errorf("expected total 4, got %d", w.total)
-		}
-	})
-
-	t.Run("negative weights treated as one", func(t *testing.T) {
-		w := NewWheel([]int{-1, 2, -5})
-		if w.total != 4 { // 1 + 2 + 1
-			t.Errorf("expected total 4, got %d", w.total)
 		}
 	})
 }
@@ -340,41 +378,4 @@ func TestWeightWheelSearch(t *testing.T) {
 			t.Errorf("expected 0, got %d", idx)
 		}
 	})
-}
-
-// TestConsistentHashMinimalRedistribution tests that adding/removing backends
-// minimizes key redistribution
-func TestConsistentHashMinimalRedistribution(t *testing.T) {
-	// Build initial ring with 4 backends
-	r1 := NewConsistent(4, 100)
-
-	// Map 1000 keys to backends
-	keyCount := 1000
-	initialMapping := make(map[int]int)
-	for i := range keyCount {
-		key := uint64(i * 1844674407370955161 / keyCount) // Spread across uint64 range
-		idx := r1.Get(key)
-		initialMapping[i] = idx
-	}
-
-	// Build new ring with 5 backends
-	r2 := NewConsistent(5, 100)
-
-	moved := 0
-	for i := range keyCount {
-		key := uint64(i * 1844674407370955161 / keyCount)
-		newIdx := r2.Get(key)
-		if newIdx != initialMapping[i] {
-			moved++
-		}
-	}
-
-	// Ideally, only 1/5 of keys should move (20%)
-	// Allow up to 30% for hash imperfections
-	moveRatio := float64(moved) / float64(keyCount)
-	if moveRatio > 0.30 {
-		t.Errorf("too much redistribution: %.2f%% keys moved", moveRatio*100)
-	}
-
-	t.Logf("Redistribution: %.2f%% keys moved (ideal ~20%%)", moveRatio*100)
 }

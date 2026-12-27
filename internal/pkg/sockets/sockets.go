@@ -19,10 +19,20 @@ import (
 )
 
 const (
+	anyPort    = "0"
 	networkTCP = "tcp"
 	networkUDP = "udp"
-	anyPort    = "0"
 )
+
+type udpSocket struct {
+	conn *net.UDPConn
+	refs int
+}
+
+type accepted struct {
+	conn net.Conn
+	err  error
+}
 
 // Pool hands out reference-counted handles on listening sockets, keyed by the
 // configured address. A nil Pool is valid and binds a private socket each time.
@@ -41,11 +51,39 @@ func NewPool() *Pool {
 	}
 }
 
-// shareable reports whether addr names a fixed port. Port 0 asks for a new
-// ephemeral port every time, so those sockets are never shared.
-func shareable(addr string) bool {
-	_, port, err := net.SplitHostPort(addr)
-	return err == nil && port != "" && port != anyPort
+// ListenQUIC returns a QUIC listener for addr. The socket has one permanent
+// listener, because closing a QUIC listener refuses every handshake in progress.
+// New handshakes use the TLS configuration of the most recent handle; accepted
+// connections go to any open handle and outlive the one that accepted them.
+func (p *Pool) ListenQUIC(addr string, tlsConf *tls.Config, conf *quic.Config) (*QUICListener, error) {
+	if p == nil || !shareable(addr) {
+		s, err := newQUICSocket(addr, tlsConf, conf)
+		if err != nil {
+			return nil, err
+		}
+		return &QUICListener{sock: s, done: make(chan struct{}), release: s.close}, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	s := p.quic[addr]
+	if s == nil {
+		var err error
+		if s, err = newQUICSocket(addr, tlsConf, conf); err != nil {
+			return nil, err
+		}
+		p.quic[addr] = s
+	}
+	s.tlsConf.Store(tlsConf)
+	s.refs++
+	return &QUICListener{sock: s, done: make(chan struct{}), release: func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if s.refs--; s.refs == 0 {
+			delete(p.quic, addr)
+			s.close()
+		}
+	}}, nil
 }
 
 // ListenTCP returns a listener for addr, reusing the open socket if there is one.
@@ -103,41 +141,6 @@ func (p *Pool) ListenUDP(addr string) (*net.UDPConn, func(), error) {
 	}), nil
 }
 
-// ListenQUIC returns a QUIC listener for addr. The socket has one permanent
-// listener, because closing a QUIC listener refuses every handshake in progress.
-// New handshakes use the TLS configuration of the most recent handle; accepted
-// connections go to any open handle and outlive the one that accepted them.
-func (p *Pool) ListenQUIC(addr string, tlsConf *tls.Config, conf *quic.Config) (*QUICListener, error) {
-	if p == nil || !shareable(addr) {
-		s, err := newQUICSocket(addr, tlsConf, conf)
-		if err != nil {
-			return nil, err
-		}
-		return &QUICListener{sock: s, done: make(chan struct{}), release: s.close}, nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	s := p.quic[addr]
-	if s == nil {
-		var err error
-		if s, err = newQUICSocket(addr, tlsConf, conf); err != nil {
-			return nil, err
-		}
-		p.quic[addr] = s
-	}
-	s.tlsConf.Store(tlsConf)
-	s.refs++
-	return &QUICListener{sock: s, done: make(chan struct{}), release: func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if s.refs--; s.refs == 0 {
-			delete(p.quic, addr)
-			s.close()
-		}
-	}}, nil
-}
-
 type quicSocket struct {
 	transport *quic.Transport
 	conn      *net.UDPConn
@@ -148,25 +151,21 @@ type quicSocket struct {
 	refs      int
 }
 
-func newQUICSocket(addr string, tlsConf *tls.Config, conf *quic.Config) (*quicSocket, error) {
-	conn, err := listenUDP(addr)
-	if err != nil {
-		return nil, err
+func (s *quicSocket) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		s.offer(conn)
 	}
-	s := &quicSocket{
-		transport: &quic.Transport{Conn: conn},
-		conn:      conn,
-		accepted:  make(chan *quic.Conn),
-		closed:    make(chan struct{}),
-	}
-	s.tlsConf.Store(tlsConf)
-	if s.ln, err = s.transport.ListenEarly(&tls.Config{GetConfigForClient: s.configFor}, conf); err != nil {
-		_ = s.transport.Close()
-		_ = conn.Close()
-		return nil, err
-	}
-	go s.acceptLoop()
-	return s, nil
+}
+
+func (s *quicSocket) close() {
+	close(s.closed)
+	_ = s.ln.Close()
+	_ = s.transport.Close()
+	_ = s.conn.Close()
 }
 
 // configFor picks the current TLS configuration. crypto/tls does not consult
@@ -183,28 +182,11 @@ func (s *quicSocket) configFor(hello *tls.ClientHelloInfo) (*tls.Config, error) 
 	return conf, nil
 }
 
-func (s *quicSocket) acceptLoop() {
-	for {
-		conn, err := s.ln.Accept(context.Background())
-		if err != nil {
-			return
-		}
-		s.offer(conn)
-	}
-}
-
 func (s *quicSocket) offer(conn *quic.Conn) {
 	select {
 	case s.accepted <- conn:
 	case <-s.closed:
 	}
-}
-
-func (s *quicSocket) close() {
-	close(s.closed)
-	_ = s.ln.Close()
-	_ = s.transport.Close()
-	_ = s.conn.Close()
 }
 
 // QUICListener is one user's share of a QUIC socket. Close stops accepting;
@@ -260,24 +242,6 @@ func (l *QUICListener) Close() error {
 func (l *QUICListener) Release() {
 	_ = l.Close()
 	l.releaseOnce.Do(l.release)
-}
-
-func listenUDP(addr string) (*net.UDPConn, error) {
-	resolved, err := net.ResolveUDPAddr(networkUDP, addr)
-	if err != nil {
-		return nil, err
-	}
-	return net.ListenUDP(networkUDP, resolved)
-}
-
-type udpSocket struct {
-	conn *net.UDPConn
-	refs int
-}
-
-type accepted struct {
-	conn net.Conn
-	err  error
 }
 
 type tcpSocket struct {
@@ -344,4 +308,40 @@ func (h *handle) Close() error {
 		}
 	})
 	return err
+}
+
+func listenUDP(addr string) (*net.UDPConn, error) {
+	resolved, err := net.ResolveUDPAddr(networkUDP, addr)
+	if err != nil {
+		return nil, err
+	}
+	return net.ListenUDP(networkUDP, resolved)
+}
+
+func newQUICSocket(addr string, tlsConf *tls.Config, conf *quic.Config) (*quicSocket, error) {
+	conn, err := listenUDP(addr)
+	if err != nil {
+		return nil, err
+	}
+	s := &quicSocket{
+		transport: &quic.Transport{Conn: conn},
+		conn:      conn,
+		accepted:  make(chan *quic.Conn),
+		closed:    make(chan struct{}),
+	}
+	s.tlsConf.Store(tlsConf)
+	if s.ln, err = s.transport.ListenEarly(&tls.Config{GetConfigForClient: s.configFor}, conf); err != nil {
+		_ = s.transport.Close()
+		_ = conn.Close()
+		return nil, err
+	}
+	go s.acceptLoop()
+	return s, nil
+}
+
+// shareable reports whether addr names a fixed port. Port 0 asks for a new
+// ephemeral port every time, so those sockets are never shared.
+func shareable(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	return err == nil && port != "" && port != anyPort
 }

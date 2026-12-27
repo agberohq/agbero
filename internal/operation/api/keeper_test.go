@@ -86,75 +86,6 @@ func unlockStore(t *testing.T, srv *httptest.Server, passphrase string) {
 	}
 }
 
-//func TestKeeperRouter_UnlockLock(t *testing.T) {
-//	store, passphrase, cleanup := setupKeeperTest(t)
-//	defer cleanup()
-//
-//	r := chi.NewRouter()
-//	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
-//	srv := httptest.NewServer(r)
-//	defer srv.Close()
-//
-//	unlockStore(t, srv, passphrase)
-//
-//	lockResp, err := http.Post(srv.URL+"/keeper/lock", "application/json", nil)
-//	if err != nil {
-//		t.Fatalf("lock request failed: %v", err)
-//	}
-//	defer lockResp.Body.Close()
-//	if lockResp.StatusCode != http.StatusOK {
-//		t.Errorf("lock: want 200, got %d", lockResp.StatusCode)
-//	}
-//}
-
-func TestKeeperRouter_Status(t *testing.T) {
-	store, passphrase, cleanup := setupKeeperTest(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
-	srv := httptest.NewServer(r)
-	defer srv.Close()
-
-	// Locked status.
-	resp, _ := http.Get(srv.URL + "/keeper/status")
-	var m map[string]any
-	json.NewDecoder(resp.Body).Decode(&m)
-	resp.Body.Close()
-	if m["locked"] != true {
-		t.Errorf("locked before unlock: want true, got %v", m["locked"])
-	}
-
-	unlockStore(t, srv, passphrase)
-
-	// Unlocked status.
-	resp2, _ := http.Get(srv.URL + "/keeper/status")
-	json.NewDecoder(resp2.Body).Decode(&m)
-	resp2.Body.Close()
-	if m["locked"] != false {
-		t.Errorf("locked after unlock: want false, got %v", m["locked"])
-	}
-}
-
-func TestKeeperRouter_UnauthorizedWhenLocked(t *testing.T) {
-	store, _, cleanup := setupKeeperTest(t)
-	defer cleanup()
-
-	r := chi.NewRouter()
-	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
-	srv := httptest.NewServer(r)
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/keeper/secrets")
-	if err != nil {
-		t.Fatalf("list request failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusLocked {
-		t.Errorf("list while locked: want 423, got %d", resp.StatusCode)
-	}
-}
-
 func TestKeeperRouter_CRUD(t *testing.T) {
 	store, passphrase, cleanup := setupKeeperTest(t)
 	defer cleanup()
@@ -225,6 +156,84 @@ func TestKeeperRouter_CRUD(t *testing.T) {
 	delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
 		t.Errorf("delete: want 200, got %d", delResp.StatusCode)
+	}
+}
+
+func TestKeeperRouter_DeleteWithScheme(t *testing.T) {
+	store, passphrase, cleanup := setupKeeperTest(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	unlockStore(t, srv, passphrase)
+
+	// Create something to delete.
+	setBody, _ := json.Marshal(map[string]string{"key": "staging/to_delete", "value": "delete_me"})
+	createResp, _ := http.Post(srv.URL+"/keeper/secrets", "application/json", bytes.NewReader(setBody))
+	createResp.Body.Close()
+
+	// Delete via ss:// prefix.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keeper/secrets/ss://staging/to_delete", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("delete request failed: %v", err)
+	}
+	defer delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Errorf("delete: want 200, got %d", delResp.StatusCode)
+	}
+}
+
+func TestKeeperRouter_GetWithScheme(t *testing.T) {
+	store, passphrase, cleanup := setupKeeperTest(t)
+	defer cleanup()
+
+	r := chi.NewRouter()
+	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	unlockStore(t, srv, passphrase)
+
+	tests := []struct {
+		name       string
+		urlPath    string
+		expectCode int
+		expectVal  string
+	}{
+		{"bare namespace/key", "prod/db_password", http.StatusOK, "super_secret_db_pass"},
+		{"ss:// scheme", "ss://prod/db_password", http.StatusOK, "super_secret_db_pass"},
+		{"missing namespace", "invalid", http.StatusBadRequest, ""},
+		// vault:// in a URL path is malformed; protection is at POST body level.
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Get(srv.URL + "/keeper/secrets/" + tc.urlPath)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.expectCode {
+				t.Errorf("want %d, got %d", tc.expectCode, resp.StatusCode)
+			}
+			if tc.expectVal != "" {
+				var m map[string]any
+				json.NewDecoder(resp.Body).Decode(&m)
+
+				// Decode the base64 value
+				decodedValue, err := base64.StdEncoding.DecodeString(m["value"].(string))
+				if err != nil {
+					t.Fatalf("failed to decode base64: %v", err)
+				}
+
+				if string(decodedValue) != tc.expectVal {
+					t.Errorf("value: want %q, got %q", tc.expectVal, string(decodedValue))
+				}
+			}
+		})
 	}
 }
 
@@ -381,7 +390,28 @@ func TestKeeperRouter_SetWithBase64(t *testing.T) {
 	}
 }
 
-func TestKeeperRouter_GetWithScheme(t *testing.T) {
+//func TestKeeperRouter_UnlockLock(t *testing.T) {
+//	store, passphrase, cleanup := setupKeeperTest(t)
+//	defer cleanup()
+//
+//	r := chi.NewRouter()
+//	KeeperHandler(&Shared{Keeper: store, Logger: testLogger}, r)
+//	srv := httptest.NewServer(r)
+//	defer srv.Close()
+//
+//	unlockStore(t, srv, passphrase)
+//
+//	lockResp, err := http.Post(srv.URL+"/keeper/lock", "application/json", nil)
+//	if err != nil {
+//		t.Fatalf("lock request failed: %v", err)
+//	}
+//	defer lockResp.Body.Close()
+//	if lockResp.StatusCode != http.StatusOK {
+//		t.Errorf("lock: want 200, got %d", lockResp.StatusCode)
+//	}
+//}
+
+func TestKeeperRouter_Status(t *testing.T) {
 	store, passphrase, cleanup := setupKeeperTest(t)
 	defer cleanup()
 
@@ -390,49 +420,28 @@ func TestKeeperRouter_GetWithScheme(t *testing.T) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 
+	// Locked status.
+	resp, _ := http.Get(srv.URL + "/keeper/status")
+	var m map[string]any
+	json.NewDecoder(resp.Body).Decode(&m)
+	resp.Body.Close()
+	if m["locked"] != true {
+		t.Errorf("locked before unlock: want true, got %v", m["locked"])
+	}
+
 	unlockStore(t, srv, passphrase)
 
-	tests := []struct {
-		name       string
-		urlPath    string
-		expectCode int
-		expectVal  string
-	}{
-		{"bare namespace/key", "prod/db_password", http.StatusOK, "super_secret_db_pass"},
-		{"ss:// scheme", "ss://prod/db_password", http.StatusOK, "super_secret_db_pass"},
-		{"missing namespace", "invalid", http.StatusBadRequest, ""},
-		// vault:// in a URL path is malformed; protection is at POST body level.
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, err := http.Get(srv.URL + "/keeper/secrets/" + tc.urlPath)
-			if err != nil {
-				t.Fatalf("request failed: %v", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != tc.expectCode {
-				t.Errorf("want %d, got %d", tc.expectCode, resp.StatusCode)
-			}
-			if tc.expectVal != "" {
-				var m map[string]any
-				json.NewDecoder(resp.Body).Decode(&m)
-
-				// Decode the base64 value
-				decodedValue, err := base64.StdEncoding.DecodeString(m["value"].(string))
-				if err != nil {
-					t.Fatalf("failed to decode base64: %v", err)
-				}
-
-				if string(decodedValue) != tc.expectVal {
-					t.Errorf("value: want %q, got %q", tc.expectVal, string(decodedValue))
-				}
-			}
-		})
+	// Unlocked status.
+	resp2, _ := http.Get(srv.URL + "/keeper/status")
+	json.NewDecoder(resp2.Body).Decode(&m)
+	resp2.Body.Close()
+	if m["locked"] != false {
+		t.Errorf("locked after unlock: want false, got %v", m["locked"])
 	}
 }
 
-func TestKeeperRouter_DeleteWithScheme(t *testing.T) {
-	store, passphrase, cleanup := setupKeeperTest(t)
+func TestKeeperRouter_UnauthorizedWhenLocked(t *testing.T) {
+	store, _, cleanup := setupKeeperTest(t)
 	defer cleanup()
 
 	r := chi.NewRouter()
@@ -440,22 +449,13 @@ func TestKeeperRouter_DeleteWithScheme(t *testing.T) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 
-	unlockStore(t, srv, passphrase)
-
-	// Create something to delete.
-	setBody, _ := json.Marshal(map[string]string{"key": "staging/to_delete", "value": "delete_me"})
-	createResp, _ := http.Post(srv.URL+"/keeper/secrets", "application/json", bytes.NewReader(setBody))
-	createResp.Body.Close()
-
-	// Delete via ss:// prefix.
-	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keeper/secrets/ss://staging/to_delete", nil)
-	delResp, err := http.DefaultClient.Do(delReq)
+	resp, err := http.Get(srv.URL + "/keeper/secrets")
 	if err != nil {
-		t.Fatalf("delete request failed: %v", err)
+		t.Fatalf("list request failed: %v", err)
 	}
-	defer delResp.Body.Close()
-	if delResp.StatusCode != http.StatusOK {
-		t.Errorf("delete: want 200, got %d", delResp.StatusCode)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusLocked {
+		t.Errorf("list while locked: want 423, got %d", resp.StatusCode)
 	}
 }
 

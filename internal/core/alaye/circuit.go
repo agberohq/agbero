@@ -11,6 +11,10 @@ type CircuitBreaker struct {
 	Duration  expect.Duration `hcl:"duration,attr" json:"duration"`
 }
 
+func (c CircuitBreaker) IsZero() bool {
+	return c.Enabled.IsZero() && c.Threshold == 0 && c.Duration == 0
+}
+
 // Validate checks that threshold and duration are non-negative when circuit breaker is enabled.
 func (c *CircuitBreaker) Validate() error {
 	if !c.Enabled.Active() {
@@ -23,8 +27,4 @@ func (c *CircuitBreaker) Validate() error {
 		return def.ErrNegativeDuration
 	}
 	return nil
-}
-
-func (c CircuitBreaker) IsZero() bool {
-	return c.Enabled.IsZero() && c.Threshold == 0 && c.Duration == 0
 }

@@ -5,8 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 type TTLPolicy struct {
@@ -21,6 +22,14 @@ type TTLPolicy struct {
 	// CDN stale fields
 	StaleWhileRevalidate expect.Duration `hcl:"stale_while_revalidate,attr" json:"stale_while_revalidate,omitempty"`
 	StaleIfError         expect.Duration `hcl:"stale_if_error,attr"         json:"stale_if_error,omitempty"`
+}
+
+// ErrorWindow returns the stale-if-error duration (0 if not set).
+func (p *TTLPolicy) ErrorWindow() time.Duration {
+	if p == nil {
+		return 0
+	}
+	return p.StaleIfError.StdDuration()
 }
 
 // GetTTL determines TTL based on policy and content type.
@@ -76,6 +85,26 @@ func (p *TTLPolicy) GetTTLWithExtension(defaultTTL time.Duration, contentType, e
 	return defaultTTL
 }
 
+// IsEnabled returns true if the policy is active
+func (p *TTLPolicy) IsEnabled() bool {
+	return p != nil && p.Enabled.Active()
+}
+
+// IsStaleWhileRevalidate returns true when the stale-while-revalidate window is set.
+func (p *TTLPolicy) IsStaleWhileRevalidate() bool {
+	return p != nil && p.StaleWhileRevalidate.StdDuration() > 0
+}
+
+func (p TTLPolicy) IsZero() bool {
+	return p.Enabled.IsZero() &&
+		p.Default == 0 &&
+		len(p.ContentType) == 0 &&
+		len(p.Extension) == 0 &&
+		len(p.KeyScope) == 0 &&
+		p.StaleWhileRevalidate == 0 &&
+		p.StaleIfError == 0
+}
+
 // ShouldCacheResponse checks if response should be cached based on policy
 func (p *TTLPolicy) ShouldCacheResponse(status int, hdr http.Header) bool {
 	if status < 200 || status >= 400 {
@@ -115,30 +144,12 @@ func (p *TTLPolicy) ShouldCacheResponse(status int, hdr http.Header) bool {
 	return true
 }
 
-// IsEnabled returns true if the policy is active
-func (p *TTLPolicy) IsEnabled() bool {
-	return p != nil && p.Enabled.Active()
-}
-
-// IsStaleWhileRevalidate returns true when the stale-while-revalidate window is set.
-func (p *TTLPolicy) IsStaleWhileRevalidate() bool {
-	return p != nil && p.StaleWhileRevalidate.StdDuration() > 0
-}
-
 // StaleWindow returns the stale-while-revalidate duration (0 if not set).
 func (p *TTLPolicy) StaleWindow() time.Duration {
 	if p == nil {
 		return 0
 	}
 	return p.StaleWhileRevalidate.StdDuration()
-}
-
-// ErrorWindow returns the stale-if-error duration (0 if not set).
-func (p *TTLPolicy) ErrorWindow() time.Duration {
-	if p == nil {
-		return 0
-	}
-	return p.StaleIfError.StdDuration()
 }
 
 func (p *TTLPolicy) Validate() error {
@@ -149,14 +160,4 @@ func (p *TTLPolicy) Validate() error {
 		return errors.New("ttl_policy: default TTL must be positive when no overrides provided")
 	}
 	return nil
-}
-
-func (p TTLPolicy) IsZero() bool {
-	return p.Enabled.IsZero() &&
-		p.Default == 0 &&
-		len(p.ContentType) == 0 &&
-		len(p.Extension) == 0 &&
-		len(p.KeyScope) == 0 &&
-		p.StaleWhileRevalidate == 0 &&
-		p.StaleIfError == 0
 }

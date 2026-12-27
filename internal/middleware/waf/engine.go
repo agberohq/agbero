@@ -5,19 +5,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	coraza "github.com/corazawaf/coraza/v3"
 	txhttp "github.com/corazawaf/coraza/v3/http"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/olekukonko/ll"
-)
 
-// Engine wraps a Coraza WAF instance. A nil Engine is a safe no-op passthrough.
-type Engine struct {
-	waf    coraza.WAF
-	mode   string
-	logger *ll.Logger
-}
+	"github.com/agberohq/agbero/internal/core/alaye"
+)
 
 // Config is used to construct an Engine from global Security.WAF config.
 type Config struct {
@@ -30,6 +24,13 @@ type RouteConfig struct {
 	Global *alaye.WAF
 	Route  *alaye.WAFRoute
 	Logger *ll.Logger
+}
+
+// Engine wraps a Coraza WAF instance. A nil Engine is a safe no-op passthrough.
+type Engine struct {
+	waf    coraza.WAF
+	mode   string
+	logger *ll.Logger
 }
 
 // New builds a WAF Engine from global config.

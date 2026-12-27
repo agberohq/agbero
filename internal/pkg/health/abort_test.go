@@ -7,17 +7,34 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
-func TestEffectiveWeightHealthy(t *testing.T) {
+func TestEarlyAbortController(t *testing.T) {
+	eac := NewEarlyAbortController(true)
+
+	if !eac.enabled.Load() {
+		t.Error("controller should be enabled")
+	}
+
+	eac.Disable()
+	if eac.enabled.Load() {
+		t.Error("Disable should set enabled to false")
+	}
+
+	eac.Enable()
+	if !eac.enabled.Load() {
+		t.Error("Enable should set enabled to true")
+	}
+}
+
+func TestEffectiveWeightDead(t *testing.T) {
 	rw := DefaultRoutingMultiplier()
 	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
 
-	score.Update(Record{ProbeLatency: 266 * time.Millisecond, ProbeSuccess: true, StatusCode: 200, PassiveRate: 0, ConnHealth: 100})
+	score.Update(Record{ProbeLatency: def.DefaultCacheMaxItems * time.Millisecond, ProbeSuccess: false, StatusCode: 500, PassiveRate: 1.0, ConnHealth: 0})
 
 	weight := rw.EffectiveWeight(100, score)
-	expected := int(float64(100) * 0.90)
 
-	if weight != expected {
-		t.Errorf("expected weight %d for healthy backend, got %d", expected, weight)
+	if weight != 0 {
+		t.Errorf("expected weight 0 for dead backend, got %d", weight)
 	}
 }
 
@@ -35,6 +52,20 @@ func TestEffectiveWeightDegraded(t *testing.T) {
 	}
 }
 
+func TestEffectiveWeightHealthy(t *testing.T) {
+	rw := DefaultRoutingMultiplier()
+	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
+
+	score.Update(Record{ProbeLatency: 266 * time.Millisecond, ProbeSuccess: true, StatusCode: 200, PassiveRate: 0, ConnHealth: 100})
+
+	weight := rw.EffectiveWeight(100, score)
+	expected := int(float64(100) * 0.90)
+
+	if weight != expected {
+		t.Errorf("expected weight %d for healthy backend, got %d", expected, weight)
+	}
+}
+
 func TestEffectiveWeightUnhealthy(t *testing.T) {
 	rw := DefaultRoutingMultiplier()
 	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
@@ -46,37 +77,6 @@ func TestEffectiveWeightUnhealthy(t *testing.T) {
 
 	if weight != expected {
 		t.Errorf("expected weight %d for unhealthy backend, got %d", expected, weight)
-	}
-}
-
-func TestEffectiveWeightDead(t *testing.T) {
-	rw := DefaultRoutingMultiplier()
-	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
-
-	score.Update(Record{ProbeLatency: def.DefaultCacheMaxItems * time.Millisecond, ProbeSuccess: false, StatusCode: 500, PassiveRate: 1.0, ConnHealth: 0})
-
-	weight := rw.EffectiveWeight(100, score)
-
-	if weight != 0 {
-		t.Errorf("expected weight 0 for dead backend, got %d", weight)
-	}
-}
-
-func TestEarlyAbortController(t *testing.T) {
-	eac := NewEarlyAbortController(true)
-
-	if !eac.enabled.Load() {
-		t.Error("controller should be enabled")
-	}
-
-	eac.Disable()
-	if eac.enabled.Load() {
-		t.Error("Disable should set enabled to false")
-	}
-
-	eac.Enable()
-	if !eac.enabled.Load() {
-		t.Error("Enable should set enabled to true")
 	}
 }
 
@@ -112,18 +112,6 @@ func TestShouldAbortUnhealthy(t *testing.T) {
 	}
 }
 
-func TestShouldNotAbortWhenHealthy(t *testing.T) {
-	eac := NewEarlyAbortController(true)
-	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
-
-	score.Update(Record{ProbeLatency: 100 * time.Millisecond, ProbeSuccess: true, StatusCode: 200, PassiveRate: 0, ConnHealth: 100})
-
-	shouldAbort := eac.ShouldAbort(score)
-	if shouldAbort {
-		t.Error("should not abort when healthy")
-	}
-}
-
 func TestShouldNotAbortWhenDisabled(t *testing.T) {
 	eac := NewEarlyAbortController(false)
 	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
@@ -145,5 +133,17 @@ func TestShouldNotAbortWhenEnabledButHealthy(t *testing.T) {
 	shouldAbort := eac.ShouldAbort(score)
 	if shouldAbort {
 		t.Error("should not abort when healthy even if enabled")
+	}
+}
+
+func TestShouldNotAbortWhenHealthy(t *testing.T) {
+	eac := NewEarlyAbortController(true)
+	score := NewScore(DefaultThresholds(), DefaultScoringWeights(), DefaultLatencyThresholds(), nil)
+
+	score.Update(Record{ProbeLatency: 100 * time.Millisecond, ProbeSuccess: true, StatusCode: 200, PassiveRate: 0, ConnHealth: 100})
+
+	shouldAbort := eac.ShouldAbort(score)
+	if shouldAbort {
+		t.Error("should not abort when healthy")
 	}
 }

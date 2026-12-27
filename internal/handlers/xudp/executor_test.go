@@ -48,48 +48,26 @@ func startSilentServer(t *testing.T) (string, func()) {
 	return conn.LocalAddr().String(), func() { conn.Close() }
 }
 
-func TestUDPExecutor_ProbeSuccess(t *testing.T) {
-	addr, stop := startEchoServer(t)
+func TestUDPExecutor_ContextDeadline(t *testing.T) {
+	addr, stop := startSilentServer(t)
 	defer stop()
 
 	exec := &UDPExecutor{
 		Address: addr,
 		Send:    []byte("ping"),
-		Expect:  []byte("ping"),
-		Timeout: time.Second,
+		Timeout: 5 * time.Second, // long timeout — context deadline should win
 	}
 
-	ctx := context.Background()
-	ok, latency, err := exec.Probe(ctx)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !ok {
-		t.Fatal("expected probe success")
-	}
-	if latency <= 0 {
-		t.Fatal("latency should be positive")
-	}
-}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
 
-func TestUDPExecutor_ProbeWrongResponse(t *testing.T) {
-	addr, stop := startEchoServer(t)
-	defer stop()
+	start := time.Now()
+	_, _, _ = exec.Probe(ctx)
+	elapsed := time.Since(start)
 
-	exec := &UDPExecutor{
-		Address: addr,
-		Send:    []byte("ping"),
-		Expect:  []byte("pong"), // echo server returns "ping", not "pong"
-		Timeout: time.Second,
-	}
-
-	ctx := context.Background()
-	ok, _, err := exec.Probe(ctx)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ok {
-		t.Fatal("expected probe failure for wrong response")
+	// Should respect the context deadline, not the executor timeout
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("probe should respect context deadline, took %v", elapsed)
 	}
 }
 
@@ -111,6 +89,30 @@ func TestUDPExecutor_ProbeNoExpect(t *testing.T) {
 	}
 	if !ok {
 		t.Fatal("expected probe success with no Expect set")
+	}
+}
+
+func TestUDPExecutor_ProbeSuccess(t *testing.T) {
+	addr, stop := startEchoServer(t)
+	defer stop()
+
+	exec := &UDPExecutor{
+		Address: addr,
+		Send:    []byte("ping"),
+		Expect:  []byte("ping"),
+		Timeout: time.Second,
+	}
+
+	ctx := context.Background()
+	ok, latency, err := exec.Probe(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected probe success")
+	}
+	if latency <= 0 {
+		t.Fatal("latency should be positive")
 	}
 }
 
@@ -142,42 +144,25 @@ func TestUDPExecutor_ProbeTimeout(t *testing.T) {
 	}
 }
 
-func TestUDPExecutor_ContextDeadline(t *testing.T) {
-	addr, stop := startSilentServer(t)
+func TestUDPExecutor_ProbeWrongResponse(t *testing.T) {
+	addr, stop := startEchoServer(t)
 	defer stop()
 
 	exec := &UDPExecutor{
 		Address: addr,
 		Send:    []byte("ping"),
-		Timeout: 5 * time.Second, // long timeout — context deadline should win
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	_, _, _ = exec.Probe(ctx)
-	elapsed := time.Since(start)
-
-	// Should respect the context deadline, not the executor timeout
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("probe should respect context deadline, took %v", elapsed)
-	}
-}
-
-func TestUDPExecutor_UnreachableAddress(t *testing.T) {
-	exec := &UDPExecutor{
-		Address: "127.0.0.1:1", // port 1 is typically unreachable
-		Send:    []byte("ping"),
-		Expect:  []byte("ping"),
-		Timeout: 50 * time.Millisecond,
+		Expect:  []byte("pong"), // echo server returns "ping", not "pong"
+		Timeout: time.Second,
 	}
 
 	ctx := context.Background()
-	ok, _, _ := exec.Probe(ctx)
-	// UDP to an unreachable port may or may not error at dial time
-	// (ICMP port unreachable may come back) — we just assert no panic
-	_ = ok
+	ok, _, err := exec.Probe(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Fatal("expected probe failure for wrong response")
+	}
 }
 
 func TestUDPExecutor_STUNProbe(t *testing.T) {
@@ -203,4 +188,19 @@ func TestUDPExecutor_STUNProbe(t *testing.T) {
 	if !ok {
 		t.Fatal("expected probe success")
 	}
+}
+
+func TestUDPExecutor_UnreachableAddress(t *testing.T) {
+	exec := &UDPExecutor{
+		Address: "127.0.0.1:1", // port 1 is typically unreachable
+		Send:    []byte("ping"),
+		Expect:  []byte("ping"),
+		Timeout: 50 * time.Millisecond,
+	}
+
+	ctx := context.Background()
+	ok, _, _ := exec.Probe(ctx)
+	// UDP to an unreachable port may or may not error at dial time
+	// (ICMP port unreachable may come back) — we just assert no panic
+	_ = ok
 }

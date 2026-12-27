@@ -4,9 +4,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/olekukonko/ll"
 )
 
 // Internal authenticates requests using PPK (EdDSA) service tokens.

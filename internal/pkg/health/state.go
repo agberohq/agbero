@@ -8,11 +8,17 @@ const (
 	StateUnknown
 )
 
-type State int32
+const (
+	StatusDead      = "Dead"
+	StatusDegraded  = "Degraded"
+	StatusHealthy   = "Healthy"
+	StatusUnhealthy = "Unhealthy"
+	StatusUnknown   = "Unknown"
+)
 
-func (s State) String() string {
-	return string(s.Status())
-}
+type Status string
+
+type State int32
 
 func (s State) Status() Status {
 	switch s {
@@ -31,12 +37,6 @@ func (s State) Status() Status {
 	}
 }
 
-type Status string
-
-const (
-	StatusHealthy   = "Healthy"
-	StatusDegraded  = "Degraded"
-	StatusUnhealthy = "Unhealthy"
-	StatusDead      = "Dead"
-	StatusUnknown   = "Unknown"
-)
+func (s State) String() string {
+	return string(s.Status())
+}

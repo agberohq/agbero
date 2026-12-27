@@ -8,8 +8,6 @@ import (
 	"strings"
 )
 
-type Toggle int
-
 const (
 	Active   Toggle = 1
 	Inactive Toggle = -1
@@ -23,11 +21,41 @@ var (
 	_ json.Marshaler           = (*Toggle)(nil)
 )
 
+type Toggle int
+
 func NewEnabled(v any) Toggle {
 	var s Toggle
 	_ = s.Set(v)
 	return s
 }
+
+func (s Toggle) Active() bool { return s == Active }
+
+func (s Toggle) Bool() bool { return s == Active }
+
+func (s Toggle) Default() bool { return s == Unknown }
+
+func (s *Toggle) Ensure(def Toggle) {
+	if *s == Unknown {
+		*s = def
+	}
+}
+
+func (s Toggle) Inactive() bool { return s == Inactive }
+
+func (s Toggle) Int() int { return int(s) }
+
+func (s Toggle) IsZero() bool { return s == Unknown }
+
+func (s Toggle) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.String())
+}
+
+func (s Toggle) MarshalText() ([]byte, error) {
+	return []byte(s.String()), nil
+}
+
+func (s Toggle) NotActive() bool { return s != Active }
 
 func (s *Toggle) Set(v any) error {
 	switch val := v.(type) {
@@ -49,22 +77,6 @@ func (s *Toggle) Set(v any) error {
 	return nil
 }
 
-func (s Toggle) Active() bool    { return s == Active }
-func (s Toggle) Inactive() bool  { return s == Inactive }
-func (s Toggle) NotActive() bool { return s != Active }
-
-func (s Toggle) Default() bool { return s == Unknown }
-func (s Toggle) Int() int      { return int(s) }
-func (s Toggle) Bool() bool    { return s == Active }
-func (s Toggle) IsZero() bool  { return s == Unknown }
-
-func (s Toggle) Toggle() Toggle {
-	if s.Inactive() {
-		return Active
-	}
-	return Inactive
-}
-
 func (s Toggle) String() string {
 	switch s {
 	case Active:
@@ -76,35 +88,11 @@ func (s Toggle) String() string {
 	}
 }
 
-func (s *Toggle) UnmarshalText(text []byte) error {
-	raw := strings.ToLower(strings.TrimSpace(string(text)))
-
-	switch raw {
-	case "on", "true", "enabled", "enable", "yes":
-		*s = Active
-		return nil
-	case "off", "false", "disabled", "disable", "no":
-		*s = Inactive
-		return nil
-	case "unknown", "default", "":
-		*s = Unknown
-		return nil
+func (s Toggle) Toggle() Toggle {
+	if s.Inactive() {
+		return Active
 	}
-
-	if i, err := strconv.Atoi(raw); err == nil {
-		*s = Toggle(i)
-		return nil
-	}
-
-	return fmt.Errorf("invalid status value: %s", raw)
-}
-
-func (s Toggle) MarshalText() ([]byte, error) {
-	return []byte(s.String()), nil
-}
-
-func (s Toggle) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.String())
+	return Inactive
 }
 
 func (s *Toggle) UnmarshalJSON(data []byte) error {
@@ -132,8 +120,25 @@ func (s *Toggle) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("invalid JSON status: %s", string(data))
 }
 
-func (s *Toggle) Ensure(def Toggle) {
-	if *s == Unknown {
-		*s = def
+func (s *Toggle) UnmarshalText(text []byte) error {
+	raw := strings.ToLower(strings.TrimSpace(string(text)))
+
+	switch raw {
+	case "on", "true", "enabled", "enable", "yes":
+		*s = Active
+		return nil
+	case "off", "false", "disabled", "disable", "no":
+		*s = Inactive
+		return nil
+	case "unknown", "default", "":
+		*s = Unknown
+		return nil
 	}
+
+	if i, err := strconv.Atoi(raw); err == nil {
+		*s = Toggle(i)
+		return nil
+	}
+
+	return fmt.Errorf("invalid status value: %s", raw)
 }

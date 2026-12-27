@@ -6,21 +6,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/hashicorp/memberlist"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/zero"
+
+	"github.com/agberohq/agbero/internal/pkg/security"
 )
 
 const (
-	tombstoneTTL = 24 * time.Hour
-	lockTTL      = 60 * time.Second
 	challengeTTL = 15 * time.Minute
-
+	lockTTL      = 60 * time.Second
 	// maxGossipMessage is the largest message that surely fits into one gossip
 	// packet (1400 bytes, less encryption and framing). memberlist never sends a
 	// queued message that is larger, so those go to each peer over TCP.
 	maxGossipMessage = 1024
+
+	tombstoneTTL = 24 * time.Hour
 )
 
 type delegate struct {
@@ -38,45 +39,6 @@ type delegate struct {
 	// secretTimes holds when each secret was last written, as far as this node
 	// knows. Without it, two nodes that join would each take the other's value.
 	secretTimes map[string]int64
-}
-
-// newDelegate initializes the state manager for gossip events.
-// It handles conflict resolution, payload decryption, and local application.
-func newDelegate(cfg Config, handler UpdateHandler, logger *ll.Logger, metrics Metrics, cipher *security.Cipher, configMgr *Distributor) *delegate {
-	if metrics == nil {
-		metrics = &RealMetrics{}
-	}
-	return &delegate{
-		store:          make(map[string]Envelope),
-		handler:        handler,
-		logger:         logger,
-		metrics:        metrics,
-		cipher:         cipher,
-		configMgr:      configMgr,
-		keeperSnapshot: cfg.KeeperSnapshot,
-		keeperWrite:    cfg.KeeperWrite,
-		secretTimes:    make(map[string]int64),
-	}
-}
-
-// NodeMeta is required by memberlist to share node metadata.
-// Currently returns an empty JSON object.
-func (d *delegate) NodeMeta(limit int) []byte {
-	return []byte("{}")
-}
-
-// NotifyMsg triggers when a cluster message is received.
-// Unmarshals the envelope and routes it to the application logic.
-func (d *delegate) NotifyMsg(b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	var env Envelope
-	if err := json.Unmarshal(b, &env); err != nil {
-		d.logger.Error("cluster: failed to unmarshal msg", "err", err)
-		return
-	}
-	d.apply(env, false)
 }
 
 // GetBroadcasts pulls pending updates for gossip dissemination.
@@ -198,36 +160,24 @@ func (d *delegate) MergeRemoteState(buf []byte, join bool) {
 	}
 }
 
-// newerSecrets picks the secrets of a peer that this node lacks or has in an older
-// version. When nobody knows which of two versions is newer, each node keeps its own.
-func (d *delegate) newerSecrets(received []Envelope) []Envelope {
-	var own map[string][]byte
-	if d.keeperSnapshot != nil {
-		own = d.keeperSnapshot()
-		defer func() {
-			for _, plaintext := range own {
-				zero.Bytes(plaintext)
-			}
-		}()
+// NodeMeta is required by memberlist to share node metadata.
+// Currently returns an empty JSON object.
+func (d *delegate) NodeMeta(limit int) []byte {
+	return []byte("{}")
+}
+
+// NotifyMsg triggers when a cluster message is received.
+// Unmarshals the envelope and routes it to the application logic.
+func (d *delegate) NotifyMsg(b []byte) {
+	if len(b) == 0 {
+		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var newer []Envelope
-	for _, env := range received {
-		if env.Op != OpSecret || len(env.Value) == 0 {
-			continue
-		}
-		known := max(d.secretTimes[env.Key], d.store[env.Key].Timestamp)
-		_, have := own[env.Key]
-		if env.Timestamp < known || (env.Timestamp == known && (have || known > 0)) {
-			continue
-		}
-		if env.Timestamp > 0 {
-			d.secretTimes[env.Key] = env.Timestamp
-		}
-		newer = append(newer, env)
+	var env Envelope
+	if err := json.Unmarshal(b, &env); err != nil {
+		d.logger.Error("cluster: failed to unmarshal msg", "err", err)
+		return
 	}
-	return newer
+	d.apply(env, false)
 }
 
 func (d *delegate) apply(env Envelope, local bool) {
@@ -322,6 +272,31 @@ func (d *delegate) apply(env Envelope, local bool) {
 	}
 }
 
+func (d *delegate) get(key string) ([]byte, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	env, ok := d.store[key]
+	if !ok || env.Op == OpDel {
+		return nil, false
+	}
+	if env.Op == OpLock && time.Since(time.Unix(0, env.Timestamp)) > lockTTL {
+		return nil, false
+	}
+	if env.Op == OpChallenge && time.Since(time.Unix(0, env.Timestamp)) > challengeTTL {
+		return nil, false
+	}
+	return env.Value, true
+}
+
+// getEnvelope extracts the full data wrapper for inspection.
+// Used for internal lock validation and timestamp checks.
+func (d *delegate) getEnvelope(key string) (Envelope, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	env, ok := d.store[key]
+	return env, ok
+}
+
 // handleCertUpdate processes a certificate payload.
 // Decrypts the private key and delegates the certificate installation.
 func (d *delegate) handleCertUpdate(env Envelope) {
@@ -401,6 +376,38 @@ func (d *delegate) handleSecretUpdate(env Envelope) {
 	d.logger.Fields("key", env.Key).Debug("cluster: keeper secret synced from peer broadcast")
 }
 
+// newerSecrets picks the secrets of a peer that this node lacks or has in an older
+// version. When nobody knows which of two versions is newer, each node keeps its own.
+func (d *delegate) newerSecrets(received []Envelope) []Envelope {
+	var own map[string][]byte
+	if d.keeperSnapshot != nil {
+		own = d.keeperSnapshot()
+		defer func() {
+			for _, plaintext := range own {
+				zero.Bytes(plaintext)
+			}
+		}()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var newer []Envelope
+	for _, env := range received {
+		if env.Op != OpSecret || len(env.Value) == 0 {
+			continue
+		}
+		known := max(d.secretTimes[env.Key], d.store[env.Key].Timestamp)
+		_, have := own[env.Key]
+		if env.Timestamp < known || (env.Timestamp == known && (have || known > 0)) {
+			continue
+		}
+		if env.Timestamp > 0 {
+			d.secretTimes[env.Key] = env.Timestamp
+		}
+		newer = append(newer, env)
+	}
+	return newer
+}
+
 func (d *delegate) pruneTombstones() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -433,6 +440,25 @@ func (d *delegate) pruneTombstones() {
 	}
 }
 
+// newDelegate initializes the state manager for gossip events.
+// It handles conflict resolution, payload decryption, and local application.
+func newDelegate(cfg Config, handler UpdateHandler, logger *ll.Logger, metrics Metrics, cipher *security.Cipher, configMgr *Distributor) *delegate {
+	if metrics == nil {
+		metrics = &RealMetrics{}
+	}
+	return &delegate{
+		store:          make(map[string]Envelope),
+		handler:        handler,
+		logger:         logger,
+		metrics:        metrics,
+		cipher:         cipher,
+		configMgr:      configMgr,
+		keeperSnapshot: cfg.KeeperSnapshot,
+		keeperWrite:    cfg.KeeperWrite,
+		secretTimes:    make(map[string]int64),
+	}
+}
+
 // routeExpired reports whether a route registered with a TTL has run out.
 func routeExpired(value []byte) bool {
 	var route struct {
@@ -442,29 +468,4 @@ func routeExpired(value []byte) bool {
 		return false
 	}
 	return !route.ExpiresAt.IsZero() && time.Now().After(route.ExpiresAt)
-}
-
-func (d *delegate) get(key string) ([]byte, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	env, ok := d.store[key]
-	if !ok || env.Op == OpDel {
-		return nil, false
-	}
-	if env.Op == OpLock && time.Since(time.Unix(0, env.Timestamp)) > lockTTL {
-		return nil, false
-	}
-	if env.Op == OpChallenge && time.Since(time.Unix(0, env.Timestamp)) > challengeTTL {
-		return nil, false
-	}
-	return env.Value, true
-}
-
-// getEnvelope extracts the full data wrapper for inspection.
-// Used for internal lock validation and timestamp checks.
-func (d *delegate) getEnvelope(key string) (Envelope, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	env, ok := d.store[key]
-	return env, ok
 }

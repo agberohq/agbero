@@ -3,11 +3,11 @@ package cluster
 import "sync/atomic"
 
 type Metrics interface {
-	IncUpdatesReceived()
-	IncUpdatesIgnored()
 	IncDeletes()
 	IncJoin()
 	IncLeave()
+	IncUpdatesIgnored()
+	IncUpdatesReceived()
 	Snapshot() map[string]uint64
 }
 
@@ -23,14 +23,6 @@ func NewMetrics() *RealMetrics {
 	return &RealMetrics{}
 }
 
-func (m *RealMetrics) IncUpdatesReceived() {
-	m.updatesReceived.Add(1)
-}
-
-func (m *RealMetrics) IncUpdatesIgnored() {
-	m.updatesIgnored.Add(1)
-}
-
 func (m *RealMetrics) IncDeletes() {
 	m.deletes.Add(1)
 }
@@ -41,6 +33,14 @@ func (m *RealMetrics) IncJoin() {
 
 func (m *RealMetrics) IncLeave() {
 	m.leaves.Add(1)
+}
+
+func (m *RealMetrics) IncUpdatesIgnored() {
+	m.updatesIgnored.Add(1)
+}
+
+func (m *RealMetrics) IncUpdatesReceived() {
+	m.updatesReceived.Add(1)
 }
 
 func (m *RealMetrics) Snapshot() map[string]uint64 {

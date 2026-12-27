@@ -19,12 +19,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agberohq/keeper"
+	"github.com/agberohq/oshodi"
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/olekukonko/mappo"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/agberohq/agbero/internal/hub/secrets"
-	"github.com/agberohq/agbero/internal/pkg/update"
-
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/handlers"
@@ -35,6 +39,7 @@ import (
 	"github.com/agberohq/agbero/internal/hub/orchestrator"
 	relayhub "github.com/agberohq/agbero/internal/hub/relay"
 	"github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/hub/tlss"
 	"github.com/agberohq/agbero/internal/middleware/firewall"
 	"github.com/agberohq/agbero/internal/operation/api"
@@ -43,13 +48,14 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/agbero/internal/pkg/telemetry"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/agberohq/keeper"
-	"github.com/agberohq/oshodi"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/olekukonko/mappo"
+	"github.com/agberohq/agbero/internal/pkg/update"
 )
+
+type controlRevokeRequest struct {
+	JTI       string    `json:"jti"`
+	Service   string    `json:"service"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
 
 type Server struct {
 	configPath string
@@ -121,25 +127,6 @@ func NewServer(opts ...Option) *Server {
 	return s
 }
 
-// clusterNodeName names this node in the cluster, or returns "" to leave that to
-// the cluster manager. Names must be unique, so the admin address serves only if it
-// identifies the machine; its default is a loopback address, the same on every node.
-func clusterNodeName(global *alaye.Global) string {
-	host, _, err := net.SplitHostPort(global.Admin.Address)
-	ip := net.ParseIP(host)
-	local := host == "" || host == def.LocalhostExact || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified()))
-	if err == nil && !local {
-		return global.Admin.Address
-	}
-	return ""
-}
-
-func (s *Server) OnClusterChange(key string, value []byte, deleted bool) {
-	if s.hostManager != nil {
-		s.hostManager.OnClusterChange(key, value, deleted)
-	}
-}
-
 func (s *Server) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
 	if s.tlsManager != nil {
 		return s.tlsManager.ApplyClusterCertificate(domain, certPEM, keyPEM)
@@ -151,6 +138,324 @@ func (s *Server) OnClusterChallenge(token, keyAuth string, deleted bool) {
 	if s.tlsManager != nil {
 		s.tlsManager.ApplyClusterChallenge(token, keyAuth, deleted)
 	}
+}
+
+func (s *Server) OnClusterChange(key string, value []byte, deleted bool) {
+	if s.hostManager != nil {
+		s.hostManager.OnClusterChange(key, value, deleted)
+	}
+}
+
+func (s *Server) Reload() {
+	// The config watcher, a signal and the admin API can all ask for a reload;
+	// overlapping runs would each swap the relay and listener state.
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	s.mu.RLock()
+	configPath := s.configPath
+	s.mu.RUnlock()
+
+	if configPath == "" {
+		s.logger.Warn("reload requested but no config path is set")
+		return
+	}
+
+	sha, err := s.configComputeSHA()
+	if err != nil {
+		s.logger.Fields("err", err).Error("reload: failed to hash config")
+		return
+	}
+
+	s.mu.RLock()
+	currentSHA := s.configSHA
+	currentGlobal := s.global
+	s.mu.RUnlock()
+
+	if sha == currentSHA {
+		s.logger.Info("reload: config unchanged")
+		return
+	}
+
+	global, err := parser.LoadGlobal(configPath)
+	if err != nil {
+		s.logger.Fields("err", err).Error("reload: failed to parse config, keeping existing config")
+		return
+	}
+
+	if currentGlobal.Logging.Diff.Active() {
+		for _, v := range zulu.Diff(currentGlobal, global) {
+			s.logger.Debug(v)
+		}
+	}
+
+	absConfigPath, _ := filepath.Abs(configPath)
+	woos.DefaultApply(global, absConfigPath)
+
+	if err := s.hostManager.ReloadFull(); err != nil {
+		s.logger.Fields("err", err).Error("reload: failed to reload hosts")
+	}
+
+	var newSharedState woos.SharedState
+	if global.Gossip.SharedState.Enabled.Active() && global.Gossip.SharedState.Driver == "redis" {
+		ss, err := cluster.NewRedisSharedState(global.Gossip.SharedState.Redis)
+		if err == nil {
+			newSharedState = ss
+			s.logger.Info("redis shared state reloaded")
+		} else {
+			s.logger.Error("failed to reload redis shared state", "err", err)
+		}
+	}
+
+	var trustedProxies []string
+	if global.Security.Enabled.Active() {
+		trustedProxies = global.Security.Allow.Proxies
+	}
+	ipMgr := zulu.NewIPManager(trustedProxies)
+
+	newTLSManager := tlss.NewManager(s.logger, s.hostManager, global, s.keeperStore)
+	if s.clusterManager != nil {
+		newTLSManager.SetUpdateCallback(func(domain string, certPEM, keyPEM []byte) {
+			_ = s.clusterManager.BroadcastCert(domain, certPEM, keyPEM)
+		})
+		newTLSManager.SetCluster(s.clusterManager)
+	}
+
+	// Bring the relays in line before the traffic manager, so the dispatcher it
+	// is given covers them.
+	hosts, _ := s.hostManager.LoadAll()
+	s.syncRelay()
+
+	// Rebuild tunnel pools from the reloaded global config.
+	var reloadedTunnelPools map[string]*tunnel.Pool
+	reloadedTunnelPools, err = buildTunnelPools(global.Tunnels, s.logger)
+	if err != nil {
+		s.logger.Fields("err", err).Error("reload: failed to build tunnel pools, keeping existing config")
+		if newSharedState != nil {
+			_ = newSharedState.Close()
+		}
+		newTLSManager.Close()
+		return
+	}
+
+	tmCfg := handlers.ManagerConfig{
+		Global:      global,
+		HostManager: s.hostManager,
+		Resource:    s.resource,
+		IPMgr:       ipMgr,
+		CookManager: s.cookManager,
+		TLSManager:  newTLSManager,
+		SharedState: newSharedState,
+		OrchManager: s.orchManager,
+		TunnelPools: reloadedTunnelPools,
+		Relay:       s.relayDispatcher,
+	}
+
+	s.mu.RLock()
+	oldTrafficManagerForFirewall := s.trafficManager
+	s.mu.RUnlock()
+
+	// Hand the open firewall database to the replacement manager instead of
+	// closing it here: bolt holds an exclusive file lock, so the file can only be
+	// reopened after the old engine is closed — but the old listeners are still
+	// draining in-flight requests through that engine. Sharing the store keeps
+	// bans working (and persistent) for both engines across the swap; ownership is
+	// reference counted and the last manager to close releases the file.
+	if oldTrafficManagerForFirewall != nil {
+		tmCfg.FirewallStore = oldTrafficManagerForFirewall.FirewallStore()
+	}
+
+	newTM, err := handlers.NewManager(tmCfg)
+	if err != nil {
+		s.logger.Fields("err", err).Error("reload: failed to create traffic manager, keeping existing config")
+		if newSharedState != nil {
+			_ = newSharedState.Close()
+		}
+		newTLSManager.Close()
+		return
+	}
+
+	newListeners := newTM.BuildListeners()
+
+	// Take the sockets before the old listeners let go of them; otherwise every
+	// reload refuses connections until the ports are bound again. A listener that
+	// cannot bind yet (an address the old config holds in another form) is
+	// retried below once the old one has stopped.
+	for _, l := range newListeners {
+		if b, ok := l.(handlers.Binder); ok {
+			if err := b.Bind(); err != nil {
+				s.logger.Fields("err", err, "bind", l.Addr(), "proto", l.Kind()).Debug("reload: socket not free yet, will retry")
+			}
+		}
+	}
+
+	s.mu.Lock()
+	oldListeners := s.listeners
+	oldTrafficManager := s.trafficManager
+	oldSharedState := s.sharedState
+	oldTLSManager := s.tlsManager
+
+	s.global = global
+	s.configSHA = sha
+	s.sharedState = newSharedState
+
+	s.resource.UpdateGlobal(s.global.Env)
+
+	s.tlsManager = newTLSManager
+
+	s.trafficManager = newTM
+	s.firewall = newTM.Firewall()
+	s.listeners = newListeners
+	s.mu.Unlock()
+
+	s.apiShared.Relay = s.relayDispatcher
+	s.apiShared.UpdateState(&api.ActiveState{
+		Global:   global,
+		Firewall: newTM.Firewall(),
+		TLSS:     newTLSManager,
+	})
+
+	if global.Admin.TOTP.Enabled.Active() && s.totpHandler == nil {
+		s.totpHandler = api.NewTOTP(s.apiShared)
+	}
+
+	validKeys := make(map[alaye.Key]bool)
+	validRouteKeys := make(map[string]bool)
+
+	for domain, h := range hosts {
+		for _, r := range h.Routes {
+			validRouteKeys[newTM.RouteKey(&r, h)] = true
+			if r.Backends.Enabled.Active() {
+				for _, srv := range r.Backends.Servers {
+					validKeys[r.KeyBackend(domain, srv.Address.String())] = true
+				}
+			}
+
+			if r.Serverless.Enabled.Active() {
+				for _, rp := range r.Serverless.Replay {
+					validKeys[r.KeyReplay(domain, rp.Name)] = true
+				}
+				for _, wk := range r.Serverless.Workers {
+					validKeys[r.KeyWorker(domain, wk.Name)] = true
+				}
+			}
+		}
+		for _, proxy := range h.Proxies {
+			for _, srv := range proxy.Backends {
+				validKeys[proxy.BackendKey(srv.Address.String())] = true
+			}
+		}
+	}
+
+	s.resource.Metrics.Prune(validKeys)
+
+	if s.cookManager != nil {
+		validGitIDs := make(map[string]bool)
+		seenGitConfigs := make(map[string]alaye.Git)
+		for _, hcfg := range hosts {
+			for _, r := range hcfg.Routes {
+				if r.Web.Git.Enabled.Active() {
+					validGitIDs[r.Web.Git.ID] = true
+					s.registerGitConfig(r.Web.Git, seenGitConfigs)
+				}
+				for _, mount := range r.Web.Mounts {
+					if mount.Git.Enabled.Active() {
+						validGitIDs[mount.Git.ID] = true
+						s.registerGitConfig(mount.Git, seenGitConfigs)
+					}
+				}
+				if r.Serverless.Git.Enabled.Active() {
+					if !s.global.Security.Allow.ServerlessGit.Active() {
+						s.logger.Fields("git_id", r.Serverless.Git.ID).Error(
+							"serverless git route ignored: serverless_git is not set in security block",
+						)
+					} else {
+						validGitIDs[r.Serverless.Git.ID] = true
+						s.registerGitConfig(r.Serverless.Git, seenGitConfigs)
+					}
+				}
+			}
+		}
+		s.cookManager.Prune(validGitIDs)
+	}
+
+	var staleRoutes []string
+	s.resource.RouteCache.Range(func(k string, it *mappo.Item) bool {
+		if !validRouteKeys[k] {
+			staleRoutes = append(staleRoutes, k)
+		}
+		return true
+	})
+	for _, k := range staleRoutes {
+		s.resource.RouteCache.Delete(k)
+		if s.resource.Reaper != nil {
+			s.resource.Reaper.Remove(k)
+		}
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), def.DefaultReloadDrainTimeout)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		for _, l := range oldListeners {
+			wg.Add(1)
+			go func(oldListener handlers.Listener) {
+				defer wg.Done()
+				if err := oldListener.Stop(ctx); err != nil {
+					s.logger.Fields("bind", oldListener.Addr(), "proto", oldListener.Kind(), "err", err).
+						Warn("old listener did not drain cleanly")
+				}
+			}(l)
+		}
+		wg.Wait()
+
+		// Close the old firewall database only after all old listeners have
+		// stopped. Moving CloseFirewall() to here (from before NewManager)
+		// closes the race window where in-flight requests on the old listeners
+		// could hit a closed bbolt database and panic with "database not open".
+		//if oldTrafficManagerForFirewall != nil {
+		//	oldTrafficManagerForFirewall.CloseFirewall()
+		//}
+
+		oldTLSManager.Close()
+
+		if oldTrafficManager != nil {
+			oldTrafficManager.Close()
+		}
+
+		if oldSharedState != nil {
+			_ = oldSharedState.Close()
+		}
+	}()
+
+	for _, l := range newListeners {
+		go func(listener handlers.Listener) {
+			s.logger.Fields("bind", listener.Addr(), "proto", listener.Kind()).Info("reloaded listener")
+			// Sockets are shared across reloads; this only covers an address the
+			// old config held in another form, until its listener has drained.
+			deadline := time.Now().Add(2 * def.DefaultReloadDrainTimeout)
+			for {
+				err := listener.Start()
+				if err != nil {
+					errStr := err.Error()
+
+					if strings.Contains(errStr, "address already in use") || strings.Contains(errStr, "Only one usage") {
+						if time.Now().Before(deadline) {
+							time.Sleep(100 * time.Millisecond)
+							continue
+						}
+					}
+					if !errors.Is(err, http.ErrServerClosed) {
+						s.logger.Fields("err", err, "bind", listener.Addr()).Error("reloaded listener failed")
+					}
+				}
+				break
+			}
+		}(l)
+	}
+
+	s.logger.Info("configuration reloaded successfully")
 }
 
 func (s *Server) Start(configPath string) error {
@@ -501,316 +806,155 @@ func (s *Server) Start(configPath string) error {
 	return nil
 }
 
-func (s *Server) Reload() {
-	// The config watcher, a signal and the admin API can all ask for a reload;
-	// overlapping runs would each swap the relay and listener state.
-	s.reloadMu.Lock()
-	defer s.reloadMu.Unlock()
+func (s *Server) configComputeSHA() (string, error) {
+	hasher := sha256.New()
 
 	s.mu.RLock()
 	configPath := s.configPath
+	var hostDir string
+	if s.global != nil {
+		hostDir = s.global.Storage.HostsDir.Path()
+	}
 	s.mu.RUnlock()
 
-	if configPath == "" {
-		s.logger.Warn("reload requested but no config path is set")
-		return
-	}
-
-	sha, err := s.configComputeSHA()
+	mainData, err := os.ReadFile(configPath)
 	if err != nil {
-		s.logger.Fields("err", err).Error("reload: failed to hash config")
-		return
+		return "", err
 	}
+	hasher.Write(mainData)
 
-	s.mu.RLock()
-	currentSHA := s.configSHA
-	currentGlobal := s.global
-	s.mu.RUnlock()
-
-	if sha == currentSHA {
-		s.logger.Info("reload: config unchanged")
-		return
-	}
-
-	global, err := parser.LoadGlobal(configPath)
+	entries, err := os.ReadDir(hostDir)
 	if err != nil {
-		s.logger.Fields("err", err).Error("reload: failed to parse config, keeping existing config")
-		return
+		return hex.EncodeToString(hasher.Sum(nil)), nil
 	}
 
-	if currentGlobal.Logging.Diff.Active() {
-		for _, v := range zulu.Diff(currentGlobal, global) {
-			s.logger.Debug(v)
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			files = append(files, e.Name())
 		}
 	}
+	sort.Strings(files)
 
-	absConfigPath, _ := filepath.Abs(configPath)
-	woos.DefaultApply(global, absConfigPath)
-
-	if err := s.hostManager.ReloadFull(); err != nil {
-		s.logger.Fields("err", err).Error("reload: failed to reload hosts")
+	for _, name := range files {
+		path := filepath.Join(hostDir, name)
+		data, _ := os.ReadFile(path)
+		hasher.Write([]byte(name))
+		hasher.Write(data)
 	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
 
-	var newSharedState woos.SharedState
-	if global.Gossip.SharedState.Enabled.Active() && global.Gossip.SharedState.Driver == "redis" {
-		ss, err := cluster.NewRedisSharedState(global.Gossip.SharedState.Redis)
-		if err == nil {
-			newSharedState = ss
-			s.logger.Info("redis shared state reloaded")
-		} else {
-			s.logger.Error("failed to reload redis shared state", "err", err)
+func (s *Server) controlRevoke(_ context.Context, raw json.RawMessage) (any, error) {
+	if s.revokeStore == nil {
+		return nil, errors.New("revocation store unavailable")
+	}
+	var req controlRevokeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	if req.JTI == "" {
+		return nil, errors.New("jti is required")
+	}
+	if req.ExpiresAt.IsZero() {
+		req.ExpiresAt = time.Now().Add(def.DefaultControlRevokeTTL)
+	}
+	if err := s.revokeStore.Revoke(req.JTI, req.Service, req.ExpiresAt); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) keeperSnapshot() map[string][]byte {
+	out := make(map[string][]byte)
+	for _, scheme := range []string{"vault", "default"} {
+		namespaces, err := s.keeperStore.ListNamespacesInSchemeFull(scheme)
+		if err != nil {
+			s.logger.Fields("scheme", scheme, "err", err).Warn("cluster: keeper snapshot could not list namespaces")
+			continue
 		}
-	}
-
-	var trustedProxies []string
-	if global.Security.Enabled.Active() {
-		trustedProxies = global.Security.Allow.Proxies
-	}
-	ipMgr := zulu.NewIPManager(trustedProxies)
-
-	newTLSManager := tlss.NewManager(s.logger, s.hostManager, global, s.keeperStore)
-	if s.clusterManager != nil {
-		newTLSManager.SetUpdateCallback(func(domain string, certPEM, keyPEM []byte) {
-			_ = s.clusterManager.BroadcastCert(domain, certPEM, keyPEM)
-		})
-		newTLSManager.SetCluster(s.clusterManager)
-	}
-
-	// Bring the relays in line before the traffic manager, so the dispatcher it
-	// is given covers them.
-	hosts, _ := s.hostManager.LoadAll()
-	s.syncRelay()
-
-	// Rebuild tunnel pools from the reloaded global config.
-	var reloadedTunnelPools map[string]*tunnel.Pool
-	reloadedTunnelPools, err = buildTunnelPools(global.Tunnels, s.logger)
-	if err != nil {
-		s.logger.Fields("err", err).Error("reload: failed to build tunnel pools, keeping existing config")
-		if newSharedState != nil {
-			_ = newSharedState.Close()
-		}
-		newTLSManager.Close()
-		return
-	}
-
-	tmCfg := handlers.ManagerConfig{
-		Global:      global,
-		HostManager: s.hostManager,
-		Resource:    s.resource,
-		IPMgr:       ipMgr,
-		CookManager: s.cookManager,
-		TLSManager:  newTLSManager,
-		SharedState: newSharedState,
-		OrchManager: s.orchManager,
-		TunnelPools: reloadedTunnelPools,
-		Relay:       s.relayDispatcher,
-	}
-
-	s.mu.RLock()
-	oldTrafficManagerForFirewall := s.trafficManager
-	s.mu.RUnlock()
-
-	// Hand the open firewall database to the replacement manager instead of
-	// closing it here: bolt holds an exclusive file lock, so the file can only be
-	// reopened after the old engine is closed — but the old listeners are still
-	// draining in-flight requests through that engine. Sharing the store keeps
-	// bans working (and persistent) for both engines across the swap; ownership is
-	// reference counted and the last manager to close releases the file.
-	if oldTrafficManagerForFirewall != nil {
-		tmCfg.FirewallStore = oldTrafficManagerForFirewall.FirewallStore()
-	}
-
-	newTM, err := handlers.NewManager(tmCfg)
-	if err != nil {
-		s.logger.Fields("err", err).Error("reload: failed to create traffic manager, keeping existing config")
-		if newSharedState != nil {
-			_ = newSharedState.Close()
-		}
-		newTLSManager.Close()
-		return
-	}
-
-	newListeners := newTM.BuildListeners()
-
-	// Take the sockets before the old listeners let go of them; otherwise every
-	// reload refuses connections until the ports are bound again. A listener that
-	// cannot bind yet (an address the old config holds in another form) is
-	// retried below once the old one has stopped.
-	for _, l := range newListeners {
-		if b, ok := l.(handlers.Binder); ok {
-			if err := b.Bind(); err != nil {
-				s.logger.Fields("err", err, "bind", l.Addr(), "proto", l.Kind()).Debug("reload: socket not free yet, will retry")
+		for _, ns := range namespaces {
+			if ns == "__default__" {
+				continue
 			}
-		}
-	}
-
-	s.mu.Lock()
-	oldListeners := s.listeners
-	oldTrafficManager := s.trafficManager
-	oldSharedState := s.sharedState
-	oldTLSManager := s.tlsManager
-
-	s.global = global
-	s.configSHA = sha
-	s.sharedState = newSharedState
-
-	s.resource.UpdateGlobal(s.global.Env)
-
-	s.tlsManager = newTLSManager
-
-	s.trafficManager = newTM
-	s.firewall = newTM.Firewall()
-	s.listeners = newListeners
-	s.mu.Unlock()
-
-	s.apiShared.Relay = s.relayDispatcher
-	s.apiShared.UpdateState(&api.ActiveState{
-		Global:   global,
-		Firewall: newTM.Firewall(),
-		TLSS:     newTLSManager,
-	})
-
-	if global.Admin.TOTP.Enabled.Active() && s.totpHandler == nil {
-		s.totpHandler = api.NewTOTP(s.apiShared)
-	}
-
-	validKeys := make(map[alaye.Key]bool)
-	validRouteKeys := make(map[string]bool)
-
-	for domain, h := range hosts {
-		for _, r := range h.Routes {
-			validRouteKeys[newTM.RouteKey(&r, h)] = true
-			if r.Backends.Enabled.Active() {
-				for _, srv := range r.Backends.Servers {
-					validKeys[r.KeyBackend(domain, srv.Address.String())] = true
-				}
+			keys, err := s.keeperStore.ListNamespacedFull(scheme, ns)
+			if err != nil {
+				s.logger.Fields("scheme", scheme, "ns", ns, "err", err).Warn("cluster: keeper snapshot could not list keys")
+				continue
 			}
-
-			if r.Serverless.Enabled.Active() {
-				for _, rp := range r.Serverless.Replay {
-					validKeys[r.KeyReplay(domain, rp.Name)] = true
+			for _, k := range keys {
+				fullKey := ns + "/" + k
+				if scheme == "vault" {
+					fullKey = "vault://" + fullKey
 				}
-				for _, wk := range r.Serverless.Workers {
-					validKeys[r.KeyWorker(domain, wk.Name)] = true
-				}
-			}
-		}
-		for _, proxy := range h.Proxies {
-			for _, srv := range proxy.Backends {
-				validKeys[proxy.BackendKey(srv.Address.String())] = true
-			}
-		}
-	}
-
-	s.resource.Metrics.Prune(validKeys)
-
-	if s.cookManager != nil {
-		validGitIDs := make(map[string]bool)
-		seenGitConfigs := make(map[string]alaye.Git)
-		for _, hcfg := range hosts {
-			for _, r := range hcfg.Routes {
-				if r.Web.Git.Enabled.Active() {
-					validGitIDs[r.Web.Git.ID] = true
-					s.registerGitConfig(r.Web.Git, seenGitConfigs)
-				}
-				for _, mount := range r.Web.Mounts {
-					if mount.Git.Enabled.Active() {
-						validGitIDs[mount.Git.ID] = true
-						s.registerGitConfig(mount.Git, seenGitConfigs)
-					}
-				}
-				if r.Serverless.Git.Enabled.Active() {
-					if !s.global.Security.Allow.ServerlessGit.Active() {
-						s.logger.Fields("git_id", r.Serverless.Git.ID).Error(
-							"serverless git route ignored: serverless_git is not set in security block",
-						)
-					} else {
-						validGitIDs[r.Serverless.Git.ID] = true
-						s.registerGitConfig(r.Serverless.Git, seenGitConfigs)
-					}
-				}
-			}
-		}
-		s.cookManager.Prune(validGitIDs)
-	}
-
-	var staleRoutes []string
-	s.resource.RouteCache.Range(func(k string, it *mappo.Item) bool {
-		if !validRouteKeys[k] {
-			staleRoutes = append(staleRoutes, k)
-		}
-		return true
-	})
-	for _, k := range staleRoutes {
-		s.resource.RouteCache.Delete(k)
-		if s.resource.Reaper != nil {
-			s.resource.Reaper.Remove(k)
-		}
-	}
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), def.DefaultReloadDrainTimeout)
-		defer cancel()
-
-		var wg sync.WaitGroup
-		for _, l := range oldListeners {
-			wg.Add(1)
-			go func(oldListener handlers.Listener) {
-				defer wg.Done()
-				if err := oldListener.Stop(ctx); err != nil {
-					s.logger.Fields("bind", oldListener.Addr(), "proto", oldListener.Kind(), "err", err).
-						Warn("old listener did not drain cleanly")
-				}
-			}(l)
-		}
-		wg.Wait()
-
-		// Close the old firewall database only after all old listeners have
-		// stopped. Moving CloseFirewall() to here (from before NewManager)
-		// closes the race window where in-flight requests on the old listeners
-		// could hit a closed bbolt database and panic with "database not open".
-		//if oldTrafficManagerForFirewall != nil {
-		//	oldTrafficManagerForFirewall.CloseFirewall()
-		//}
-
-		oldTLSManager.Close()
-
-		if oldTrafficManager != nil {
-			oldTrafficManager.Close()
-		}
-
-		if oldSharedState != nil {
-			_ = oldSharedState.Close()
-		}
-	}()
-
-	for _, l := range newListeners {
-		go func(listener handlers.Listener) {
-			s.logger.Fields("bind", listener.Addr(), "proto", listener.Kind()).Info("reloaded listener")
-			// Sockets are shared across reloads; this only covers an address the
-			// old config held in another form, until its listener has drained.
-			deadline := time.Now().Add(2 * def.DefaultReloadDrainTimeout)
-			for {
-				err := listener.Start()
+				val, err := s.keeperStore.Get(fullKey)
 				if err != nil {
-					errStr := err.Error()
-
-					if strings.Contains(errStr, "address already in use") || strings.Contains(errStr, "Only one usage") {
-						if time.Now().Before(deadline) {
-							time.Sleep(100 * time.Millisecond)
-							continue
-						}
-					}
-					if !errors.Is(err, http.ErrServerClosed) {
-						s.logger.Fields("err", err, "bind", listener.Addr()).Error("reloaded listener failed")
-					}
+					s.logger.Fields("key", fullKey, "err", err).Warn("cluster: keeper snapshot skipping unreadable key")
+					continue
 				}
-				break
+				out[fullKey] = val
 			}
-		}(l)
+		}
 	}
+	s.logger.Fields("keys", len(out)).Info("cluster: keeper snapshot prepared for join sync")
+	return out
+}
 
-	s.logger.Info("configuration reloaded successfully")
+func (s *Server) keeperWrite(key string, value []byte) {
+	if value == nil {
+		// nil signals deletion — propagated from OpSecret delete broadcast.
+		if err := s.keeperStore.Delete(key); err != nil {
+			s.logger.Fields("key", key, "err", err).Warn("cluster: keeper sync could not delete key")
+		} else {
+			s.logger.Fields("key", key).Debug("cluster: keeper secret deleted from peer broadcast")
+		}
+		return
+	}
+	if err := s.keeperStore.EnsureBucket(key); err != nil {
+		s.logger.Fields("key", key, "err", err).Warn("cluster: keeper sync could not ensure bucket")
+		return
+	}
+	if err := s.keeperStore.Set(key, value); err != nil {
+		s.logger.Fields("key", key, "err", err).Error("cluster: keeper sync failed to write secret")
+		return
+	}
+	s.logger.Fields("key", key).Debug("cluster: keeper secret synced from join")
+}
+
+func (s *Server) registerGitConfig(cfg alaye.Git, seen map[string]alaye.Git) {
+	gitID := cfg.ID
+	if existing, exists := seen[gitID]; exists {
+
+		if existing.URL != cfg.URL || existing.Branch != cfg.Branch ||
+			existing.WorkDir != cfg.WorkDir || existing.Mode != cfg.Mode {
+			s.logger.Fields("id", gitID).Warn("server: git ID collision with differing configurations, skipping duplicate")
+		}
+		return
+	}
+	seen[gitID] = cfg
+	if err := s.cookManager.Register(gitID, cfg); err != nil {
+		s.logger.Fields("id", gitID, "err", err).Error("failed to register git cook")
+	}
+}
+
+// relayCertificate serves relay TLS from whichever TLS manager is current, since
+// a relay listener outlives the manager it was started with.
+func (s *Server) relayCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	s.mu.RLock()
+	m := s.tlsManager
+	s.mu.RUnlock()
+	return m.GetCertificate(hello)
+}
+
+func (s *Server) serverWatchConfig() {
+	for {
+		select {
+		case <-s.hostManager.Changed():
+			s.Reload()
+		case <-s.shutdown.Done():
+			return
+		}
+	}
 }
 
 func (s *Server) shutdownImpl(ctx context.Context) error {
@@ -864,184 +1008,6 @@ func (s *Server) shutdownImpl(ctx context.Context) error {
 	return firstErr
 }
 
-type controlRevokeRequest struct {
-	JTI       string    `json:"jti"`
-	Service   string    `json:"service"`
-	ExpiresAt time.Time `json:"expires_at"`
-}
-
-func (s *Server) controlRevoke(_ context.Context, raw json.RawMessage) (any, error) {
-	if s.revokeStore == nil {
-		return nil, errors.New("revocation store unavailable")
-	}
-	var req controlRevokeRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, err
-	}
-	if req.JTI == "" {
-		return nil, errors.New("jti is required")
-	}
-	if req.ExpiresAt.IsZero() {
-		req.ExpiresAt = time.Now().Add(def.DefaultControlRevokeTTL)
-	}
-	if err := s.revokeStore.Revoke(req.JTI, req.Service, req.ExpiresAt); err != nil {
-		return nil, err
-	}
-	return map[string]bool{"ok": true}, nil
-}
-
-func (s *Server) configComputeSHA() (string, error) {
-	hasher := sha256.New()
-
-	s.mu.RLock()
-	configPath := s.configPath
-	var hostDir string
-	if s.global != nil {
-		hostDir = s.global.Storage.HostsDir.Path()
-	}
-	s.mu.RUnlock()
-
-	mainData, err := os.ReadFile(configPath)
-	if err != nil {
-		return "", err
-	}
-	hasher.Write(mainData)
-
-	entries, err := os.ReadDir(hostDir)
-	if err != nil {
-		return hex.EncodeToString(hasher.Sum(nil)), nil
-	}
-
-	var files []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			files = append(files, e.Name())
-		}
-	}
-	sort.Strings(files)
-
-	for _, name := range files {
-		path := filepath.Join(hostDir, name)
-		data, _ := os.ReadFile(path)
-		hasher.Write([]byte(name))
-		hasher.Write(data)
-	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
-}
-
-func (s *Server) tlsValidate() error {
-	hosts, _ := s.hostManager.LoadAll()
-	for domain, h := range hosts {
-		if h.TLS.Mode == def.ModeLocalCert && h.TLS.Local.Enabled.Active() {
-			if _, err := tls.LoadX509KeyPair(h.TLS.Local.CertFile, h.TLS.Local.KeyFile); err != nil {
-				return fmt.Errorf("tls: host %q: %w", domain, err)
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Server) serverWatchConfig() {
-	for {
-		select {
-		case <-s.hostManager.Changed():
-			s.Reload()
-		case <-s.shutdown.Done():
-			return
-		}
-	}
-}
-
-// stopRelay tears down the active relay listeners and agent loops.
-func (s *Server) stopRelay() {
-	s.mu.Lock()
-	agents, servers := s.relayAgents, s.relayServers
-	s.relayAgents, s.relayServers, s.relayDispatcher = nil, nil, nil
-	s.mu.Unlock()
-	for _, cancel := range agents {
-		cancel()
-	}
-	for _, rs := range servers {
-		_ = rs.Close()
-	}
-}
-
-// relayCertificate serves relay TLS from whichever TLS manager is current, since
-// a relay listener outlives the manager it was started with.
-func (s *Server) relayCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	s.mu.RLock()
-	m := s.tlsManager
-	s.mu.RUnlock()
-	return m.GetCertificate(hello)
-}
-
-// syncRelay makes the running relay listeners and agents match the loaded hosts.
-// Restarting one drops every tunnel through it, so those whose configuration has
-// not changed are left alone. Relay-only hosts are valid and have no normal
-// routes.
-func (s *Server) syncRelay() {
-	canonical, err := s.hostManager.LoadCanonical()
-	if err != nil {
-		s.logger.Fields("err", err).Error("relay: failed to load hosts, keeping current relays")
-		return
-	}
-	hosts := make([]*alaye.Host, 0, len(canonical))
-	for _, id := range slices.Sorted(maps.Keys(canonical)) {
-		if h := canonical[id]; h != nil && len(h.Domains) > 0 {
-			hosts = append(hosts, h)
-		}
-	}
-	s.syncRelayServers(hosts)
-	s.syncRelayAgents(hosts)
-}
-
-func (s *Server) syncRelayServers(hosts []*alaye.Host) {
-	type wanted struct {
-		host  *alaye.Host
-		relay alaye.Relay
-	}
-	want := make(map[string]wanted)
-	var order []string
-	for _, hcfg := range hosts {
-		for _, rcfg := range hcfg.Relays {
-			key := alaye.Fingerprint(hcfg.Domains[0], hcfg.Bind, hcfg.TLS, rcfg)
-			if _, dup := want[key]; !dup {
-				want[key] = wanted{host: hcfg, relay: rcfg}
-				order = append(order, key)
-			}
-		}
-	}
-
-	s.mu.RLock()
-	current := s.relayServers
-	s.mu.RUnlock()
-
-	next := make(map[string]*relayhub.Server, len(want))
-	for key, rs := range current {
-		if _, keep := want[key]; keep {
-			next[key] = rs
-			continue
-		}
-		_ = rs.Close()
-	}
-	servers := make([]*relayhub.Server, 0, len(order))
-	for _, key := range order {
-		rs := next[key]
-		if rs == nil {
-			if rs = s.startRelayServer(want[key].host, want[key].relay); rs == nil {
-				continue
-			}
-			next[key] = rs
-		}
-		servers = append(servers, rs)
-	}
-
-	s.mu.Lock()
-	s.relayServers = next
-	s.relayDispatcher = relayhub.NewDispatcher(servers)
-	s.mu.Unlock()
-}
-
 func (s *Server) startRelayServer(hcfg *alaye.Host, rcfg alaye.Relay) *relayhub.Server {
 	listen := net.JoinHostPort(rcfg.Listen.Address, strconv.Itoa(rcfg.Listen.Port))
 	var relayDB *oshodi.DB
@@ -1077,6 +1043,40 @@ func (s *Server) startRelayServer(hcfg *alaye.Host, rcfg alaye.Relay) *relayhub.
 		return nil
 	}
 	return rs
+}
+
+// stopRelay tears down the active relay listeners and agent loops.
+func (s *Server) stopRelay() {
+	s.mu.Lock()
+	agents, servers := s.relayAgents, s.relayServers
+	s.relayAgents, s.relayServers, s.relayDispatcher = nil, nil, nil
+	s.mu.Unlock()
+	for _, cancel := range agents {
+		cancel()
+	}
+	for _, rs := range servers {
+		_ = rs.Close()
+	}
+}
+
+// syncRelay makes the running relay listeners and agents match the loaded hosts.
+// Restarting one drops every tunnel through it, so those whose configuration has
+// not changed are left alone. Relay-only hosts are valid and have no normal
+// routes.
+func (s *Server) syncRelay() {
+	canonical, err := s.hostManager.LoadCanonical()
+	if err != nil {
+		s.logger.Fields("err", err).Error("relay: failed to load hosts, keeping current relays")
+		return
+	}
+	hosts := make([]*alaye.Host, 0, len(canonical))
+	for _, id := range slices.Sorted(maps.Keys(canonical)) {
+		if h := canonical[id]; h != nil && len(h.Domains) > 0 {
+			hosts = append(hosts, h)
+		}
+	}
+	s.syncRelayServers(hosts)
+	s.syncRelayAgents(hosts)
 }
 
 func (s *Server) syncRelayAgents(hosts []*alaye.Host) {
@@ -1235,76 +1235,63 @@ func (s *Server) syncRelayAgents(hosts []*alaye.Host) {
 	s.mu.Unlock()
 }
 
-func (s *Server) registerGitConfig(cfg alaye.Git, seen map[string]alaye.Git) {
-	gitID := cfg.ID
-	if existing, exists := seen[gitID]; exists {
-
-		if existing.URL != cfg.URL || existing.Branch != cfg.Branch ||
-			existing.WorkDir != cfg.WorkDir || existing.Mode != cfg.Mode {
-			s.logger.Fields("id", gitID).Warn("server: git ID collision with differing configurations, skipping duplicate")
+func (s *Server) syncRelayServers(hosts []*alaye.Host) {
+	type wanted struct {
+		host  *alaye.Host
+		relay alaye.Relay
+	}
+	want := make(map[string]wanted)
+	var order []string
+	for _, hcfg := range hosts {
+		for _, rcfg := range hcfg.Relays {
+			key := alaye.Fingerprint(hcfg.Domains[0], hcfg.Bind, hcfg.TLS, rcfg)
+			if _, dup := want[key]; !dup {
+				want[key] = wanted{host: hcfg, relay: rcfg}
+				order = append(order, key)
+			}
 		}
-		return
 	}
-	seen[gitID] = cfg
-	if err := s.cookManager.Register(gitID, cfg); err != nil {
-		s.logger.Fields("id", gitID, "err", err).Error("failed to register git cook")
-	}
-}
 
-func (s *Server) keeperSnapshot() map[string][]byte {
-	out := make(map[string][]byte)
-	for _, scheme := range []string{"vault", "default"} {
-		namespaces, err := s.keeperStore.ListNamespacesInSchemeFull(scheme)
-		if err != nil {
-			s.logger.Fields("scheme", scheme, "err", err).Warn("cluster: keeper snapshot could not list namespaces")
+	s.mu.RLock()
+	current := s.relayServers
+	s.mu.RUnlock()
+
+	next := make(map[string]*relayhub.Server, len(want))
+	for key, rs := range current {
+		if _, keep := want[key]; keep {
+			next[key] = rs
 			continue
 		}
-		for _, ns := range namespaces {
-			if ns == "__default__" {
-				continue
-			}
-			keys, err := s.keeperStore.ListNamespacedFull(scheme, ns)
-			if err != nil {
-				s.logger.Fields("scheme", scheme, "ns", ns, "err", err).Warn("cluster: keeper snapshot could not list keys")
-				continue
-			}
-			for _, k := range keys {
-				fullKey := ns + "/" + k
-				if scheme == "vault" {
-					fullKey = "vault://" + fullKey
-				}
-				val, err := s.keeperStore.Get(fullKey)
-				if err != nil {
-					s.logger.Fields("key", fullKey, "err", err).Warn("cluster: keeper snapshot skipping unreadable key")
-					continue
-				}
-				out[fullKey] = val
-			}
-		}
+		_ = rs.Close()
 	}
-	s.logger.Fields("keys", len(out)).Info("cluster: keeper snapshot prepared for join sync")
-	return out
+	servers := make([]*relayhub.Server, 0, len(order))
+	for _, key := range order {
+		rs := next[key]
+		if rs == nil {
+			if rs = s.startRelayServer(want[key].host, want[key].relay); rs == nil {
+				continue
+			}
+			next[key] = rs
+		}
+		servers = append(servers, rs)
+	}
+
+	s.mu.Lock()
+	s.relayServers = next
+	s.relayDispatcher = relayhub.NewDispatcher(servers)
+	s.mu.Unlock()
 }
 
-func (s *Server) keeperWrite(key string, value []byte) {
-	if value == nil {
-		// nil signals deletion — propagated from OpSecret delete broadcast.
-		if err := s.keeperStore.Delete(key); err != nil {
-			s.logger.Fields("key", key, "err", err).Warn("cluster: keeper sync could not delete key")
-		} else {
-			s.logger.Fields("key", key).Debug("cluster: keeper secret deleted from peer broadcast")
+func (s *Server) tlsValidate() error {
+	hosts, _ := s.hostManager.LoadAll()
+	for domain, h := range hosts {
+		if h.TLS.Mode == def.ModeLocalCert && h.TLS.Local.Enabled.Active() {
+			if _, err := tls.LoadX509KeyPair(h.TLS.Local.CertFile, h.TLS.Local.KeyFile); err != nil {
+				return fmt.Errorf("tls: host %q: %w", domain, err)
+			}
 		}
-		return
 	}
-	if err := s.keeperStore.EnsureBucket(key); err != nil {
-		s.logger.Fields("key", key, "err", err).Warn("cluster: keeper sync could not ensure bucket")
-		return
-	}
-	if err := s.keeperStore.Set(key, value); err != nil {
-		s.logger.Fields("key", key, "err", err).Error("cluster: keeper sync failed to write secret")
-		return
-	}
-	s.logger.Fields("key", key).Debug("cluster: keeper secret synced from join")
+	return nil
 }
 
 // buildTunnelPools constructs the named tunnel pool registry from global
@@ -1338,4 +1325,17 @@ func buildTunnelPools(tunnels []alaye.Tunnel, logger *ll.Logger) (map[string]*tu
 		).Info("tunnel pool ready")
 	}
 	return pools, nil
+}
+
+// clusterNodeName names this node in the cluster, or returns "" to leave that to
+// the cluster manager. Names must be unique, so the admin address serves only if it
+// identifies the machine; its default is a loopback address, the same on every node.
+func clusterNodeName(global *alaye.Global) string {
+	host, _, err := net.SplitHostPort(global.Admin.Address)
+	ip := net.ParseIP(host)
+	local := host == "" || host == def.LocalhostExact || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified()))
+	if err == nil && !local {
+		return global.Admin.Address
+	}
+	return ""
 }

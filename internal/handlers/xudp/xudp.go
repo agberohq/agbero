@@ -15,14 +15,6 @@ var datagramBufPool = sync.Pool{
 	},
 }
 
-func getDatagram() []byte {
-	return *(datagramBufPool.Get().(*[]byte))
-}
-
-func putDatagram(b []byte) {
-	datagramBufPool.Put(&b)
-}
-
 // Snapshot is the health/metrics snapshot for a single UDP backend.
 // Mirrors xtcp.Snapshot so uptime rendering stays consistent.
 type Snapshot struct {
@@ -36,4 +28,12 @@ type Snapshot struct {
 	BytesOut    uint64                  `json:"bytes_out,omitempty"`
 	Datagrams   uint64                  `json:"datagrams,omitempty"`
 	Latency     metrics.LatencySnapshot `json:"latency_us"`
+}
+
+func getDatagram() []byte {
+	return *(datagramBufPool.Get().(*[]byte))
+}
+
+func putDatagram(b []byte) {
+	datagramBufPool.Put(&b)
 }

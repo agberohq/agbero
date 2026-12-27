@@ -19,53 +19,6 @@ func quietFlow() *ui.Flow {
 	return ui.NewFlow(ui.WithWriter(&strings.Builder{}), ui.WithIndent(0))
 }
 
-func TestProbeWithRetryReportsFlapping(t *testing.T) {
-	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hits.Add(1) < 3 {
-			http.Error(w, "Relay unavailable", http.StatusBadGateway)
-			return
-		}
-		_, _ = fmt.Fprint(w, "ok")
-	}))
-	defer srv.Close()
-
-	probe, history := probeWithRetry(quietFlow(), "public", srv.URL, "", false, ProbeOptions{
-		Attempts: 5, Wait: time.Millisecond, Timeout: time.Second,
-	})
-	if !probe.ok() {
-		t.Fatalf("probe status = %d, want 200", probe.Status)
-	}
-	if len(history) != 3 {
-		t.Fatalf("attempts = %d, want 3", len(history))
-	}
-	if !flapped(history) {
-		t.Fatal("502, 502, 200 must be reported as flapping")
-	}
-}
-
-func TestProbeWithRetryStopsOnPermanentFailure(t *testing.T) {
-	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		http.Error(w, "Not found", http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	probe, history := probeWithRetry(quietFlow(), "public", srv.URL, "", false, ProbeOptions{
-		Attempts: 4, Wait: time.Millisecond, Timeout: time.Second,
-	})
-	if probe.Status != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404", probe.Status)
-	}
-	if len(history) != 4 {
-		t.Fatalf("attempts = %d, want 4 (404 is retried as a possible flap)", len(history))
-	}
-	if flapped(history) {
-		t.Fatal("a stable 404 is not flapping")
-	}
-}
-
 func TestDiagnoseClientDistinguishesRelayRouteFromLocalRoute(t *testing.T) {
 	local := httpProbe{Status: 200, Body: []byte("hello")}
 	history := []probeAttempt{{N: 1, Probe: httpProbe{Status: 404, Body: []byte("Not found")}}}
@@ -111,6 +64,16 @@ func TestDiagnoseClientVerifiesPayloadEndToEnd(t *testing.T) {
 	}
 }
 
+func TestDiagnoseServerMissingRoute(t *testing.T) {
+	live := &relay.ServerSnapshot{Agents: []relay.AgentSnapshot{{ID: "alice"}}}
+	target, _ := url.Parse("https://relay.test/show")
+	public := httpProbe{Status: 404, Body: []byte("Not found")}
+	v := diagnoseServer(public, []probeAttempt{{N: 1, Probe: public}}, live, target)
+	if !strings.Contains(v.Where, "exposure registration") {
+		t.Fatalf("where = %q, want exposure registration", v.Where)
+	}
+}
+
 func TestDiagnoseServerReportsDeadRoute(t *testing.T) {
 	live := &relay.ServerSnapshot{
 		Routes: []relay.RouteSnapshot{{Key: "/show", Agent: "alice", Live: false}},
@@ -124,16 +87,6 @@ func TestDiagnoseServerReportsDeadRoute(t *testing.T) {
 	}
 	if !strings.Contains(v.Where, "stale route") {
 		t.Fatalf("where = %q, want the stale route diagnosis", v.Where)
-	}
-}
-
-func TestDiagnoseServerMissingRoute(t *testing.T) {
-	live := &relay.ServerSnapshot{Agents: []relay.AgentSnapshot{{ID: "alice"}}}
-	target, _ := url.Parse("https://relay.test/show")
-	public := httpProbe{Status: 404, Body: []byte("Not found")}
-	v := diagnoseServer(public, []probeAttempt{{N: 1, Probe: public}}, live, target)
-	if !strings.Contains(v.Where, "exposure registration") {
-		t.Fatalf("where = %q, want exposure registration", v.Where)
 	}
 }
 
@@ -153,6 +106,53 @@ func TestLocalProbeURLMirrorsRelayRewrite(t *testing.T) {
 	ex.LocalPath = "/app"
 	if got := localProbeURL(base, ex, "/show/docs"); got != "https://127.0.0.1:443/app/docs" {
 		t.Fatalf("local path prefix: got %q", got)
+	}
+}
+
+func TestProbeWithRetryReportsFlapping(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) < 3 {
+			http.Error(w, "Relay unavailable", http.StatusBadGateway)
+			return
+		}
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	defer srv.Close()
+
+	probe, history := probeWithRetry(quietFlow(), "public", srv.URL, "", false, ProbeOptions{
+		Attempts: 5, Wait: time.Millisecond, Timeout: time.Second,
+	})
+	if !probe.ok() {
+		t.Fatalf("probe status = %d, want 200", probe.Status)
+	}
+	if len(history) != 3 {
+		t.Fatalf("attempts = %d, want 3", len(history))
+	}
+	if !flapped(history) {
+		t.Fatal("502, 502, 200 must be reported as flapping")
+	}
+}
+
+func TestProbeWithRetryStopsOnPermanentFailure(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "Not found", http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	probe, history := probeWithRetry(quietFlow(), "public", srv.URL, "", false, ProbeOptions{
+		Attempts: 4, Wait: time.Millisecond, Timeout: time.Second,
+	})
+	if probe.Status != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", probe.Status)
+	}
+	if len(history) != 4 {
+		t.Fatalf("attempts = %d, want 4 (404 is retried as a possible flap)", len(history))
+	}
+	if flapped(history) {
+		t.Fatal("a stable 404 is not flapping")
 	}
 }
 

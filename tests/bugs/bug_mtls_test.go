@@ -16,6 +16,18 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/ja3"
 )
 
+// pipeConn returns one end of an in-memory net.Pipe, used only so that
+// tls.ClientHelloInfo.Conn is non-nil (ja3 keys its store by RemoteAddr).
+func pipeConn(t *testing.T) net.Conn {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	})
+	return c1
+}
+
 // Finding: mTLS disabled — internal/handlers/manager.go:314 (HTTP) and :347 (H3)
 // both do `localCfg.GetConfigForClient = nil`, which discards the only code path
 // that maps tls.client_auth / client_cas onto the listener config
@@ -164,16 +176,4 @@ func TestBUG_MTLSClientAuthNotEnforced(t *testing.T) {
 		t.Fatalf("performance regression: a host without client_auth caused a per-handshake "+
 			"tls.Config clone (%d NextProtos); the base config should be reused", len(plain.NextProtos))
 	}
-}
-
-// pipeConn returns one end of an in-memory net.Pipe, used only so that
-// tls.ClientHelloInfo.Conn is non-nil (ja3 keys its store by RemoteAddr).
-func pipeConn(t *testing.T) net.Conn {
-	t.Helper()
-	c1, c2 := net.Pipe()
-	t.Cleanup(func() {
-		_ = c1.Close()
-		_ = c2.Close()
-	})
-	return c1
 }

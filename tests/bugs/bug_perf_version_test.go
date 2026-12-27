@@ -28,14 +28,6 @@ func TestAdminHeaderUsesBuildVersion(t *testing.T) {
 	}
 }
 
-// js/perf-chart.js was dead code (no importer); it should be gone.
-func TestPerfChartModuleRemoved(t *testing.T) {
-	p := filepath.Join(adminRoot, "js", "perf-chart.js")
-	if _, err := os.Stat(p); err == nil {
-		t.Fatal("js/perf-chart.js still exists; it is dead code")
-	}
-}
-
 // A metrics tick with unchanged topology must not call processData(); the
 // render path gates on a config-only signature and refreshes stats in place.
 func TestMapGraphGatesIngestOnTopology(t *testing.T) {
@@ -80,5 +72,13 @@ func TestMetricsStoreWritesAreGuarded(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("metrics.js is missing %q", want)
 		}
+	}
+}
+
+// js/perf-chart.js was dead code (no importer); it should be gone.
+func TestPerfChartModuleRemoved(t *testing.T) {
+	p := filepath.Join(adminRoot, "js", "perf-chart.js")
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("js/perf-chart.js still exists; it is dead code")
 	}
 }

@@ -13,14 +13,15 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
-	discovery2 "github.com/agberohq/agbero/internal/hub/discovery"
+	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/pkg/parser"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
 )
 
 // Global results collector
@@ -37,41 +38,28 @@ type strategyResult struct {
 	nsPerOp     int64
 }
 
-func TestMain(m *testing.M) {
-	// Setup: initialize results slice
-	benchmarkResults = make([]*strategyResult, 0)
-
-	// Run benchmarks
-	exitCode := m.Run()
-
-	// Teardown: print final comparison table
-	printFinalComparisonTable()
-
-	os.Exit(exitCode)
+func benchGenerateClientIPs(n int) []string {
+	ips := make([]string, n)
+	for i := range n {
+		ips[i] = fmt.Sprintf("192.168.%d.%d", i/256, i%256)
+	}
+	return ips
 }
 
-func BenchmarkServerStrategies(b *testing.B) {
-	strategies := []struct {
-		name  string
-		start string
-	}{
-		{"round_robin", def.StrategyRoundRobin},
-		{"least_conn", def.StrategyLeastConn},
-		{"least_response_time", "least_response_time"},
-		{"random", def.StrategyRandom},
-		{"power_of_two", "power_of_two"},
+func benchGenerateUserAgents(n int) []string {
+	agents := []string{
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15",
+		"curl/7.68.0",
+		"PostmanRuntime/7.26.8",
 	}
 
-	for _, s := range strategies {
-		b.Run(s.name, func(b *testing.B) {
-			result := benchmarkServerWithStrategy(b, s.start)
-
-			// Only collect final results (not the warm-up iterations)
-			if b.N > 1000 { // Only collect meaningful runs
-				benchmarkResults = append(benchmarkResults, result)
-			}
-		})
+	result := make([]string, n)
+	for i := range n {
+		result[i] = agents[i%len(agents)]
 	}
+	return result
 }
 
 func benchmarkServerWithStrategy(b *testing.B, strategy string) *strategyResult {
@@ -178,7 +166,7 @@ logging {
 	woos.DefaultApply(global, configFile)
 
 	// Create host manager with disabled logger
-	hm := discovery2.NewHost(expect.NewFolder(hostsDir), discovery2.WithLogger(disabledLogger))
+	hm := discovery.NewHost(expect.NewFolder(hostsDir), discovery.WithLogger(disabledLogger))
 	if err := hm.ReloadFull(); err != nil {
 		b.Fatalf("Failed to reload hosts: %v", err)
 	}
@@ -297,45 +285,6 @@ logging {
 	}
 }
 
-// Helper functions
-func waitForBenchPort(t testing.TB, port int) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("Timeout waiting for port %d", port)
-}
-
-func benchGenerateClientIPs(n int) []string {
-	ips := make([]string, n)
-	for i := range n {
-		ips[i] = fmt.Sprintf("192.168.%d.%d", i/256, i%256)
-	}
-	return ips
-}
-
-func benchGenerateUserAgents(n int) []string {
-	agents := []string{
-		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-		"Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15",
-		"curl/7.68.0",
-		"PostmanRuntime/7.26.8",
-	}
-
-	result := make([]string, n)
-	for i := range n {
-		result[i] = agents[i%len(agents)]
-	}
-	return result
-}
-
 func printFinalComparisonTable() {
 	if len(benchmarkResults) == 0 {
 		return
@@ -376,4 +325,56 @@ func printFinalComparisonTable() {
 
 	w.Flush()
 	fmt.Println(strings.Repeat("=", 100) + "\n")
+}
+
+// Helper functions
+func waitForBenchPort(t testing.TB, port int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("Timeout waiting for port %d", port)
+}
+
+func TestMain(m *testing.M) {
+	// Setup: initialize results slice
+	benchmarkResults = make([]*strategyResult, 0)
+
+	// Run benchmarks
+	exitCode := m.Run()
+
+	// Teardown: print final comparison table
+	printFinalComparisonTable()
+
+	os.Exit(exitCode)
+}
+
+func BenchmarkServerStrategies(b *testing.B) {
+	strategies := []struct {
+		name  string
+		start string
+	}{
+		{"round_robin", def.StrategyRoundRobin},
+		{"least_conn", def.StrategyLeastConn},
+		{"least_response_time", "least_response_time"},
+		{"random", def.StrategyRandom},
+		{"power_of_two", "power_of_two"},
+	}
+
+	for _, s := range strategies {
+		b.Run(s.name, func(b *testing.B) {
+			result := benchmarkServerWithStrategy(b, s.start)
+
+			// Only collect final results (not the warm-up iterations)
+			if b.N > 1000 { // Only collect meaningful runs
+				benchmarkResults = append(benchmarkResults, result)
+			}
+		})
+	}
 }

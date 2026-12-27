@@ -18,12 +18,43 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/metrics"
 )
 
-func newTestResource(t *testing.T) *resource.Resource {
-	t.Helper()
-	res := resource.New()
-	t.Cleanup(func() { res.Close() })
-	return res
+// Ensure atomic.Bool import is used — needed by TestCircuitBreaker_StunLock
+// indirectly via the closure.
+var _ atomic.Bool
+
+func forceProbe(ctx context.Context, b *Backend) error {
+	if !b.HasProber {
+		return nil
+	}
+	executor := &HTTPExecutor{
+		URL:    b.Address + b.hcConfig.Path,
+		Method: "GET",
+		Client: http.DefaultClient,
+	}
+	success, latency, err := executor.Probe(ctx)
+	b.HealthScore.Update(health.Record{
+		ProbeLatency: latency,
+		ProbeSuccess: success,
+		ConnHealth:   100,
+		PassiveRate:  b.HealthScore.PassiveErrorRate(),
+	})
+	return err
 }
+
+// hammer sends n GET requests through b.ServeHTTP and returns the 5xx count.
+func hammer(b *Backend, n int) (failures int) {
+	for range n {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, req)
+		if w.Code >= 500 {
+			failures++
+		}
+	}
+	return
+}
+
+func newTestActivity() *metrics.Activity { return &metrics.Activity{} }
 
 func newTestBackend(t *testing.T, srv *httptest.Server, cbThreshold int64, healthPath string) *Backend {
 	t.Helper()
@@ -50,6 +81,13 @@ func newTestBackend(t *testing.T, srv *httptest.Server, cbThreshold int64, healt
 	return b
 }
 
+func newTestResource(t *testing.T) *resource.Resource {
+	t.Helper()
+	res := resource.New()
+	t.Cleanup(func() { res.Close() })
+	return res
+}
+
 // tripCircuit drives the failure counter to CBThreshold using OnDialFailure.
 // The circuit breaker counts dial-level failures, not HTTP 5xx responses.
 // A 5xx from an upstream is a successful proxy operation from httputil's
@@ -59,19 +97,6 @@ func tripCircuit(b *Backend) {
 	for i := int64(0); i < b.CBThreshold; i++ {
 		b.OnDialFailure(fmt.Errorf("simulated dial failure %d", i))
 	}
-}
-
-// hammer sends n GET requests through b.ServeHTTP and returns the 5xx count.
-func hammer(b *Backend, n int) (failures int) {
-	for range n {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		w := httptest.NewRecorder()
-		b.ServeHTTP(w, req)
-		if w.Code >= 500 {
-			failures++
-		}
-	}
-	return
 }
 
 // waitUsable polls IsUsable() until true or timeout.
@@ -84,6 +109,38 @@ func waitUsable(b *Backend, timeout time.Duration) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
+}
+
+// TestCircuitBreaker_HalfOpenAllowsOneProbe verifies the half-open window:
+// after the cooldown elapses, AcquireCircuit grants a probe, and a successful
+// RecordResult(true) closes the circuit cleanly.
+func TestCircuitBreaker_HalfOpenAllowsOneProbe(t *testing.T) {
+	const cbThreshold = int64(3)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	}))
+	defer srv.Close()
+
+	b := newTestBackend(t, srv, cbThreshold, "")
+
+	// Place backend in tripped state with an already-expired cooldown.
+	b.Activity.Failures.Store(uint64(cbThreshold))
+	b.LastRecov.Store(time.Now().Add(-10 * time.Second).UnixNano())
+
+	if !b.AcquireCircuit() {
+		t.Fatal("expected AcquireCircuit to return true in half-open state")
+	}
+
+	b.RecordResult(true)
+
+	if b.Activity.Failures.Load() != 0 {
+		t.Fatalf("expected Failures=0 after successful probe, got %d",
+			b.Activity.Failures.Load())
+	}
+	if !b.IsUsable() {
+		t.Fatal("expected backend to be usable after successful recovery")
+	}
 }
 
 // TestCircuitBreaker_StunLock reproduces the death spiral where
@@ -143,159 +200,6 @@ func TestCircuitBreaker_StunLock(t *testing.T) {
 			waitBudget,
 			b.Activity.Failures.Load(),
 			time.Unix(0, b.LastRecov.Load()),
-		)
-	}
-}
-
-// TestCircuitBreaker_HalfOpenAllowsOneProbe verifies the half-open window:
-// after the cooldown elapses, AcquireCircuit grants a probe, and a successful
-// RecordResult(true) closes the circuit cleanly.
-func TestCircuitBreaker_HalfOpenAllowsOneProbe(t *testing.T) {
-	const cbThreshold = int64(3)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
-	}))
-	defer srv.Close()
-
-	b := newTestBackend(t, srv, cbThreshold, "")
-
-	// Place backend in tripped state with an already-expired cooldown.
-	b.Activity.Failures.Store(uint64(cbThreshold))
-	b.LastRecov.Store(time.Now().Add(-10 * time.Second).UnixNano())
-
-	if !b.AcquireCircuit() {
-		t.Fatal("expected AcquireCircuit to return true in half-open state")
-	}
-
-	b.RecordResult(true)
-
-	if b.Activity.Failures.Load() != 0 {
-		t.Fatalf("expected Failures=0 after successful probe, got %d",
-			b.Activity.Failures.Load())
-	}
-	if !b.IsUsable() {
-		t.Fatal("expected backend to be usable after successful recovery")
-	}
-}
-
-// TestRecordResult_DoesNotResetLastRecovOnFailure verifies that RecordResult(false)
-// after the circuit has tripped does not push LastRecov forward.
-func TestRecordResult_DoesNotResetLastRecovOnFailure(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
-	}))
-	defer srv.Close()
-
-	b := newTestBackend(t, srv, 5, "")
-
-	// Trip the circuit and capture the trip timestamp.
-	tripCircuit(b)
-	tripTime := time.Unix(0, b.LastRecov.Load())
-
-	// Subsequent RecordResult(false) calls must not move LastRecov.
-	for range 10 {
-		b.RecordResult(false)
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	stored := time.Unix(0, b.LastRecov.Load())
-	drift := stored.Sub(tripTime)
-	if drift < 0 {
-		drift = -drift
-	}
-	if drift > 100*time.Millisecond {
-		t.Fatalf(
-			"RecordResult(false) updated LastRecov after trip:\n"+
-				"  trip=%v\n  stored=%v\n  drift=%v\n"+
-				"Bug 1: LastRecov must only be written when the circuit first trips",
-			tripTime.Format(time.RFC3339Nano),
-			stored.Format(time.RFC3339Nano),
-			drift,
-		)
-	}
-}
-
-// TestPassiveRate_LifetimePoisoning reproduces the score poisoning where
-// passiveErrors/passiveRequests accumulated forever and prevented recovery.
-func TestPassiveRate_LifetimePoisoning(t *testing.T) {
-	score := health.NewScore(
-		health.DefaultThresholds(),
-		health.DefaultScoringWeights(),
-		health.DefaultLatencyThresholds(),
-		nil,
-	)
-
-	const total = 1_000_000
-	const errorRate = 0.083
-	errCount := int(total * errorRate)
-
-	for range errCount {
-		score.RecordPassiveRequest(false)
-	}
-	for i := 0; i < total-errCount; i++ {
-		score.RecordPassiveRequest(true)
-	}
-
-	rateBefore := score.PassiveErrorRate()
-	if rateBefore < 0.05 {
-		t.Fatalf("pre-condition: expected passive error rate ~8%%, got %.4f", rateBefore)
-	}
-
-	score.Update(health.Record{
-		ProbeLatency: 5 * time.Millisecond,
-		ProbeSuccess: true,
-		ConnHealth:   100,
-		PassiveRate:  score.PassiveErrorRate(),
-	})
-
-	rateAfter := score.PassiveErrorRate()
-	if rateAfter > 0.01 {
-		t.Fatalf(
-			"passive error rate not reset by Score.Update(): before=%.4f after=%.4f\n"+
-				"Bug 2: lifetime counters permanently poison the health score",
-			rateBefore, rateAfter,
-		)
-	}
-	if state := score.State(); state != health.StateHealthy {
-		t.Fatalf("expected StateHealthy after clean probe, got %s (score=%d)",
-			state, score.Value())
-	}
-}
-
-// TestPassiveRate_ResetsEachProbeCycle verifies that consecutive probe cycles
-// each measure only their own window, not lifetime totals.
-func TestPassiveRate_ResetsEachProbeCycle(t *testing.T) {
-	score := health.NewScore(
-		health.DefaultThresholds(),
-		health.DefaultScoringWeights(),
-		health.DefaultLatencyThresholds(),
-		nil,
-	)
-
-	// Window 1: 50% error rate.
-	for i := range 100 {
-		score.RecordPassiveRequest(i%2 == 0)
-	}
-	score.Update(health.Record{
-		ProbeSuccess: true,
-		ConnHealth:   100,
-		PassiveRate:  score.PassiveErrorRate(),
-	})
-
-	// Window 2: 0% error rate.
-	for range 100 {
-		score.RecordPassiveRequest(true)
-	}
-
-	rateAfterCleanWindow := score.PassiveErrorRate()
-	// With fix: reflects window 2 only (~0%).
-	// Without fix: lifetime = 25% (50 errors / 200 total).
-	if rateAfterCleanWindow > 0.05 {
-		t.Fatalf(
-			"passive error rate carried over from previous window: got %.4f, want ~0\n"+
-				"Score.Update() must reset passiveErrors and passiveRequests (Bug 2 fix)",
-			rateAfterCleanWindow,
 		)
 	}
 }
@@ -395,6 +299,154 @@ func TestDeathSpiral_FullRecovery(t *testing.T) {
 	t.Log("phase 4: normal traffic flowing cleanly")
 }
 
+// TestPassiveRate_LifetimePoisoning reproduces the score poisoning where
+// passiveErrors/passiveRequests accumulated forever and prevented recovery.
+func TestPassiveRate_LifetimePoisoning(t *testing.T) {
+	score := health.NewScore(
+		health.DefaultThresholds(),
+		health.DefaultScoringWeights(),
+		health.DefaultLatencyThresholds(),
+		nil,
+	)
+
+	const total = 1_000_000
+	const errorRate = 0.083
+	errCount := int(total * errorRate)
+
+	for range errCount {
+		score.RecordPassiveRequest(false)
+	}
+	for i := 0; i < total-errCount; i++ {
+		score.RecordPassiveRequest(true)
+	}
+
+	rateBefore := score.PassiveErrorRate()
+	if rateBefore < 0.05 {
+		t.Fatalf("pre-condition: expected passive error rate ~8%%, got %.4f", rateBefore)
+	}
+
+	score.Update(health.Record{
+		ProbeLatency: 5 * time.Millisecond,
+		ProbeSuccess: true,
+		ConnHealth:   100,
+		PassiveRate:  score.PassiveErrorRate(),
+	})
+
+	rateAfter := score.PassiveErrorRate()
+	if rateAfter > 0.01 {
+		t.Fatalf(
+			"passive error rate not reset by Score.Update(): before=%.4f after=%.4f\n"+
+				"Bug 2: lifetime counters permanently poison the health score",
+			rateBefore, rateAfter,
+		)
+	}
+	if state := score.State(); state != health.StateHealthy {
+		t.Fatalf("expected StateHealthy after clean probe, got %s (score=%d)",
+			state, score.Value())
+	}
+}
+
+// TestPassiveRate_ResetsEachProbeCycle verifies that consecutive probe cycles
+// each measure only their own window, not lifetime totals.
+func TestPassiveRate_ResetsEachProbeCycle(t *testing.T) {
+	score := health.NewScore(
+		health.DefaultThresholds(),
+		health.DefaultScoringWeights(),
+		health.DefaultLatencyThresholds(),
+		nil,
+	)
+
+	// Window 1: 50% error rate.
+	for i := range 100 {
+		score.RecordPassiveRequest(i%2 == 0)
+	}
+	score.Update(health.Record{
+		ProbeSuccess: true,
+		ConnHealth:   100,
+		PassiveRate:  score.PassiveErrorRate(),
+	})
+
+	// Window 2: 0% error rate.
+	for range 100 {
+		score.RecordPassiveRequest(true)
+	}
+
+	rateAfterCleanWindow := score.PassiveErrorRate()
+	// With fix: reflects window 2 only (~0%).
+	// Without fix: lifetime = 25% (50 errors / 200 total).
+	if rateAfterCleanWindow > 0.05 {
+		t.Fatalf(
+			"passive error rate carried over from previous window: got %.4f, want ~0\n"+
+				"Score.Update() must reset passiveErrors and passiveRequests (Bug 2 fix)",
+			rateAfterCleanWindow,
+		)
+	}
+}
+
+// TestRecordResult_DoesNotResetLastRecovOnFailure verifies that RecordResult(false)
+// after the circuit has tripped does not push LastRecov forward.
+func TestRecordResult_DoesNotResetLastRecovOnFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	}))
+	defer srv.Close()
+
+	b := newTestBackend(t, srv, 5, "")
+
+	// Trip the circuit and capture the trip timestamp.
+	tripCircuit(b)
+	tripTime := time.Unix(0, b.LastRecov.Load())
+
+	// Subsequent RecordResult(false) calls must not move LastRecov.
+	for range 10 {
+		b.RecordResult(false)
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	stored := time.Unix(0, b.LastRecov.Load())
+	drift := stored.Sub(tripTime)
+	if drift < 0 {
+		drift = -drift
+	}
+	if drift > 100*time.Millisecond {
+		t.Fatalf(
+			"RecordResult(false) updated LastRecov after trip:\n"+
+				"  trip=%v\n  stored=%v\n  drift=%v\n"+
+				"Bug 1: LastRecov must only be written when the circuit first trips",
+			tripTime.Format(time.RFC3339Nano),
+			stored.Format(time.RFC3339Nano),
+			drift,
+		)
+	}
+}
+
+// BenchmarkBackend_CircuitBreakerCheck measures IsUsable() overhead — the
+// hot path called on every request pick by the load balancer.
+func BenchmarkBackend_CircuitBreakerCheck(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	}))
+	defer srv.Close()
+
+	res := resource.New()
+	defer res.Close()
+
+	be, _ := NewBackend(ConfigBackend{
+		Server:   alaye.Server{Address: expect.Address(srv.URL)},
+		Route:    &alaye.Route{Path: "/"},
+		Domains:  []string{"bench.localhost"},
+		Resource: res,
+	})
+	defer be.Stop()
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = be.IsUsable()
+		}
+	})
+}
+
 // BenchmarkBackend_HealthyThroughput establishes the per-request overhead on
 // a healthy backend.
 //
@@ -429,55 +481,3 @@ func BenchmarkBackend_HealthyThroughput(b *testing.B) {
 		}
 	})
 }
-
-// BenchmarkBackend_CircuitBreakerCheck measures IsUsable() overhead — the
-// hot path called on every request pick by the load balancer.
-func BenchmarkBackend_CircuitBreakerCheck(b *testing.B) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
-	}))
-	defer srv.Close()
-
-	res := resource.New()
-	defer res.Close()
-
-	be, _ := NewBackend(ConfigBackend{
-		Server:   alaye.Server{Address: expect.Address(srv.URL)},
-		Route:    &alaye.Route{Path: "/"},
-		Domains:  []string{"bench.localhost"},
-		Resource: res,
-	})
-	defer be.Stop()
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_ = be.IsUsable()
-		}
-	})
-}
-
-func newTestActivity() *metrics.Activity { return &metrics.Activity{} }
-
-func forceProbe(ctx context.Context, b *Backend) error {
-	if !b.HasProber {
-		return nil
-	}
-	executor := &HTTPExecutor{
-		URL:    b.Address + b.hcConfig.Path,
-		Method: "GET",
-		Client: http.DefaultClient,
-	}
-	success, latency, err := executor.Probe(ctx)
-	b.HealthScore.Update(health.Record{
-		ProbeLatency: latency,
-		ProbeSuccess: success,
-		ConnHealth:   100,
-		PassiveRate:  b.HealthScore.PassiveErrorRate(),
-	})
-	return err
-}
-
-// Ensure atomic.Bool import is used — needed by TestCircuitBreaker_StunLock
-// indirectly via the closure.
-var _ atomic.Bool

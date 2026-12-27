@@ -12,9 +12,15 @@ import (
 	"github.com/agberohq/agbero/internal/middleware/nonce"
 )
 
+var routeNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
 type serverless struct {
 	mux         *http.ServeMux
 	nonceStores map[string]*nonce.Store
+}
+
+func (s *serverless) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
 }
 
 // New creates a serverless handler. Existing call sites remain unchanged.
@@ -118,12 +124,6 @@ func NewWithNonces(cfg resource.Proxy, route *alaye.Route, nonceStores map[strin
 	}
 	return s
 }
-
-func (s *serverless) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
-}
-
-var routeNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
 // cleanRouteName sanitizes and validates a route name to prevent path traversal
 // and HTTP mux poisoning. Returns cleaned name + true if valid.

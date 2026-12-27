@@ -6,65 +6,22 @@ import (
 	"time"
 )
 
-func TestDuration_UnmarshalText_goDurationString(t *testing.T) {
-	cases := []struct {
-		input    string
-		expected time.Duration
-	}{
-		{"30s", 30 * time.Second},
-		{"1m", time.Minute},
-		{"1m30s", 90 * time.Second},
-		{"100ms", 100 * time.Millisecond},
-		{"1h", time.Hour},
-		{"0s", 0},
-		{"0", 0},
-	}
-	for _, c := range cases {
-		var d Duration
-		if err := d.UnmarshalText([]byte(c.input)); err != nil {
-			t.Errorf("input %q: unexpected error: %v", c.input, err)
-			continue
-		}
-		if d.StdDuration() != c.expected {
-			t.Errorf("input %q: got %v, want %v", c.input, d.StdDuration(), c.expected)
-		}
-	}
+func TestDuration_interfaceCompliance(t *testing.T) {
+	var d Duration
+	_ = interface{ UnmarshalText([]byte) error }(&d)
+	_ = interface{ MarshalText() ([]byte, error) }(d)
+	_ = interface{ UnmarshalJSON([]byte) error }(&d)
+	_ = interface{ MarshalJSON() ([]byte, error) }(d)
 }
 
-func TestDuration_UnmarshalText_bareInteger(t *testing.T) {
-	var d Duration
-	if err := d.UnmarshalText([]byte("30")); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestDuration_MarshalJSON_string(t *testing.T) {
+	d := Duration(30 * time.Second)
+	b, err := json.Marshal(d)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
 	}
-	if d.StdDuration() != 30*time.Second {
-		t.Errorf("got %v, want 30s", d.StdDuration())
-	}
-}
-
-func TestDuration_UnmarshalText_emptyString(t *testing.T) {
-	var d Duration
-	if err := d.UnmarshalText([]byte("")); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if d != 0 {
-		t.Errorf("got %v, want 0", d)
-	}
-}
-
-func TestDuration_UnmarshalText_whitespace(t *testing.T) {
-	var d Duration
-	if err := d.UnmarshalText([]byte("  30s  ")); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if d.StdDuration() != 30*time.Second {
-		t.Errorf("got %v, want 30s", d.StdDuration())
-	}
-}
-
-func TestDuration_UnmarshalText_invalid(t *testing.T) {
-	var d Duration
-	if err := d.UnmarshalText([]byte("not-a-duration")); err == nil {
-		t.Error("expected error for invalid input, got nil")
+	if string(b) != `"30s"` {
+		t.Errorf("MarshalJSON: got %s, want %q", b, "30s")
 	}
 }
 
@@ -92,17 +49,17 @@ func TestDuration_MarshalText_roundTrip(t *testing.T) {
 	}
 }
 
-func TestDuration_StdDuration(t *testing.T) {
-	d := Duration(45 * time.Second)
-	if d.StdDuration() != 45*time.Second {
-		t.Errorf("StdDuration: got %v, want 45s", d.StdDuration())
-	}
-}
-
 func TestDuration_Seconds(t *testing.T) {
 	d := Duration(90 * time.Second)
 	if d.Seconds() != 90.0 {
 		t.Errorf("Seconds: got %v, want 90.0", d.Seconds())
+	}
+}
+
+func TestDuration_StdDuration(t *testing.T) {
+	d := Duration(45 * time.Second)
+	if d.StdDuration() != 45*time.Second {
+		t.Errorf("StdDuration: got %v, want 45s", d.StdDuration())
 	}
 }
 
@@ -113,24 +70,10 @@ func TestDuration_String(t *testing.T) {
 	}
 }
 
-func TestDuration_MarshalJSON_string(t *testing.T) {
-	d := Duration(30 * time.Second)
-	b, err := json.Marshal(d)
-	if err != nil {
-		t.Fatalf("MarshalJSON: %v", err)
-	}
-	if string(b) != `"30s"` {
-		t.Errorf("MarshalJSON: got %s, want %q", b, "30s")
-	}
-}
-
-func TestDuration_UnmarshalJSON_string(t *testing.T) {
+func TestDuration_UnmarshalJSON_invalid(t *testing.T) {
 	var d Duration
-	if err := json.Unmarshal([]byte(`"1m30s"`), &d); err != nil {
-		t.Fatalf("UnmarshalJSON string: %v", err)
-	}
-	if d.StdDuration() != 90*time.Second {
-		t.Errorf("got %v, want 90s", d.StdDuration())
+	if err := json.Unmarshal([]byte(`true`), &d); err == nil {
+		t.Error("expected error for bool JSON value, got nil")
 	}
 }
 
@@ -144,17 +87,74 @@ func TestDuration_UnmarshalJSON_number(t *testing.T) {
 	}
 }
 
-func TestDuration_UnmarshalJSON_invalid(t *testing.T) {
+func TestDuration_UnmarshalJSON_string(t *testing.T) {
 	var d Duration
-	if err := json.Unmarshal([]byte(`true`), &d); err == nil {
-		t.Error("expected error for bool JSON value, got nil")
+	if err := json.Unmarshal([]byte(`"1m30s"`), &d); err != nil {
+		t.Fatalf("UnmarshalJSON string: %v", err)
+	}
+	if d.StdDuration() != 90*time.Second {
+		t.Errorf("got %v, want 90s", d.StdDuration())
 	}
 }
 
-func TestDuration_interfaceCompliance(t *testing.T) {
+func TestDuration_UnmarshalText_bareInteger(t *testing.T) {
 	var d Duration
-	_ = interface{ UnmarshalText([]byte) error }(&d)
-	_ = interface{ MarshalText() ([]byte, error) }(d)
-	_ = interface{ UnmarshalJSON([]byte) error }(&d)
-	_ = interface{ MarshalJSON() ([]byte, error) }(d)
+	if err := d.UnmarshalText([]byte("30")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.StdDuration() != 30*time.Second {
+		t.Errorf("got %v, want 30s", d.StdDuration())
+	}
+}
+
+func TestDuration_UnmarshalText_emptyString(t *testing.T) {
+	var d Duration
+	if err := d.UnmarshalText([]byte("")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d != 0 {
+		t.Errorf("got %v, want 0", d)
+	}
+}
+
+func TestDuration_UnmarshalText_goDurationString(t *testing.T) {
+	cases := []struct {
+		input    string
+		expected time.Duration
+	}{
+		{"30s", 30 * time.Second},
+		{"1m", time.Minute},
+		{"1m30s", 90 * time.Second},
+		{"100ms", 100 * time.Millisecond},
+		{"1h", time.Hour},
+		{"0s", 0},
+		{"0", 0},
+	}
+	for _, c := range cases {
+		var d Duration
+		if err := d.UnmarshalText([]byte(c.input)); err != nil {
+			t.Errorf("input %q: unexpected error: %v", c.input, err)
+			continue
+		}
+		if d.StdDuration() != c.expected {
+			t.Errorf("input %q: got %v, want %v", c.input, d.StdDuration(), c.expected)
+		}
+	}
+}
+
+func TestDuration_UnmarshalText_invalid(t *testing.T) {
+	var d Duration
+	if err := d.UnmarshalText([]byte("not-a-duration")); err == nil {
+		t.Error("expected error for invalid input, got nil")
+	}
+}
+
+func TestDuration_UnmarshalText_whitespace(t *testing.T) {
+	var d Duration
+	if err := d.UnmarshalText([]byte("  30s  ")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.StdDuration() != 30*time.Second {
+		t.Errorf("got %v, want 30s", d.StdDuration())
+	}
 }

@@ -4,8 +4,9 @@ import (
 	"net"
 	"strings"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 type API struct {

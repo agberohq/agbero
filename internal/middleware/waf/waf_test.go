@@ -7,32 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/middleware/waf"
-	"github.com/olekukonko/ll"
 )
-
-// Helpers
-
-func okBackend() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok")
-	})
-}
-
-func newEngine(t *testing.T, cfg *alaye.WAF) *waf.Engine {
-	t.Helper()
-	e, err := waf.New(waf.Config{
-		WAF:    cfg,
-		Logger: ll.New("test-waf"),
-	})
-	if err != nil {
-		t.Fatalf("waf.New: %v", err)
-	}
-	return e
-}
 
 func doRequest(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	var bodyReader io.Reader
@@ -48,66 +28,95 @@ func doRequest(h http.Handler, method, path, body string) *httptest.ResponseReco
 	return w
 }
 
-// Engine construction
-
-func TestNew_NilConfig_ReturnsNil(t *testing.T) {
-	e, err := waf.New(waf.Config{WAF: nil})
-	if err != nil {
-		t.Fatalf("nil WAF config should not error, got: %v", err)
-	}
-	if e != nil {
-		t.Fatal("nil WAF config should return nil engine")
-	}
-}
-
-func TestNew_DisabledWAF_ReturnsNil(t *testing.T) {
+func newEngine(t *testing.T, cfg *alaye.WAF) *waf.Engine {
+	t.Helper()
 	e, err := waf.New(waf.Config{
-		WAF: &alaye.WAF{Status: expect.Inactive},
+		WAF:    cfg,
+		Logger: ll.New("test-waf"),
 	})
 	if err != nil {
-		t.Fatalf("disabled WAF should not error: %v", err)
+		t.Fatalf("waf.New: %v", err)
 	}
-	if e != nil {
-		t.Fatal("disabled WAF should return nil engine")
-	}
+	return e
 }
 
-func TestNew_ActiveWAF_ReturnsEngine(t *testing.T) {
+// Helpers
+
+func okBackend() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})
+}
+
+func TestEngine_ActiveMode_AllowsCleanRequest(t *testing.T) {
 	e := newEngine(t, &alaye.WAF{
-		Status:     expect.Active,
-		Driver:     "coraza",
-		Mode:       "monitor",
-		Directives: []string{"SecRuleEngine DetectionOnly"},
-	})
-	if e == nil {
-		t.Fatal("active WAF should return non-nil engine")
-	}
-}
-
-func TestNew_InvalidDirective_ReturnsError(t *testing.T) {
-	_, err := waf.New(waf.Config{
-		WAF: &alaye.WAF{
-			Status:     expect.Active,
-			Driver:     "coraza",
-			Mode:       "active",
-			Directives: []string{"NotARealDirective !!!"},
+		Status: expect.Active,
+		Driver: "coraza",
+		Mode:   "active",
+		Directives: []string{
+			"SecRuleEngine On",
+			`SecRule ARGS "@contains badword" "id:1003,phase:2,deny,status:403,msg:'Blocked'"`,
 		},
-		Logger: ll.New("test"),
 	})
-	if err == nil {
-		t.Fatal("invalid Coraza directive should return error")
-	}
-}
 
-// Nil engine is a safe passthrough
-
-func TestEngine_Nil_IsPassthrough(t *testing.T) {
-	var e *waf.Engine // nil
 	h := e.Middleware(okBackend())
 
-	w := doRequest(h, "GET", "/safe", "")
+	w := doRequest(h, "GET", "/?input=clean", "")
 	if w.Code != http.StatusOK {
-		t.Errorf("nil engine passthrough: want 200, got %d", w.Code)
+		t.Errorf("active mode with clean request: want 200, got %d", w.Code)
+	}
+}
+
+// Active mode — blocks matched requests
+
+func TestEngine_ActiveMode_BlocksMatchedRequest(t *testing.T) {
+	e := newEngine(t, &alaye.WAF{
+		Status: expect.Active,
+		Driver: "coraza",
+		Mode:   "active",
+		Directives: []string{
+			"SecRuleEngine On",
+			`SecRule ARGS "@contains badword" "id:1002,phase:2,deny,status:403,msg:'Blocked'"`,
+		},
+	})
+
+	h := e.Middleware(okBackend())
+
+	w := doRequest(h, "GET", "/?input=badword", "")
+	if w.Code != http.StatusForbidden {
+		t.Errorf("active mode with matching rule: want 403, got %d", w.Code)
+	}
+}
+
+// Middleware chaining — WAF is in the right position (before backend)
+
+func TestEngine_Middleware_ChainOrder(t *testing.T) {
+	// If WAF blocks, backend should never be called
+	backendCalled := false
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalled = true
+		w.WriteHeader(200)
+	})
+
+	e := newEngine(t, &alaye.WAF{
+		Status: expect.Active,
+		Driver: "coraza",
+		Mode:   "active",
+		Directives: []string{
+			"SecRuleEngine On",
+			`SecRule REQUEST_URI "@contains /admin" "id:4001,phase:1,deny,status:403,msg:'No admin'"`,
+		},
+	})
+
+	h := e.Middleware(backend)
+	w := doRequest(h, "GET", "/admin/secret", "")
+
+	if w.Code != http.StatusForbidden {
+		t.Errorf("blocked path: want 403, got %d", w.Code)
+	}
+	if backendCalled {
+		t.Error("backend should not be called when WAF blocks the request")
 	}
 }
 
@@ -134,80 +143,35 @@ func TestEngine_MonitorMode_NeverBlocks(t *testing.T) {
 	}
 }
 
-// Active mode — blocks matched requests
+// Nil engine is a safe passthrough
 
-func TestEngine_ActiveMode_BlocksMatchedRequest(t *testing.T) {
-	e := newEngine(t, &alaye.WAF{
-		Status: expect.Active,
-		Driver: "coraza",
-		Mode:   "active",
-		Directives: []string{
-			"SecRuleEngine On",
-			`SecRule ARGS "@contains badword" "id:1002,phase:2,deny,status:403,msg:'Blocked'"`,
-		},
-	})
-
+func TestEngine_Nil_IsPassthrough(t *testing.T) {
+	var e *waf.Engine // nil
 	h := e.Middleware(okBackend())
 
-	w := doRequest(h, "GET", "/?input=badword", "")
-	if w.Code != http.StatusForbidden {
-		t.Errorf("active mode with matching rule: want 403, got %d", w.Code)
+	w := doRequest(h, "GET", "/safe", "")
+	if w.Code != http.StatusOK {
+		t.Errorf("nil engine passthrough: want 200, got %d", w.Code)
 	}
 }
 
-func TestEngine_ActiveMode_AllowsCleanRequest(t *testing.T) {
+// Transaction cleanup — no goroutine or memory leaks on clean requests
+
+func TestEngine_TransactionCleanup_OnCleanRequest(t *testing.T) {
 	e := newEngine(t, &alaye.WAF{
-		Status: expect.Active,
-		Driver: "coraza",
-		Mode:   "active",
-		Directives: []string{
-			"SecRuleEngine On",
-			`SecRule ARGS "@contains badword" "id:1003,phase:2,deny,status:403,msg:'Blocked'"`,
-		},
+		Status:     expect.Active,
+		Driver:     "coraza",
+		Mode:       "active",
+		Directives: []string{"SecRuleEngine On"},
 	})
-
 	h := e.Middleware(okBackend())
 
-	w := doRequest(h, "GET", "/?input=clean", "")
-	if w.Code != http.StatusOK {
-		t.Errorf("active mode with clean request: want 200, got %d", w.Code)
-	}
-}
-
-// WAFRoute — IgnoreGlobal prevents global WAF from applying
-
-func TestEngine_WAFRoute_IgnoreGlobal_DisablesGlobalWAF(t *testing.T) {
-	globalWAF := &alaye.WAF{
-		Status: expect.Active,
-		Driver: "coraza",
-		Mode:   "active",
-		Directives: []string{
-			"SecRuleEngine On",
-			`SecRule ARGS "@contains badword" "id:1004,phase:2,deny,status:403,msg:'Blocked'"`,
-		},
-	}
-
-	routeWAF := alaye.WAFRoute{
-		Status:       expect.Active,
-		IgnoreGlobal: true,
-		// No rules — effectively disables WAF for this route
-	}
-
-	e, err := waf.NewForRoute(waf.RouteConfig{
-		Global: globalWAF,
-		Route:  &routeWAF,
-		Logger: ll.New("test"),
-	})
-	if err != nil {
-		t.Fatalf("NewForRoute: %v", err)
-	}
-
-	h := e.Middleware(okBackend())
-	w := doRequest(h, "GET", "/?input=badword", "")
-
-	// With IgnoreGlobal=true and no route rules, request should pass through
-	if w.Code != http.StatusOK {
-		t.Errorf("IgnoreGlobal=true with no route rules: want 200, got %d", w.Code)
+	// Run many requests to surface any leak (would panic or OOM if transactions leak)
+	for i := 0; i < 100; i++ {
+		w := doRequest(h, "GET", "/", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %d: want 200, got %d", i, w.Code)
+		}
 	}
 }
 
@@ -250,6 +214,43 @@ func TestEngine_WAFRoute_AddsRouteDirectives(t *testing.T) {
 	}
 }
 
+// WAFRoute — IgnoreGlobal prevents global WAF from applying
+
+func TestEngine_WAFRoute_IgnoreGlobal_DisablesGlobalWAF(t *testing.T) {
+	globalWAF := &alaye.WAF{
+		Status: expect.Active,
+		Driver: "coraza",
+		Mode:   "active",
+		Directives: []string{
+			"SecRuleEngine On",
+			`SecRule ARGS "@contains badword" "id:1004,phase:2,deny,status:403,msg:'Blocked'"`,
+		},
+	}
+
+	routeWAF := alaye.WAFRoute{
+		Status:       expect.Active,
+		IgnoreGlobal: true,
+		// No rules — effectively disables WAF for this route
+	}
+
+	e, err := waf.NewForRoute(waf.RouteConfig{
+		Global: globalWAF,
+		Route:  &routeWAF,
+		Logger: ll.New("test"),
+	})
+	if err != nil {
+		t.Fatalf("NewForRoute: %v", err)
+	}
+
+	h := e.Middleware(okBackend())
+	w := doRequest(h, "GET", "/?input=badword", "")
+
+	// With IgnoreGlobal=true and no route rules, request should pass through
+	if w.Code != http.StatusOK {
+		t.Errorf("IgnoreGlobal=true with no route rules: want 200, got %d", w.Code)
+	}
+}
+
 func TestEngine_WAFRoute_NilRoute_FallsBackToGlobal(t *testing.T) {
 	globalWAF := &alaye.WAF{
 		Status: expect.Active,
@@ -277,53 +278,53 @@ func TestEngine_WAFRoute_NilRoute_FallsBackToGlobal(t *testing.T) {
 	}
 }
 
-// Middleware chaining — WAF is in the right position (before backend)
-
-func TestEngine_Middleware_ChainOrder(t *testing.T) {
-	// If WAF blocks, backend should never be called
-	backendCalled := false
-	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backendCalled = true
-		w.WriteHeader(200)
-	})
-
-	e := newEngine(t, &alaye.WAF{
-		Status: expect.Active,
-		Driver: "coraza",
-		Mode:   "active",
-		Directives: []string{
-			"SecRuleEngine On",
-			`SecRule REQUEST_URI "@contains /admin" "id:4001,phase:1,deny,status:403,msg:'No admin'"`,
-		},
-	})
-
-	h := e.Middleware(backend)
-	w := doRequest(h, "GET", "/admin/secret", "")
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("blocked path: want 403, got %d", w.Code)
-	}
-	if backendCalled {
-		t.Error("backend should not be called when WAF blocks the request")
-	}
-}
-
-// Transaction cleanup — no goroutine or memory leaks on clean requests
-
-func TestEngine_TransactionCleanup_OnCleanRequest(t *testing.T) {
+func TestNew_ActiveWAF_ReturnsEngine(t *testing.T) {
 	e := newEngine(t, &alaye.WAF{
 		Status:     expect.Active,
 		Driver:     "coraza",
-		Mode:       "active",
-		Directives: []string{"SecRuleEngine On"},
+		Mode:       "monitor",
+		Directives: []string{"SecRuleEngine DetectionOnly"},
 	})
-	h := e.Middleware(okBackend())
+	if e == nil {
+		t.Fatal("active WAF should return non-nil engine")
+	}
+}
 
-	// Run many requests to surface any leak (would panic or OOM if transactions leak)
-	for i := 0; i < 100; i++ {
-		w := doRequest(h, "GET", "/", "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("request %d: want 200, got %d", i, w.Code)
-		}
+func TestNew_DisabledWAF_ReturnsNil(t *testing.T) {
+	e, err := waf.New(waf.Config{
+		WAF: &alaye.WAF{Status: expect.Inactive},
+	})
+	if err != nil {
+		t.Fatalf("disabled WAF should not error: %v", err)
+	}
+	if e != nil {
+		t.Fatal("disabled WAF should return nil engine")
+	}
+}
+
+func TestNew_InvalidDirective_ReturnsError(t *testing.T) {
+	_, err := waf.New(waf.Config{
+		WAF: &alaye.WAF{
+			Status:     expect.Active,
+			Driver:     "coraza",
+			Mode:       "active",
+			Directives: []string{"NotARealDirective !!!"},
+		},
+		Logger: ll.New("test"),
+	})
+	if err == nil {
+		t.Fatal("invalid Coraza directive should return error")
+	}
+}
+
+// Engine construction
+
+func TestNew_NilConfig_ReturnsNil(t *testing.T) {
+	e, err := waf.New(waf.Config{WAF: nil})
+	if err != nil {
+		t.Fatalf("nil WAF config should not error, got: %v", err)
+	}
+	if e != nil {
+		t.Fatal("nil WAF config should return nil engine")
 	}
 }

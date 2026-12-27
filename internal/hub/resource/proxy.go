@@ -3,6 +3,9 @@
 package resource
 
 import (
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/core/zulu"
@@ -10,8 +13,6 @@ import (
 	"github.com/agberohq/agbero/internal/hub/orchestrator"
 	"github.com/agberohq/agbero/internal/middleware/firewall"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/ll"
 )
 
 type Proxy struct {

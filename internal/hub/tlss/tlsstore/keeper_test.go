@@ -4,8 +4,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/keeper"
+
+	"github.com/agberohq/agbero/internal/pkg/security"
 )
 
 // setupTestKeeper creates a temporary Keeper instance for testing
@@ -95,194 +96,6 @@ func TestKeeperStorage_BasicSaveLoad(t *testing.T) {
 	}
 }
 
-func TestKeeperStorage_SaveWithDifferentIssuers(t *testing.T) {
-	store, cleanup := setupTestKeeper(t)
-	defer cleanup()
-
-	keeperStore, err := NewKeeper(store)
-	if err != nil {
-		t.Fatalf("Failed to create KeeperStore: %v", err)
-	}
-
-	domain := "test.com"
-	customCert := []byte("custom-cert")
-	customKey := []byte("custom-key")
-	acmeCert := []byte("acme-cert")
-	acmeKey := []byte("acme-key")
-	localCert := []byte("local-cert")
-	localKey := []byte("local-key")
-
-	// Save under different issuers
-	if err := keeperStore.Save(IssuerCustom, domain, customCert, customKey); err != nil {
-		t.Fatalf("Save custom failed: %v", err)
-	}
-	if err := keeperStore.Save(IssuerACME, domain, acmeCert, acmeKey); err != nil {
-		t.Fatalf("Save ACME failed: %v", err)
-	}
-	if err := keeperStore.Save(IssuerLocal, domain, localCert, localKey); err != nil {
-		t.Fatalf("Save local failed: %v", err)
-	}
-
-	// Load should return custom (highest priority)
-	cert, key, err := keeperStore.Load(domain)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-
-	if string(cert) != string(customCert) {
-		t.Errorf("Expected custom cert, got %s", cert)
-	}
-	if string(key) != string(customKey) {
-		t.Errorf("Expected custom key, got %s", key)
-	}
-}
-
-func TestKeeperStorage_LoadPriority(t *testing.T) {
-	store, cleanup := setupTestKeeper(t)
-	defer cleanup()
-
-	keeperStore, err := NewKeeper(store)
-	if err != nil {
-		t.Fatalf("Failed to create KeeperStore: %v", err)
-	}
-
-	domain := "priority.com"
-
-	// Save only under ACME (lower priority)
-	acmeCert := []byte("acme-cert")
-	acmeKey := []byte("acme-key")
-
-	if err := keeperStore.Save(IssuerACME, domain, acmeCert, acmeKey); err != nil {
-		t.Fatalf("Save ACME failed: %v", err)
-	}
-
-	// Load should return ACME (since custom doesn't exist)
-	cert, key, err := keeperStore.Load(domain)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-
-	if string(cert) != string(acmeCert) {
-		t.Errorf("Expected ACME cert, got %s", cert)
-	}
-	if string(key) != string(acmeKey) {
-		t.Errorf("Expected ACME key, got %s", key)
-	}
-
-	// Now add custom (higher priority)
-	customCert := []byte("custom-cert")
-	customKey := []byte("custom-key")
-
-	if err := keeperStore.Save(IssuerCustom, domain, customCert, customKey); err != nil {
-		t.Fatalf("Save custom failed: %v", err)
-	}
-
-	// Load should now return custom
-	cert, key, err = keeperStore.Load(domain)
-	if err != nil {
-		t.Fatalf("Load after custom save failed: %v", err)
-	}
-
-	if string(cert) != string(customCert) {
-		t.Errorf("Expected custom cert after save, got %s", cert)
-	}
-	if string(key) != string(customKey) {
-		t.Errorf("Expected custom key after save, got %s", key)
-	}
-}
-
-func TestKeeperStorage_SystemAndCA(t *testing.T) {
-	store, cleanup := setupTestKeeper(t)
-	defer cleanup()
-
-	keeperStore, err := NewKeeper(store)
-	if err != nil {
-		t.Fatalf("Failed to create KeeperStore: %v", err)
-	}
-
-	// Save CA certificate
-	caCert := []byte("ca-certificate-data")
-	caKey := []byte("ca-private-key")
-
-	if err := keeperStore.Save(IssuerCA, "ca", caCert, caKey); err != nil {
-		t.Fatalf("Save CA failed: %v", err)
-	}
-
-	// Save system key (ACME account)
-	systemKey := []byte("acme-account-private-key")
-
-	if err := keeperStore.Save(IssuerSystem, "acme_account", nil, systemKey); err != nil {
-		t.Fatalf("Save system key failed: %v", err)
-	}
-
-	// Load CA
-	loadedCert, loadedKey, err := keeperStore.Load("ca")
-	if err != nil {
-		t.Fatalf("Load CA failed: %v", err)
-	}
-
-	if string(loadedCert) != string(caCert) {
-		t.Errorf("CA cert mismatch")
-	}
-	if string(loadedKey) != string(caKey) {
-		t.Errorf("CA key mismatch")
-	}
-
-	// Load system key (should work even without cert)
-	_, loadedSysKey, err := keeperStore.Load("acme_account")
-	if err != nil {
-		t.Fatalf("Load system key failed: %v", err)
-	}
-
-	if string(loadedSysKey) != string(systemKey) {
-		t.Errorf("System key mismatch")
-	}
-}
-
-func TestKeeperStorage_List(t *testing.T) {
-	store, cleanup := setupTestKeeper(t)
-	defer cleanup()
-
-	keeperStore, err := NewKeeper(store)
-	if err != nil {
-		t.Fatalf("Failed to create KeeperStore: %v", err)
-	}
-
-	domains := []string{"a.com", "b.com", "c.com", "*.wildcard.com"}
-
-	for _, domain := range domains {
-		if err := keeperStore.Save(IssuerCustom, domain, []byte("cert"), []byte("key")); err != nil {
-			t.Fatalf("Save %s failed: %v", domain, err)
-		}
-	}
-
-	// Add some ACME certs
-	if err := keeperStore.Save(IssuerACME, "d.com", []byte("acme-cert"), []byte("acme-key")); err != nil {
-		t.Fatalf("Save ACME failed: %v", err)
-	}
-
-	list, err := keeperStore.List()
-	if err != nil {
-		t.Fatalf("List failed: %v", err)
-	}
-
-	// Should have all 5 domains (4 custom + 1 ACME)
-	if len(list) != 5 {
-		t.Errorf("Expected 5 domains, got %d: %v", len(list), list)
-	}
-
-	// Check wildcard conversion
-	found := false
-	for _, d := range list {
-		if d == "*.wildcard.com" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("Wildcard domain not properly preserved")
-	}
-}
-
 func TestKeeperStorage_Delete(t *testing.T) {
 	store, cleanup := setupTestKeeper(t)
 	defer cleanup()
@@ -348,7 +161,7 @@ func TestKeeperStorage_EmptyKey(t *testing.T) {
 	}
 }
 
-func TestKeeperStorage_NotFound(t *testing.T) {
+func TestKeeperStorage_List(t *testing.T) {
 	store, cleanup := setupTestKeeper(t)
 	defer cleanup()
 
@@ -357,10 +170,92 @@ func TestKeeperStorage_NotFound(t *testing.T) {
 		t.Fatalf("Failed to create KeeperStore: %v", err)
 	}
 
-	// Load non-existent domain
-	_, _, err = keeperStore.Load("does-not-exist.com")
-	if err != ErrCertNotFound {
-		t.Errorf("Expected ErrCertNotFound, got %v", err)
+	domains := []string{"a.com", "b.com", "c.com", "*.wildcard.com"}
+
+	for _, domain := range domains {
+		if err := keeperStore.Save(IssuerCustom, domain, []byte("cert"), []byte("key")); err != nil {
+			t.Fatalf("Save %s failed: %v", domain, err)
+		}
+	}
+
+	// Add some ACME certs
+	if err := keeperStore.Save(IssuerACME, "d.com", []byte("acme-cert"), []byte("acme-key")); err != nil {
+		t.Fatalf("Save ACME failed: %v", err)
+	}
+
+	list, err := keeperStore.List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+
+	// Should have all 5 domains (4 custom + 1 ACME)
+	if len(list) != 5 {
+		t.Errorf("Expected 5 domains, got %d: %v", len(list), list)
+	}
+
+	// Check wildcard conversion
+	found := false
+	for _, d := range list {
+		if d == "*.wildcard.com" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("Wildcard domain not properly preserved")
+	}
+}
+
+func TestKeeperStorage_LoadPriority(t *testing.T) {
+	store, cleanup := setupTestKeeper(t)
+	defer cleanup()
+
+	keeperStore, err := NewKeeper(store)
+	if err != nil {
+		t.Fatalf("Failed to create KeeperStore: %v", err)
+	}
+
+	domain := "priority.com"
+
+	// Save only under ACME (lower priority)
+	acmeCert := []byte("acme-cert")
+	acmeKey := []byte("acme-key")
+
+	if err := keeperStore.Save(IssuerACME, domain, acmeCert, acmeKey); err != nil {
+		t.Fatalf("Save ACME failed: %v", err)
+	}
+
+	// Load should return ACME (since custom doesn't exist)
+	cert, key, err := keeperStore.Load(domain)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if string(cert) != string(acmeCert) {
+		t.Errorf("Expected ACME cert, got %s", cert)
+	}
+	if string(key) != string(acmeKey) {
+		t.Errorf("Expected ACME key, got %s", key)
+	}
+
+	// Now add custom (higher priority)
+	customCert := []byte("custom-cert")
+	customKey := []byte("custom-key")
+
+	if err := keeperStore.Save(IssuerCustom, domain, customCert, customKey); err != nil {
+		t.Fatalf("Save custom failed: %v", err)
+	}
+
+	// Load should now return custom
+	cert, key, err = keeperStore.Load(domain)
+	if err != nil {
+		t.Fatalf("Load after custom save failed: %v", err)
+	}
+
+	if string(cert) != string(customCert) {
+		t.Errorf("Expected custom cert after save, got %s", cert)
+	}
+	if string(key) != string(customKey) {
+		t.Errorf("Expected custom key after save, got %s", key)
 	}
 }
 
@@ -397,25 +292,109 @@ func TestKeeperStorage_MultipleNamespaces(t *testing.T) {
 	}
 }
 
-// Benchmark tests
-func BenchmarkKeeperStorage_Save(b *testing.B) {
-	store, cleanup := setupTestKeeper(b)
+func TestKeeperStorage_NotFound(t *testing.T) {
+	store, cleanup := setupTestKeeper(t)
 	defer cleanup()
 
 	keeperStore, err := NewKeeper(store)
 	if err != nil {
-		b.Fatalf("Failed to create KeeperStore: %v", err)
+		t.Fatalf("Failed to create KeeperStore: %v", err)
 	}
 
-	certPEM := []byte("bench-cert")
-	keyPEM := []byte("bench-key")
+	// Load non-existent domain
+	_, _, err = keeperStore.Load("does-not-exist.com")
+	if err != ErrCertNotFound {
+		t.Errorf("Expected ErrCertNotFound, got %v", err)
+	}
+}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		domain := "bench" + string(rune(i)) + ".com"
-		if err := keeperStore.Save(IssuerCustom, domain, certPEM, keyPEM); err != nil {
-			b.Fatalf("Save failed: %v", err)
-		}
+func TestKeeperStorage_SaveWithDifferentIssuers(t *testing.T) {
+	store, cleanup := setupTestKeeper(t)
+	defer cleanup()
+
+	keeperStore, err := NewKeeper(store)
+	if err != nil {
+		t.Fatalf("Failed to create KeeperStore: %v", err)
+	}
+
+	domain := "test.com"
+	customCert := []byte("custom-cert")
+	customKey := []byte("custom-key")
+	acmeCert := []byte("acme-cert")
+	acmeKey := []byte("acme-key")
+	localCert := []byte("local-cert")
+	localKey := []byte("local-key")
+
+	// Save under different issuers
+	if err := keeperStore.Save(IssuerCustom, domain, customCert, customKey); err != nil {
+		t.Fatalf("Save custom failed: %v", err)
+	}
+	if err := keeperStore.Save(IssuerACME, domain, acmeCert, acmeKey); err != nil {
+		t.Fatalf("Save ACME failed: %v", err)
+	}
+	if err := keeperStore.Save(IssuerLocal, domain, localCert, localKey); err != nil {
+		t.Fatalf("Save local failed: %v", err)
+	}
+
+	// Load should return custom (highest priority)
+	cert, key, err := keeperStore.Load(domain)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if string(cert) != string(customCert) {
+		t.Errorf("Expected custom cert, got %s", cert)
+	}
+	if string(key) != string(customKey) {
+		t.Errorf("Expected custom key, got %s", key)
+	}
+}
+
+func TestKeeperStorage_SystemAndCA(t *testing.T) {
+	store, cleanup := setupTestKeeper(t)
+	defer cleanup()
+
+	keeperStore, err := NewKeeper(store)
+	if err != nil {
+		t.Fatalf("Failed to create KeeperStore: %v", err)
+	}
+
+	// Save CA certificate
+	caCert := []byte("ca-certificate-data")
+	caKey := []byte("ca-private-key")
+
+	if err := keeperStore.Save(IssuerCA, "ca", caCert, caKey); err != nil {
+		t.Fatalf("Save CA failed: %v", err)
+	}
+
+	// Save system key (ACME account)
+	systemKey := []byte("acme-account-private-key")
+
+	if err := keeperStore.Save(IssuerSystem, "acme_account", nil, systemKey); err != nil {
+		t.Fatalf("Save system key failed: %v", err)
+	}
+
+	// Load CA
+	loadedCert, loadedKey, err := keeperStore.Load("ca")
+	if err != nil {
+		t.Fatalf("Load CA failed: %v", err)
+	}
+
+	if string(loadedCert) != string(caCert) {
+		t.Errorf("CA cert mismatch")
+	}
+	if string(loadedKey) != string(caKey) {
+		t.Errorf("CA key mismatch")
+	}
+
+	// Load system key (should work even without cert)
+	_, loadedSysKey, err := keeperStore.Load("acme_account")
+	if err != nil {
+		t.Fatalf("Load system key failed: %v", err)
+	}
+
+	if string(loadedSysKey) != string(systemKey) {
+		t.Errorf("System key mismatch")
 	}
 }
 
@@ -442,6 +421,28 @@ func BenchmarkKeeperStorage_Load(b *testing.B) {
 		_, _, err := keeperStore.Load(domain)
 		if err != nil {
 			b.Fatalf("Load failed: %v", err)
+		}
+	}
+}
+
+// Benchmark tests
+func BenchmarkKeeperStorage_Save(b *testing.B) {
+	store, cleanup := setupTestKeeper(b)
+	defer cleanup()
+
+	keeperStore, err := NewKeeper(store)
+	if err != nil {
+		b.Fatalf("Failed to create KeeperStore: %v", err)
+	}
+
+	certPEM := []byte("bench-cert")
+	keyPEM := []byte("bench-key")
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		domain := "bench" + string(rune(i)) + ".com"
+		if err := keeperStore.Save(IssuerCustom, domain, certPEM, keyPEM); err != nil {
+			b.Fatalf("Save failed: %v", err)
 		}
 	}
 }

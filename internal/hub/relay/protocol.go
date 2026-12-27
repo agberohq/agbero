@@ -9,16 +9,16 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
-type frameKind string
-
 const (
-	frameControl      frameKind = "control"
-	frameCheck        frameKind = "check"
-	frameRegistration frameKind = "registration"
 	frameAck          frameKind = "ack"
+	frameCheck        frameKind = "check"
+	frameControl      frameKind = "control"
 	framePing         frameKind = "ping"
+	frameRegistration frameKind = "registration"
 	frameWork         frameKind = "work"
 )
+
+type frameKind string
 
 type hello struct {
 	Kind        frameKind `json:"kind"`
@@ -69,21 +69,20 @@ type ack struct {
 	Session *SessionReport `json:"session,omitempty"`
 }
 
-func writeFrame(w io.Writer, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
+func readDatagram(r io.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
 	}
-	if len(data) > def.RelayMaxFrameBytes {
-		return fmt.Errorf("relay: frame too large")
+	n := binary.BigEndian.Uint16(hdr[:])
+	if n == 0 {
+		return []byte{}, nil
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
 	}
-	_, err = w.Write(data)
-	return err
+	return payload, nil
 }
 
 func readFrame(r io.Reader, v any) error {
@@ -115,18 +114,19 @@ func writeDatagram(w io.Writer, payload []byte) error {
 	return err
 }
 
-func readDatagram(r io.Reader) ([]byte, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+func writeFrame(w io.Writer, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
 	}
-	n := binary.BigEndian.Uint16(hdr[:])
-	if n == 0 {
-		return []byte{}, nil
+	if len(data) > def.RelayMaxFrameBytes {
+		return fmt.Errorf("relay: frame too large")
 	}
-	payload := make([]byte, n)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, err
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
 	}
-	return payload, nil
+	_, err = w.Write(data)
+	return err
 }

@@ -14,6 +14,22 @@ type secretNode struct {
 	keeper map[string]string
 }
 
+func (n secretNode) write(t *testing.T, key, value string) {
+	t.Helper()
+	encrypted, err := n.cipher.Encrypt([]byte(value))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.apply(Envelope{Op: OpSecret, Key: key, Value: encrypted, Timestamp: time.Now().UnixNano()}, true)
+}
+
+// exchange is what memberlist does between two nodes: each merges the other's state.
+func exchange(a, b secretNode, join bool) {
+	stateA, stateB := a.LocalState(join), b.LocalState(join)
+	a.MergeRemoteState(stateB, join)
+	b.MergeRemoteState(stateA, join)
+}
+
 func newSecretNode(t *testing.T, keeper map[string]string) secretNode {
 	t.Helper()
 	cipher, err := security.NewCipher("0123456789abcdef0123456789abcdef")
@@ -38,22 +54,6 @@ func newSecretNode(t *testing.T, keeper map[string]string) secretNode {
 		},
 	}, NewMockHandler(), testLoogerCluster, nil, cipher, nil)
 	return n
-}
-
-func (n secretNode) write(t *testing.T, key, value string) {
-	t.Helper()
-	encrypted, err := n.cipher.Encrypt([]byte(value))
-	if err != nil {
-		t.Fatal(err)
-	}
-	n.apply(Envelope{Op: OpSecret, Key: key, Value: encrypted, Timestamp: time.Now().UnixNano()}, true)
-}
-
-// exchange is what memberlist does between two nodes: each merges the other's state.
-func exchange(a, b secretNode, join bool) {
-	stateA, stateB := a.LocalState(join), b.LocalState(join)
-	a.MergeRemoteState(stateB, join)
-	b.MergeRemoteState(stateA, join)
 }
 
 // On a join both sides sent all secrets as if just written, so the nodes swapped

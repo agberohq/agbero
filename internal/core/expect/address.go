@@ -9,9 +9,13 @@ import (
 // Address represents a versatile network address (e.g., :9090, 192.168.0.1, https://domain.com)
 type Address string
 
-// String returns the raw address string.
-func (a Address) String() string {
-	return string(a)
+// HostPort extracts the host and port, stripping the scheme.
+func (a Address) HostPort() string {
+	s := string(a)
+	if idx := strings.Index(s, "://"); idx != -1 {
+		s = s[idx+3:]
+	}
+	return s
 }
 
 // Scheme extracts the protocol scheme if present (e.g., "http", "https", "tcp", "unix").
@@ -26,13 +30,9 @@ func (a Address) Scheme() string {
 	return ""
 }
 
-// HostPort extracts the host and port, stripping the scheme.
-func (a Address) HostPort() string {
-	s := string(a)
-	if idx := strings.Index(s, "://"); idx != -1 {
-		s = s[idx+3:]
-	}
-	return s
+// String returns the raw address string.
+func (a Address) String() string {
+	return string(a)
 }
 
 // URL parses the address into a standard url.URL.

@@ -38,6 +38,10 @@ type TimeoutRoute struct {
 	Request expect.Duration `hcl:"request,attr" json:"request"`
 }
 
+func (t TimeoutRoute) IsZero() bool {
+	return t.Enabled.IsZero() && t.Request == 0
+}
+
 // Validate checks that the request timeout is non-negative when enabled.
 func (t *TimeoutRoute) Validate() error {
 	if t.Enabled.NotActive() {
@@ -47,8 +51,4 @@ func (t *TimeoutRoute) Validate() error {
 		return def.ErrNegativeRequestTimeout
 	}
 	return nil
-}
-
-func (t TimeoutRoute) IsZero() bool {
-	return t.Enabled.IsZero() && t.Request == 0
 }

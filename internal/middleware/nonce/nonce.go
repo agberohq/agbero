@@ -38,6 +38,11 @@ type Guard struct {
 	verify func(string) bool // token only
 }
 
+// NewDirectGuard creates a Guard that checks for an agbero session cookie.
+func NewDirectGuard() *Guard {
+	return &Guard{method: "direct"}
+}
+
 // NewMetaGuard creates a Guard that validates single-use nonces from store.
 func NewMetaGuard(store *Store) *Guard {
 	return &Guard{method: "meta", store: store}
@@ -47,11 +52,6 @@ func NewMetaGuard(store *Store) *Guard {
 // verify must return true iff the token is valid and unexpired.
 func NewTokenGuard(verify func(string) bool) *Guard {
 	return &Guard{method: "token", verify: verify}
-}
-
-// NewDirectGuard creates a Guard that checks for an agbero session cookie.
-func NewDirectGuard() *Guard {
-	return &Guard{method: "direct"}
 }
 
 // Middleware wraps next and enforces the guard.

@@ -7,10 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/pkg/parser"
-	"github.com/olekukonko/ll"
 )
 
 // BackupManifest describes the contents of a backup archive.
@@ -85,6 +86,22 @@ func NewSystem(cfg SystemConfig) *System {
 	return &System{cfg: cfg}
 }
 
+// isUnderAnyRoot reports whether abs falls inside at least one of roots.
+// Used to classify files as agbero-home vs externally managed.
+func isUnderAnyRoot(abs string, roots []string) bool {
+	for _, root := range roots {
+		rootAbs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(rootAbs, abs)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return true
+		}
+	}
+	return false
+}
+
 // loadGlobalConfig loads and applies defaults to a global configuration file.
 func loadGlobalConfig(configFile string) (*alaye.Global, error) {
 	global, err := parser.LoadGlobal(configFile)
@@ -112,20 +129,4 @@ func truncatePath(path string, maxLen int) string {
 		dir = "…/" + string(dirRunes[len(dirRunes)-available:])
 	}
 	return dir + string(filepath.Separator) + base
-}
-
-// isUnderAnyRoot reports whether abs falls inside at least one of roots.
-// Used to classify files as agbero-home vs externally managed.
-func isUnderAnyRoot(abs string, roots []string) bool {
-	for _, root := range roots {
-		rootAbs, err := filepath.Abs(root)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(rootAbs, abs)
-		if err == nil && !strings.HasPrefix(rel, "..") {
-			return true
-		}
-	}
-	return false
 }

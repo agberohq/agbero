@@ -11,12 +11,24 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/mappo"
 	"github.com/yl2chen/cidranger"
 	"go.etcd.io/bbolt"
+
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/expect"
+)
+
+const (
+	opAdd opType = iota
+	opRemove
+	opSync
+)
+
+const (
+	BlockTypeCIDR   BlockType = 1
+	BlockTypeSingle BlockType = 0
 )
 
 var (
@@ -28,11 +40,7 @@ type RuleIterator func(Rule) bool
 
 type opType int
 
-const (
-	opAdd opType = iota
-	opRemove
-	opSync
-)
+type BlockType uint8
 
 type operation struct {
 	Type opType
@@ -110,32 +118,29 @@ func NewStore(dataDir expect.Folder, logger *ll.Logger) (*Store, error) {
 	return s, nil
 }
 
-// Retain adds a reference for an additional engine that will share this store
-// (see Store.refs). Every Retain must be balanced by a Close.
-func (s *Store) Retain() {
-	if s == nil {
-		return
+func (s *Store) Add(r Rule) error {
+	s.cache.Set(r.IP, r)
+	s.indexNetwork(r.IP)
+	select {
+	case s.writeCh <- operation{Type: opAdd, Key: r.IP, Rule: r}:
+	default:
+		s.logger.Warn("firewall write buffer full, persistence dropped to preserve throughput")
 	}
-	s.refs.Add(1)
+	return nil
 }
 
-func (s *Store) loadToMemory() error {
-	return s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketName)
-		if b == nil {
-			return nil
-		}
-		c := b.Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			var r Rule
-			if err := json.Unmarshal(v, &r); err != nil {
-				continue
+func (s *Store) Clear() error {
+	s.cache.Clear()
+	s.reindexNetworks()
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		if err := tx.DeleteBucket(bucketName); err != nil {
+			if err == bbolt.ErrBucketNotFound {
+				return nil
 			}
-			if !r.IsExpired() {
-				s.cache.Set(string(k), r)
-			}
+			return err
 		}
-		return nil
+		_, err := tx.CreateBucket(bucketName)
+		return err
 	})
 }
 
@@ -155,40 +160,6 @@ func (s *Store) Close() error {
 	s.once.Do(func() { close(s.quit) })
 	s.wg.Wait()
 	return s.db.Close()
-}
-
-func (s *Store) Add(r Rule) error {
-	s.cache.Set(r.IP, r)
-	s.indexNetwork(r.IP)
-	select {
-	case s.writeCh <- operation{Type: opAdd, Key: r.IP, Rule: r}:
-	default:
-		s.logger.Warn("firewall write buffer full, persistence dropped to preserve throughput")
-	}
-	return nil
-}
-
-func (s *Store) Remove(ip string) error {
-	s.cache.Delete(ip)
-	s.dropNetwork(ip)
-	select {
-	case s.writeCh <- operation{Type: opRemove, Key: ip}:
-	default:
-		s.logger.Warn("firewall write buffer full, persistence dropped to preserve throughput")
-	}
-	return nil
-}
-
-// Sync blocks until all pending write operations are persisted to disk.
-func (s *Store) Sync() error {
-	done := make(chan struct{})
-	select {
-	case s.writeCh <- operation{Type: opSync, Done: done}:
-	case <-s.quit:
-		return fmt.Errorf("store closed")
-	}
-	<-done
-	return nil
 }
 
 func (s *Store) GetBan(ip string) (*Rule, error) {
@@ -225,58 +196,6 @@ func (s *Store) GetBan(ip string) (*Rule, error) {
 	return nil, errBanNotFound
 }
 
-func (s *Store) indexNetwork(key string) {
-	_, network, err := net.ParseCIDR(key)
-	if err != nil {
-		return
-	}
-	s.networksMu.Lock()
-	defer s.networksMu.Unlock()
-	if err := s.networks.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
-		s.logger.Fields("cidr", key, "err", err).Error("failed to index firewall range")
-		return
-	}
-	s.networkCount.Store(int64(s.networks.Len()))
-}
-
-func (s *Store) dropNetwork(key string) {
-	_, network, err := net.ParseCIDR(key)
-	if err != nil {
-		return
-	}
-	s.networksMu.Lock()
-	defer s.networksMu.Unlock()
-	_, _ = s.networks.Remove(*network)
-	s.networkCount.Store(int64(s.networks.Len()))
-}
-
-// reindexNetworks rebuilds the range index from the cache.
-func (s *Store) reindexNetworks() {
-	s.networksMu.Lock()
-	defer s.networksMu.Unlock()
-	s.networks = cidranger.NewPCTrieRanger()
-	s.cache.Range(func(key string, _ Rule) bool {
-		if _, network, err := net.ParseCIDR(key); err == nil {
-			_ = s.networks.Insert(cidranger.NewBasicRangerEntry(*network))
-		}
-		return true
-	})
-	s.networkCount.Store(int64(s.networks.Len()))
-}
-
-// normalizeTarget returns the canonical key and type for an IP or CIDR, so that
-// a ban, its lookup and its removal always agree on the spelling.
-func normalizeTarget(target string) (string, BlockType) {
-	target = strings.TrimSpace(target)
-	if _, network, err := net.ParseCIDR(target); err == nil {
-		return network.String(), BlockTypeCIDR
-	}
-	if ip := net.ParseIP(target); ip != nil {
-		return ip.String(), BlockTypeSingle
-	}
-	return target, BlockTypeSingle
-}
-
 func (s *Store) IterateActive(iter RuleIterator) error {
 	s.cache.Range(func(k string, r Rule) bool {
 		if r.IsExpired() {
@@ -294,21 +213,6 @@ func (s *Store) LoadAll() ([]Rule, error) {
 		return true
 	})
 	return active, nil
-}
-
-func (s *Store) Clear() error {
-	s.cache.Clear()
-	s.reindexNetworks()
-	return s.db.Update(func(tx *bbolt.Tx) error {
-		if err := tx.DeleteBucket(bucketName); err != nil {
-			if err == bbolt.ErrBucketNotFound {
-				return nil
-			}
-			return err
-		}
-		_, err := tx.CreateBucket(bucketName)
-		return err
-	})
 }
 
 func (s *Store) PruneExpired() (int, error) {
@@ -336,6 +240,83 @@ func (s *Store) PruneExpired() (int, error) {
 	})
 
 	return removed, err
+}
+
+func (s *Store) Remove(ip string) error {
+	s.cache.Delete(ip)
+	s.dropNetwork(ip)
+	select {
+	case s.writeCh <- operation{Type: opRemove, Key: ip}:
+	default:
+		s.logger.Warn("firewall write buffer full, persistence dropped to preserve throughput")
+	}
+	return nil
+}
+
+// Retain adds a reference for an additional engine that will share this store
+// (see Store.refs). Every Retain must be balanced by a Close.
+func (s *Store) Retain() {
+	if s == nil {
+		return
+	}
+	s.refs.Add(1)
+}
+
+// Sync blocks until all pending write operations are persisted to disk.
+func (s *Store) Sync() error {
+	done := make(chan struct{})
+	select {
+	case s.writeCh <- operation{Type: opSync, Done: done}:
+	case <-s.quit:
+		return fmt.Errorf("store closed")
+	}
+	<-done
+	return nil
+}
+
+func (s *Store) dropNetwork(key string) {
+	_, network, err := net.ParseCIDR(key)
+	if err != nil {
+		return
+	}
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	_, _ = s.networks.Remove(*network)
+	s.networkCount.Store(int64(s.networks.Len()))
+}
+
+func (s *Store) indexNetwork(key string) {
+	_, network, err := net.ParseCIDR(key)
+	if err != nil {
+		return
+	}
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	if err := s.networks.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
+		s.logger.Fields("cidr", key, "err", err).Error("failed to index firewall range")
+		return
+	}
+	s.networkCount.Store(int64(s.networks.Len()))
+}
+
+func (s *Store) loadToMemory() error {
+	return s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketName)
+		if b == nil {
+			return nil
+		}
+		c := b.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var r Rule
+			if err := json.Unmarshal(v, &r); err != nil {
+				continue
+			}
+			if !r.IsExpired() {
+				s.cache.Set(string(k), r)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) persistLoop() {
@@ -403,12 +384,19 @@ func (s *Store) persistLoop() {
 	}
 }
 
-type BlockType uint8
-
-const (
-	BlockTypeSingle BlockType = 0
-	BlockTypeCIDR   BlockType = 1
-)
+// reindexNetworks rebuilds the range index from the cache.
+func (s *Store) reindexNetworks() {
+	s.networksMu.Lock()
+	defer s.networksMu.Unlock()
+	s.networks = cidranger.NewPCTrieRanger()
+	s.cache.Range(func(key string, _ Rule) bool {
+		if _, network, err := net.ParseCIDR(key); err == nil {
+			_ = s.networks.Insert(cidranger.NewBasicRangerEntry(*network))
+		}
+		return true
+	})
+	s.networkCount.Store(int64(s.networks.Len()))
+}
 
 type Rule struct {
 	IP        string    `json:"ip"`
@@ -425,4 +413,17 @@ func (r *Rule) IsExpired() bool {
 		return false
 	}
 	return time.Now().After(r.ExpiresAt)
+}
+
+// normalizeTarget returns the canonical key and type for an IP or CIDR, so that
+// a ban, its lookup and its removal always agree on the spelling.
+func normalizeTarget(target string) (string, BlockType) {
+	target = strings.TrimSpace(target)
+	if _, network, err := net.ParseCIDR(target); err == nil {
+		return network.String(), BlockTypeCIDR
+	}
+	if ip := net.ParseIP(target); ip != nil {
+		return ip.String(), BlockTypeSingle
+	}
+	return target, BlockTypeSingle
 }

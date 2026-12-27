@@ -3,9 +3,10 @@ package alaye
 import (
 	"net/url"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type Fallback struct {
@@ -17,6 +18,22 @@ type Fallback struct {
 	RedirectURL string        `hcl:"redirect_url,attr" json:"redirect_url"`
 	ProxyURL    string        `hcl:"proxy_url,attr" json:"proxy_url"`
 	CacheTTL    int           `hcl:"cache_ttl,attr" json:"cache_ttl"`
+}
+
+// IsActive returns true if fallback is enabled and a type has been configured.
+func (f *Fallback) IsActive() bool {
+	return f.Enabled.Active() && f.Type != ""
+}
+
+func (f Fallback) IsZero() bool {
+	return f.Enabled.IsZero() &&
+		f.Type == "" &&
+		f.StatusCode == 0 &&
+		f.Body == "" &&
+		f.ContentType == "" &&
+		f.RedirectURL == "" &&
+		f.ProxyURL == "" &&
+		f.CacheTTL == 0
 }
 
 // Validate checks that the fallback type is valid and required fields are present.
@@ -56,20 +73,4 @@ func (f *Fallback) Validate() error {
 		return errors.New("fallback: cache_ttl cannot be negative")
 	}
 	return nil
-}
-
-// IsActive returns true if fallback is enabled and a type has been configured.
-func (f *Fallback) IsActive() bool {
-	return f.Enabled.Active() && f.Type != ""
-}
-
-func (f Fallback) IsZero() bool {
-	return f.Enabled.IsZero() &&
-		f.Type == "" &&
-		f.StatusCode == 0 &&
-		f.Body == "" &&
-		f.ContentType == "" &&
-		f.RedirectURL == "" &&
-		f.ProxyURL == "" &&
-		f.CacheTTL == 0
 }

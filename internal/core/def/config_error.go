@@ -12,11 +12,11 @@ var (
 
 // web
 var (
-	ErrRootRequired      = errors.New("root is required for web block")
-	ErrIndexPath         = errors.New("index cannot contain path separators")
-	ErrNoAddress         = errors.New("address unix:... cannot be empty")
 	ErrBadAddress        = errors.New("address must be unix:/path.sock or host:port")
+	ErrIndexPath         = errors.New("index cannot contain path separators")
 	ErrNegativeThreshold = errors.New("threshold cannot be negative")
+	ErrNoAddress         = errors.New("address unix:... cannot be empty")
+	ErrRootRequired      = errors.New("root is required for web block")
 )
 
 // wasm
@@ -28,63 +28,63 @@ var (
 
 // tls
 var (
-	ErrInvalidTLSMode     = errors.New("invalid TLS mode")
-	ErrUnsupportedTLSMode = errors.New("unsupported TLS mode")
-	ErrCertFileRequired   = errors.New("cert_file is required for local TLS")
-	ErrCertFileAbsolute   = errors.New("cert_file must be an absolute path")
-	ErrKeyFileRequired    = errors.New("key_file is required for local TLS")
-	ErrKeyFileAbsolute    = errors.New("key_file must be an absolute path")
+	ErrCertFileAbsolute = errors.New("cert_file must be an absolute path")
+	ErrCertFileRequired = errors.New("cert_file is required for local TLS")
+	ErrInvalidEmail     = errors.New("email must be a valid email address")
+	ErrInvalidTLSMode   = errors.New("invalid TLS mode")
+	ErrKeyFileAbsolute  = errors.New("key_file must be an absolute path")
+	ErrKeyFileRequired  = errors.New("key_file is required for local TLS")
 
-	ErrInvalidEmail         = errors.New("email must be a valid email address")
-	ErrRootRequiredCustomCA = errors.New("root is required for custom_ca")
 	ErrRootAbsolute         = errors.New("root must be an absolute path")
+	ErrRootRequiredCustomCA = errors.New("root is required for custom_ca")
+	ErrUnsupportedTLSMode   = errors.New("unsupported TLS mode")
 )
 
 // timeout
 var (
-	ErrNegativeReadTimeout       = errors.New("read timeout cannot be negative")
-	ErrNegativeWriteTimeout      = errors.New("write timeout cannot be negative")
 	ErrNegativeIdleTimeout       = errors.New("idle timeout cannot be negative")
 	ErrNegativeReadHeaderTimeout = errors.New("read_header timeout cannot be negative")
+	ErrNegativeReadTimeout       = errors.New("read timeout cannot be negative")
 	ErrNegativeRequestTimeout    = errors.New("request timeout cannot be negative")
+	ErrNegativeWriteTimeout      = errors.New("write timeout cannot be negative")
 )
 
 // backend
 var (
 	ErrBackendAddressRequired = errors.New("backend address is required")
 	ErrBackendInvalidScheme   = errors.New("invalid scheme")
-	ErrBackendNegativeWeight  = errors.New("backend weight cannot be negative")
 	ErrBackendInvalidSourceIP = errors.New("invalid source IP/CIDR condition")
+	ErrBackendNegativeWeight  = errors.New("backend weight cannot be negative")
 )
 
 // route
 var (
-	ErrRoutePathRequired   = errors.New("path is required")
-	ErrRouteInvalidPrefix  = errors.New("invalid path prefix")
-	ErrRouteNoBackendOrWeb = errors.New("route must have either 'backend', 'serverless` or a 'web' block")
-
-	ErrWebRouteStripPrefixes  = errors.New("web routes cannot have strip_prefixes")
-	ErrWebRouteUnsupportedLB  = errors.New("web routes only support default load balancing")
-	ErrWebRouteHealthCheck    = errors.New("web routes cannot have health_check")
-	ErrWebRouteCircuitBreaker = errors.New("web routes cannot have circuit_breaker")
-	ErrWebRouteRootRequired   = errors.New("web root cannot be empty")
-
-	ErrProxyRouteNoBackends        = errors.New("backends cannot be empty for proxy route")
-	ErrProxyRouteInvalidStrip      = errors.New("invalid strip_fixes")
 	ErrProxyRouteInvalidLBStrategy = errors.New("strategy is invalid")
+	ErrProxyRouteInvalidStrip      = errors.New("invalid strip_fixes")
+	ErrProxyRouteNoBackends        = errors.New("backends cannot be empty for proxy route")
+
+	ErrRouteInvalidPrefix     = errors.New("invalid path prefix")
+	ErrRouteNoBackendOrWeb    = errors.New("route must have either 'backend', 'serverless` or a 'web' block")
+	ErrRoutePathRequired      = errors.New("path is required")
+	ErrWebRouteCircuitBreaker = errors.New("web routes cannot have circuit_breaker")
+	ErrWebRouteHealthCheck    = errors.New("web routes cannot have health_check")
+
+	ErrWebRouteRootRequired  = errors.New("web root cannot be empty")
+	ErrWebRouteStripPrefixes = errors.New("web routes cannot have strip_prefixes")
+	ErrWebRouteUnsupportedLB = errors.New("web routes only support default load balancing")
 )
 
 // rate
 var (
-	ErrProxyRouteNegativeTTL        = errors.New("ttl cannot be negative")
-	ErrProxyRouteNegativeMaxEntries = errors.New("max_entries cannot be negative")
 	ErrProxyRouteInvalidAuthPrefix  = errors.New("invalid auth_prefix")
+	ErrProxyRouteNegativeMaxEntries = errors.New("max_entries cannot be negative")
+	ErrProxyRouteNegativeTTL        = errors.New("ttl cannot be negative")
 
-	ErrRateLimitNegativeRequests = errors.New("requests cannot be negative")
-	ErrRateLimitInvalidWindow    = errors.New("window must be positive when requests > 0")
-	ErrRateLimitNegativeBurst    = errors.New("burst cannot be negative")
 	ErrRateLimitBurstTooSmall    = errors.New("burst cannot be less than requests")
 	ErrRateLimitInvalidKeyHeader = errors.New("key_header cannot contain spaces")
+	ErrRateLimitInvalidWindow    = errors.New("window must be positive when requests > 0")
+	ErrRateLimitNegativeBurst    = errors.New("burst cannot be negative")
+	ErrRateLimitNegativeRequests = errors.New("requests cannot be negative")
 )
 
 // limit
@@ -94,17 +94,17 @@ var (
 
 // host
 var (
-	ErrNoDomains = errors.New("host must have at least one domain")
-
 	ErrDomainHasProtocol = errors.New("domain must not include protocol")
-	ErrInvalidPort       = errors.New("Invalid Port")
-	ErrNoRoutes          = errors.New("host must have at least one route")
+
+	ErrInvalidPort = errors.New("Invalid Port")
+	ErrNoDomains   = errors.New("host must have at least one domain")
+	ErrNoRoutes    = errors.New("host must have at least one route")
 )
 
 // health
 var (
-	ErrHealthPathRequired = errors.New("path is required for health_check")
 	ErrHealthPathInvalid  = errors.New("invalid health path")
+	ErrHealthPathRequired = errors.New("path is required for health_check")
 
 	ErrNegativeInterval       = errors.New("interval cannot be negative")
 	ErrNegativeTimeout        = errors.New("timeout cannot be negative")
@@ -113,21 +113,21 @@ var (
 
 // header
 var (
-	ErrSetHeaderKeyEmpty   = errors.New("set header key cannot be empty")
-	ErrSetHeaderValueEmpty = errors.New("empty set header value")
-	ErrHeaderNameEmpty     = errors.New("header name cannot be empty")
-
 	ErrAddHeaderKeyEmpty   = errors.New("add header key cannot be empty")
 	ErrAddHeaderValueEmpty = errors.New("empty add header value")
+	ErrHeaderNameEmpty     = errors.New("header name cannot be empty")
+
+	ErrSetHeaderKeyEmpty   = errors.New("set header key cannot be empty")
+	ErrSetHeaderValueEmpty = errors.New("empty set header value")
 )
 
 // gossip
 var (
 	ErrInvalidSecretKey   = errors.New("secret_key must be 16, 24, or 32 bytes")
-	ErrSeedEmpty          = errors.New("seed cannot be empty")
 	ErrInvalidSeed        = errors.New("seed must be a valid host:port")
 	ErrInvalidSeedFormat  = errors.New("invalid seed format")
 	ErrPrivateKeyAbsolute = errors.New("private_key_file must be an absolute path")
+	ErrSeedEmpty          = errors.New("seed cannot be empty")
 )
 
 // global
@@ -160,9 +160,9 @@ var (
 
 // auth-forward
 var (
-	ErrForwardAuthURLRequired      = errors.New("url is required for forward_auth")
-	ErrForwardAuthURLInvalid       = errors.New("url must start with http:// or https://")
 	ErrForwardAuthOnFailureInvalid = errors.New("on_failure must be 'allow' or 'deny'")
+	ErrForwardAuthURLInvalid       = errors.New("url must start with http:// or https://")
+	ErrForwardAuthURLRequired      = errors.New("url is required for forward_auth")
 )
 
 // auth-basic
@@ -178,14 +178,14 @@ var (
 
 // pprof
 var (
-	ErrPprofPortRequired = errors.New("pprof port is required when pprof is enabled")
 	ErrPprofLoopbackOnly = errors.New("pprof bind address must be a loopback address")
+	ErrPprofPortRequired = errors.New("pprof port is required when pprof is enabled")
 )
 
 // fallback
 var (
-	ErrFallbackRedirectURLRequired = errors.New("fallback: redirect_url required for type=redirect")
-	ErrFallbackProxyURLRequired    = errors.New("fallback: proxy_url required for type=proxy")
-	ErrFallbackTypeInvalid         = errors.New("fallback: type must be 'static', 'redirect', or 'proxy'")
 	ErrFallbackBodyRequired        = errors.New("fallback: body required for type=static")
+	ErrFallbackProxyURLRequired    = errors.New("fallback: proxy_url required for type=proxy")
+	ErrFallbackRedirectURLRequired = errors.New("fallback: redirect_url required for type=redirect")
+	ErrFallbackTypeInvalid         = errors.New("fallback: type must be 'static', 'redirect', or 'proxy'")
 )

@@ -19,13 +19,6 @@ func baseRoute() Route {
 	}
 }
 
-func TestHostRouteKey_NeverSharedBetweenHosts(t *testing.T) {
-	a, b := baseRoute(), baseRoute()
-	if HostRouteKey("a.com", &Host{}, &a) == HostRouteKey("b.com", &Host{}, &b) {
-		t.Fatal("two hosts with the same route config share a handler key")
-	}
-}
-
 func TestHostRouteKey_ChangesWithEverySetting(t *testing.T) {
 	for name, change := range map[string]func(*Route){
 		"header value":        func(r *Route) { r.Headers.Response.Set["X-A"] = "changed" },
@@ -46,6 +39,24 @@ func TestHostRouteKey_ChangesWithEverySetting(t *testing.T) {
 	}
 }
 
+func TestHostRouteKey_FollowsRotatedSecret(t *testing.T) {
+	r := baseRoute()
+	r.JWTAuth.Secret = "env.AGBERO_TEST_JWT"
+	t.Setenv("AGBERO_TEST_JWT", "one")
+	before := HostRouteKey("a.com", nil, &r)
+	t.Setenv("AGBERO_TEST_JWT", "two")
+	if HostRouteKey("a.com", nil, &r) == before {
+		t.Fatal("a rotated secret did not change the key")
+	}
+}
+
+func TestHostRouteKey_NeverSharedBetweenHosts(t *testing.T) {
+	a, b := baseRoute(), baseRoute()
+	if HostRouteKey("a.com", &Host{}, &a) == HostRouteKey("b.com", &Host{}, &b) {
+		t.Fatal("two hosts with the same route config share a handler key")
+	}
+}
+
 // The key must be stable, or every reload would rebuild every route and reset
 // its health state, sessions and workers.
 func TestHostRouteKey_StableForSameConfig(t *testing.T) {
@@ -63,16 +74,5 @@ func TestHostRouteKey_StableForSameConfig(t *testing.T) {
 	compiled := Route{Path: "/", Rewrites: []Rewrite{{Pattern: "^/a", Target: "/b", Regex: regexp.MustCompile("^/a")}}}
 	if plain.Key() != compiled.Key() {
 		t.Fatal("compiling a rewrite pattern changed the key")
-	}
-}
-
-func TestHostRouteKey_FollowsRotatedSecret(t *testing.T) {
-	r := baseRoute()
-	r.JWTAuth.Secret = "env.AGBERO_TEST_JWT"
-	t.Setenv("AGBERO_TEST_JWT", "one")
-	before := HostRouteKey("a.com", nil, &r)
-	t.Setenv("AGBERO_TEST_JWT", "two")
-	if HostRouteKey("a.com", nil, &r) == before {
-		t.Fatal("a rotated secret did not change the key")
 	}
 }

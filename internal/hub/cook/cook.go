@@ -11,23 +11,23 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/olekukonko/errors"
-
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/client"
 	"github.com/go-git/go-git/v6/plumbing/transport/http"
 	"github.com/go-git/go-git/v6/plumbing/transport/ssh"
+	"github.com/olekukonko/errors"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 var (
+	ErrAuthFailed       = errors.New("authentication failed")
 	ErrCloneFailed      = errors.New("git clone failed")
 	ErrInvalidCommit    = errors.New("invalid commit hash")
-	ErrWorkDirNotSet    = errors.New("work directory not set")
 	ErrRepositoryNotSet = errors.New("repository URL not set")
-	ErrAuthFailed       = errors.New("authentication failed")
+	ErrWorkDirNotSet    = errors.New("work directory not set")
 )
 
 // Config defines the configuration for a Cook instance.
@@ -57,6 +57,13 @@ type Metrics struct {
 	DeploymentErrors   atomic.Int64
 	DeploymentDuration atomic.Int64
 	LastDeploymentTime atomic.Value
+}
+
+// Deployment represents a single deployed version.
+type Deployment struct {
+	Commit    string
+	Path      string
+	CreatedAt time.Time
 }
 
 // Cook handles atomic git-based deployments with zero downtime.
@@ -108,13 +115,74 @@ func New(cfg Config) (*Cook, error) {
 	}, nil
 }
 
-// SetCurrentPath sets the serving path directly without a deployment.
-// Used exclusively by push-only mode so CurrentPath returns immediately
-// rather than blocking on a clone that will never happen.
-func (c *Cook) SetCurrentPath(path string) {
-	c.mu.Lock()
-	c.pushPath = path
-	c.mu.Unlock()
+// Cleanup removes old deployments keeping current + specified count.
+func (c *Cook) Cleanup(keep int) error {
+	current := c.CurrentCommit()
+	deployBase := c.deployBase()
+
+	entries, err := os.ReadDir(deployBase)
+	if err != nil {
+		return err
+	}
+
+	type deployInfo struct {
+		commit string
+		path   string
+		time   time.Time
+	}
+
+	var items []deployInfo
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), "tmp_") || e.Name() == current {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, deployInfo{
+			commit: e.Name(),
+			path:   filepath.Join(deployBase, e.Name()),
+			time:   info.ModTime(),
+		})
+	}
+
+	if len(items) <= keep {
+		return nil
+	}
+
+	for i := 0; i < len(items)-1; i++ {
+		for j := i + 1; j < len(items); j++ {
+			if items[i].time.After(items[j].time) {
+				items[i], items[j] = items[j], items[i]
+			}
+		}
+	}
+
+	toDelete := len(items) - keep
+	for i := range toDelete {
+		c.logger.Infof("cleaning up old deployment %s", items[i].commit[:8])
+		if err := os.RemoveAll(items[i].path); err != nil {
+			c.logger.Warnf("failed to remove %s: %v", items[i].commit[:8], err)
+		}
+	}
+	return nil
+}
+
+// CollectMetrics returns a snapshot of current metrics (if configured).
+func (c *Cook) CollectMetrics() Metrics {
+	if c.config.Metrics == nil {
+		return Metrics{}
+	}
+	return *c.config.Metrics
+}
+
+// CurrentCommit returns the commit hash of the active deployment.
+// Returns empty string in push-only mode.
+func (c *Cook) CurrentCommit() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.current
 }
 
 // CurrentPath returns the filesystem path currently being served.
@@ -154,12 +222,41 @@ func (c *Cook) CurrentPath() string {
 	return target
 }
 
-// CurrentCommit returns the commit hash of the active deployment.
-// Returns empty string in push-only mode.
-func (c *Cook) CurrentCommit() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.current
+// ListDeployments returns all available deployment commits sorted newest first.
+func (c *Cook) ListDeployments() ([]Deployment, error) {
+	deployBase := c.deployBase()
+	entries, err := os.ReadDir(deployBase)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var deps []Deployment
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), "tmp_") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		deps = append(deps, Deployment{
+			Commit:    e.Name(),
+			Path:      filepath.Join(deployBase, e.Name()),
+			CreatedAt: info.ModTime(),
+		})
+	}
+
+	for i := 0; i < len(deps)-1; i++ {
+		for j := i + 1; j < len(deps); j++ {
+			if deps[i].CreatedAt.Before(deps[j].CreatedAt) {
+				deps[i], deps[j] = deps[j], deps[i]
+			}
+		}
+	}
+	return deps, nil
 }
 
 // Make performs an atomic deployment from the configured repository.
@@ -292,127 +389,13 @@ func (c *Cook) Rollback(commitHash string) error {
 	return nil
 }
 
-// ListDeployments returns all available deployment commits sorted newest first.
-func (c *Cook) ListDeployments() ([]Deployment, error) {
-	deployBase := c.deployBase()
-	entries, err := os.ReadDir(deployBase)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var deps []Deployment
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), "tmp_") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		deps = append(deps, Deployment{
-			Commit:    e.Name(),
-			Path:      filepath.Join(deployBase, e.Name()),
-			CreatedAt: info.ModTime(),
-		})
-	}
-
-	for i := 0; i < len(deps)-1; i++ {
-		for j := i + 1; j < len(deps); j++ {
-			if deps[i].CreatedAt.Before(deps[j].CreatedAt) {
-				deps[i], deps[j] = deps[j], deps[i]
-			}
-		}
-	}
-	return deps, nil
-}
-
-// Cleanup removes old deployments keeping current + specified count.
-func (c *Cook) Cleanup(keep int) error {
-	current := c.CurrentCommit()
-	deployBase := c.deployBase()
-
-	entries, err := os.ReadDir(deployBase)
-	if err != nil {
-		return err
-	}
-
-	type deployInfo struct {
-		commit string
-		path   string
-		time   time.Time
-	}
-
-	var items []deployInfo
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), "tmp_") || e.Name() == current {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		items = append(items, deployInfo{
-			commit: e.Name(),
-			path:   filepath.Join(deployBase, e.Name()),
-			time:   info.ModTime(),
-		})
-	}
-
-	if len(items) <= keep {
-		return nil
-	}
-
-	for i := 0; i < len(items)-1; i++ {
-		for j := i + 1; j < len(items); j++ {
-			if items[i].time.After(items[j].time) {
-				items[i], items[j] = items[j], items[i]
-			}
-		}
-	}
-
-	toDelete := len(items) - keep
-	for i := range toDelete {
-		c.logger.Infof("cleaning up old deployment %s", items[i].commit[:8])
-		if err := os.RemoveAll(items[i].path); err != nil {
-			c.logger.Warnf("failed to remove %s: %v", items[i].commit[:8], err)
-		}
-	}
-	return nil
-}
-
-// CollectMetrics returns a snapshot of current metrics (if configured).
-func (c *Cook) CollectMetrics() Metrics {
-	if c.config.Metrics == nil {
-		return Metrics{}
-	}
-	return *c.config.Metrics
-}
-
-// internal helpers
-
-func (c *Cook) validate() error {
-	if c.config.URL == "" {
-		return ErrRepositoryNotSet
-	}
-	if c.config.WorkDir == "" {
-		return ErrWorkDirNotSet
-	}
-	return nil
-}
-
-func (c *Cook) workDir() string {
-	return c.config.WorkDir
-}
-
-func (c *Cook) deployBase() string {
-	return filepath.Join(c.workDir(), "deploy")
-}
-
-func (c *Cook) deployPath(commit string) string {
-	return filepath.Join(c.deployBase(), commit)
+// SetCurrentPath sets the serving path directly without a deployment.
+// Used exclusively by push-only mode so CurrentPath returns immediately
+// rather than blocking on a clone that will never happen.
+func (c *Cook) SetCurrentPath(path string) {
+	c.mu.Lock()
+	c.pushPath = path
+	c.mu.Unlock()
 }
 
 func (c *Cook) atomicSwitch(deployDir, commitHash string) error {
@@ -436,6 +419,14 @@ func (c *Cook) atomicSwitch(deployDir, commitHash string) error {
 
 func (c *Cook) cleanupDeployments(_ string) {
 	_ = c.Cleanup(c.config.KeepLast)
+}
+
+func (c *Cook) deployBase() string {
+	return filepath.Join(c.workDir(), "deploy")
+}
+
+func (c *Cook) deployPath(commit string) string {
+	return filepath.Join(c.deployBase(), commit)
 }
 
 // getAuth builds the transport client options for the configured auth type.
@@ -484,9 +475,18 @@ func (c *Cook) recordMetrics(start time.Time, err error) {
 	c.logger.Fields("duration_ms", duration.Milliseconds(), "error", err != nil).Debug("deployment completed")
 }
 
-// Deployment represents a single deployed version.
-type Deployment struct {
-	Commit    string
-	Path      string
-	CreatedAt time.Time
+// internal helpers
+
+func (c *Cook) validate() error {
+	if c.config.URL == "" {
+		return ErrRepositoryNotSet
+	}
+	if c.config.WorkDir == "" {
+		return ErrWorkDirNotSet
+	}
+	return nil
+}
+
+func (c *Cook) workDir() string {
+	return c.config.WorkDir
 }

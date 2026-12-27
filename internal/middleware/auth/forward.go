@@ -14,13 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/olekukonko/errors"
+	"github.com/olekukonko/mappo"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/safedial"
-	"github.com/olekukonko/errors"
-	"github.com/olekukonko/mappo"
 )
 
 var forwardAuthAllowedDenyHeaders = map[string]bool{
@@ -58,48 +59,98 @@ type forwardAuth struct {
 	dialContext dialContextFunc
 }
 
-// Forward is the public constructor. It returns an http.Handler middleware
-// that authenticates each request by forwarding it to an external auth service.
-// The upstream request proceeds only when the auth service responds 2xx.
-func Forward(res *resource.Resource, cfg *alaye.ForwardAuth) func(http.Handler) http.Handler {
-	if cfg.Enabled.NotActive() || cfg.URL == "" {
-		return func(next http.Handler) http.Handler { return next }
+// applyRequestExtras forwards method, URI, IP, and body as configured.
+func (fa *forwardAuth) applyRequestExtras(r *http.Request, authReq *http.Request) {
+	ipMgr := zulu.NewIP()
+	if fa.cfg.Request.ForwardMethod {
+		authReq.Header.Set(def.HeaderXOriginalMethod, r.Method)
 	}
-	fa := &forwardAuth{res: res, cfg: cfg}
-	fa.init()
-	return fa.middleware
+	if fa.cfg.Request.ForwardURI {
+		authReq.Header.Set(def.HeaderXOriginalURI, r.URL.RequestURI())
+	}
+	if fa.cfg.Request.ForwardIP {
+		authReq.Header.Set(def.HeaderXForwardedFor, ipMgr.ClientIP(r))
+	}
+
+	switch fa.cfg.Request.BodyMode {
+	case "metadata":
+		authReq.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		cl := r.Header.Get("Content-Length")
+		if cl == "" && r.ContentLength > 0 {
+			cl = strconv.FormatInt(r.ContentLength, 10)
+		}
+		if cl != "" {
+			authReq.Header.Set("Content-Length", cl)
+		}
+	case "limited":
+		maxBody := fa.cfg.Request.MaxBody
+		if maxBody <= 0 {
+			maxBody = def.ForwardAuthMaxBodyDefault
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+		if err != nil {
+			return
+		}
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
+		authReq.Body = io.NopCloser(bytes.NewReader(body))
+		authReq.ContentLength = int64(len(body))
+	}
 }
 
-// newForwardAuthWithDialer is used by tests to inject a custom DialContext so
-// httptest servers (127.0.0.1) are reachable without AllowPrivate = true.
-func newForwardAuthWithDialer(res *resource.Resource, cfg *alaye.ForwardAuth, dial dialContextFunc) func(http.Handler) http.Handler {
-	if cfg.Enabled.NotActive() || cfg.URL == "" {
-		return func(next http.Handler) http.Handler { return next }
+// buildAuthRequest constructs the outbound request to the auth service.
+func (fa *forwardAuth) buildAuthRequest(ctx context.Context, r *http.Request) (*http.Request, error) {
+	method := http.MethodGet
+	if fa.cfg.Request.Method != "" {
+		method = strings.ToUpper(fa.cfg.Request.Method)
 	}
-	fa := &forwardAuth{res: res, cfg: cfg, dialContext: dial}
-	fa.init()
-	return fa.middleware
+
+	authReq, err := http.NewRequestWithContext(ctx, method, fa.cfg.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if fa.cfg.Request.Enabled.Active() {
+		copyHeaders(r.Header, authReq.Header, fa.cfg.Request.Headers)
+	} else {
+		copyHeaders(r.Header, authReq.Header, nil)
+	}
+
+	if fa.cfg.Request.Enabled.Active() {
+		fa.applyRequestExtras(r, authReq)
+	}
+
+	return authReq, nil
 }
 
-// init resolves all derived values and builds the HTTP client.
-func (fa *forwardAuth) init() {
-	fa.onFailure = strings.ToLower(fa.cfg.OnFailure)
-	if fa.onFailure != def.Allow {
-		fa.onFailure = def.Deny
+// buildCacheKey produces a collision-resistant cache key for the forward-auth
+// result. It uses SHA-256 (truncated to 32 hex chars / 128 bits) rather than
+// a non-cryptographic hash. xxhash has a 64-bit output space — acceptable for
+// general-purpose hashing but not for an authentication boundary where a
+// collision grants an attacker access with another user's cached credentials.
+// SHA-256 provides a 2^128 collision space even after truncation, making
+// intentional collisions computationally infeasible.
+func (fa *forwardAuth) buildCacheKey(r *http.Request) string {
+	h := sha256.New()
+	if fa.cachePrefix != "" {
+		io.WriteString(h, fa.cachePrefix)
+		io.WriteString(h, "|")
 	}
-
-	fa.cachePrefix = fa.cfg.Name
-	if fa.cachePrefix == "" {
-		fa.cachePrefix = "default_" + fa.cfg.URL
+	keys := fa.cfg.Request.CacheKey
+	if len(keys) == 0 {
+		keys = []string{"Authorization", "Cookie"}
 	}
-
-	fa.timeout = fa.cfg.Timeout.StdDuration()
-	if fa.timeout <= 0 {
-		fa.timeout = def.DefaultForwardAuthTimeout
+	for _, k := range keys {
+		io.WriteString(h, r.Header.Get(k))
+		io.WriteString(h, "|")
 	}
-
-	fa.cacheTTL = fa.cfg.Response.CacheTTL.StdDuration()
-	fa.client = fa.buildClient()
+	io.WriteString(h, r.Method)
+	io.WriteString(h, "|")
+	io.WriteString(h, r.URL.Path)
+	io.WriteString(h, "|")
+	io.WriteString(h, r.URL.RawQuery)
+	// Truncate to 32 hex characters (128 bits). Full SHA-256 is 64 chars —
+	// 128 bits is sufficient for collision resistance while keeping cache keys compact.
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 // buildClient constructs the HTTP client for this instance.
@@ -131,6 +182,26 @@ func (fa *forwardAuth) buildClient() *http.Client {
 	return fa.buildPlainClient(dial)
 }
 
+// buildPlainClient clones the resource's shared transport (inheriting all
+// tuning) without mutating the global client, then optionally installs the
+// safe dialer.
+func (fa *forwardAuth) buildPlainClient(dial dialContextFunc) *http.Client {
+	base, _ := fa.res.HTTPClient.Transport.(*http.Transport)
+	var transport *http.Transport
+	if base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	if dial != nil {
+		transport.DialContext = dial
+	}
+	return &http.Client{
+		Timeout:   fa.timeout,
+		Transport: transport,
+	}
+}
+
 // buildTLSClient constructs a client with a custom TLS configuration.
 func (fa *forwardAuth) buildTLSClient(dial dialContextFunc) *http.Client {
 	tlsConfig, err := buildTLSConfig(fa.cfg.TLS)
@@ -152,24 +223,70 @@ func (fa *forwardAuth) buildTLSClient(dial dialContextFunc) *http.Client {
 	return &http.Client{Timeout: fa.timeout, Transport: transport}
 }
 
-// buildPlainClient clones the resource's shared transport (inheriting all
-// tuning) without mutating the global client, then optionally installs the
-// safe dialer.
-func (fa *forwardAuth) buildPlainClient(dial dialContextFunc) *http.Client {
-	base, _ := fa.res.HTTPClient.Transport.(*http.Transport)
-	var transport *http.Transport
-	if base != nil {
-		transport = base.Clone()
-	} else {
-		transport = &http.Transport{}
+// fail handles auth service errors according to the on_failure policy.
+func (fa *forwardAuth) fail(w http.ResponseWriter, r *http.Request, next http.Handler, msg string) {
+	if fa.onFailure == def.Allow {
+		next.ServeHTTP(w, r)
+		return
 	}
-	if dial != nil {
-		transport.DialContext = dial
+	http.Error(w, msg, http.StatusForbidden)
+}
+
+// handleAllow processes a 2xx response: copies auth headers to the upstream
+// request, optionally caches the result, then calls next.
+func (fa *forwardAuth) handleAllow(w http.ResponseWriter, r *http.Request, next http.Handler, resp *http.Response, cacheKey string) {
+	if fa.cfg.Response.Enabled.Active() {
+		headersToCopy := make(http.Header)
+		for _, h := range fa.cfg.Response.CopyHeaders {
+			for _, v := range resp.Header.Values(h) {
+				headersToCopy.Add(h, v)
+				r.Header.Add(h, v)
+			}
+		}
+		if fa.cacheTTL > 0 {
+			fa.res.AuthCache.StoreTTL(cacheKey, &mappo.Item{Value: true}, fa.cacheTTL)
+			fa.res.AuthCache.StoreTTL(cacheKey+"_headers", &mappo.Item{Value: headersToCopy}, fa.cacheTTL)
+		}
+	} else if fa.cacheTTL > 0 {
+		fa.res.AuthCache.StoreTTL(cacheKey, &mappo.Item{Value: true}, fa.cacheTTL)
 	}
-	return &http.Client{
-		Timeout:   fa.timeout,
-		Transport: transport,
+	next.ServeHTTP(w, r)
+}
+
+// handleDeny writes a non-2xx auth response back to the client, forwarding
+// only the safe subset of headers defined in forwardAuthAllowedDenyHeaders.
+func (fa *forwardAuth) handleDeny(w http.ResponseWriter, resp *http.Response) {
+	for k, vv := range resp.Header {
+		if !forwardAuthAllowedDenyHeaders[k] {
+			continue
+		}
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
 	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+// init resolves all derived values and builds the HTTP client.
+func (fa *forwardAuth) init() {
+	fa.onFailure = strings.ToLower(fa.cfg.OnFailure)
+	if fa.onFailure != def.Allow {
+		fa.onFailure = def.Deny
+	}
+
+	fa.cachePrefix = fa.cfg.Name
+	if fa.cachePrefix == "" {
+		fa.cachePrefix = "default_" + fa.cfg.URL
+	}
+
+	fa.timeout = fa.cfg.Timeout.StdDuration()
+	if fa.timeout <= 0 {
+		fa.timeout = def.DefaultForwardAuthTimeout
+	}
+
+	fa.cacheTTL = fa.cfg.Response.CacheTTL.StdDuration()
+	fa.client = fa.buildClient()
 }
 
 // middleware is the http.Handler returned to callers.
@@ -236,143 +353,48 @@ func (fa *forwardAuth) serveCached(w http.ResponseWriter, r *http.Request, next 
 	return true
 }
 
-// buildAuthRequest constructs the outbound request to the auth service.
-func (fa *forwardAuth) buildAuthRequest(ctx context.Context, r *http.Request) (*http.Request, error) {
-	method := http.MethodGet
-	if fa.cfg.Request.Method != "" {
-		method = strings.ToUpper(fa.cfg.Request.Method)
-	}
+// errorTransport is an http.RoundTripper that always returns a fixed error.
+// Used when TLS config construction fails so the error surfaces at request
+// time with a clear message rather than panicking at construction time.
+type errorTransport struct{ err error }
 
-	authReq, err := http.NewRequestWithContext(ctx, method, fa.cfg.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	if fa.cfg.Request.Enabled.Active() {
-		copyHeaders(r.Header, authReq.Header, fa.cfg.Request.Headers)
-	} else {
-		copyHeaders(r.Header, authReq.Header, nil)
-	}
-
-	if fa.cfg.Request.Enabled.Active() {
-		fa.applyRequestExtras(r, authReq)
-	}
-
-	return authReq, nil
+func (e *errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
 }
 
-// applyRequestExtras forwards method, URI, IP, and body as configured.
-func (fa *forwardAuth) applyRequestExtras(r *http.Request, authReq *http.Request) {
-	ipMgr := zulu.NewIP()
-	if fa.cfg.Request.ForwardMethod {
-		authReq.Header.Set(def.HeaderXOriginalMethod, r.Method)
+// Forward is the public constructor. It returns an http.Handler middleware
+// that authenticates each request by forwarding it to an external auth service.
+// The upstream request proceeds only when the auth service responds 2xx.
+func Forward(res *resource.Resource, cfg *alaye.ForwardAuth) func(http.Handler) http.Handler {
+	if cfg.Enabled.NotActive() || cfg.URL == "" {
+		return func(next http.Handler) http.Handler { return next }
 	}
-	if fa.cfg.Request.ForwardURI {
-		authReq.Header.Set(def.HeaderXOriginalURI, r.URL.RequestURI())
-	}
-	if fa.cfg.Request.ForwardIP {
-		authReq.Header.Set(def.HeaderXForwardedFor, ipMgr.ClientIP(r))
-	}
+	fa := &forwardAuth{res: res, cfg: cfg}
+	fa.init()
+	return fa.middleware
+}
 
-	switch fa.cfg.Request.BodyMode {
-	case "metadata":
-		authReq.Header.Set("Content-Type", r.Header.Get("Content-Type"))
-		cl := r.Header.Get("Content-Length")
-		if cl == "" && r.ContentLength > 0 {
-			cl = strconv.FormatInt(r.ContentLength, 10)
-		}
-		if cl != "" {
-			authReq.Header.Set("Content-Length", cl)
-		}
-	case "limited":
-		maxBody := fa.cfg.Request.MaxBody
-		if maxBody <= 0 {
-			maxBody = def.ForwardAuthMaxBodyDefault
-		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+// buildTLSConfig builds a tls.Config from the ForwardTLS block.
+func buildTLSConfig(cfg alaye.ForwardTLS) (*tls.Config, error) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.InsecureSkipVerify {
+		tlsCfg.InsecureSkipVerify = true
+	}
+	if cfg.ClientCert != "" && cfg.ClientKey != "" {
+		cert, err := tls.X509KeyPair([]byte(cfg.ClientCert.String()), []byte(cfg.ClientKey.String()))
 		if err != nil {
-			return
+			return nil, errors.Newf("failed to parse client cert/key: %w", err)
 		}
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-		authReq.Body = io.NopCloser(bytes.NewReader(body))
-		authReq.ContentLength = int64(len(body))
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
-}
-
-// handleAllow processes a 2xx response: copies auth headers to the upstream
-// request, optionally caches the result, then calls next.
-func (fa *forwardAuth) handleAllow(w http.ResponseWriter, r *http.Request, next http.Handler, resp *http.Response, cacheKey string) {
-	if fa.cfg.Response.Enabled.Active() {
-		headersToCopy := make(http.Header)
-		for _, h := range fa.cfg.Response.CopyHeaders {
-			for _, v := range resp.Header.Values(h) {
-				headersToCopy.Add(h, v)
-				r.Header.Add(h, v)
-			}
+	if cfg.CA != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(cfg.CA.String())) {
+			return nil, errors.New("failed to parse CA certificate")
 		}
-		if fa.cacheTTL > 0 {
-			fa.res.AuthCache.StoreTTL(cacheKey, &mappo.Item{Value: true}, fa.cacheTTL)
-			fa.res.AuthCache.StoreTTL(cacheKey+"_headers", &mappo.Item{Value: headersToCopy}, fa.cacheTTL)
-		}
-	} else if fa.cacheTTL > 0 {
-		fa.res.AuthCache.StoreTTL(cacheKey, &mappo.Item{Value: true}, fa.cacheTTL)
+		tlsCfg.RootCAs = pool
 	}
-	next.ServeHTTP(w, r)
-}
-
-// handleDeny writes a non-2xx auth response back to the client, forwarding
-// only the safe subset of headers defined in forwardAuthAllowedDenyHeaders.
-func (fa *forwardAuth) handleDeny(w http.ResponseWriter, resp *http.Response) {
-	for k, vv := range resp.Header {
-		if !forwardAuthAllowedDenyHeaders[k] {
-			continue
-		}
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
-}
-
-// fail handles auth service errors according to the on_failure policy.
-func (fa *forwardAuth) fail(w http.ResponseWriter, r *http.Request, next http.Handler, msg string) {
-	if fa.onFailure == def.Allow {
-		next.ServeHTTP(w, r)
-		return
-	}
-	http.Error(w, msg, http.StatusForbidden)
-}
-
-// buildCacheKey produces a collision-resistant cache key for the forward-auth
-// result. It uses SHA-256 (truncated to 32 hex chars / 128 bits) rather than
-// a non-cryptographic hash. xxhash has a 64-bit output space — acceptable for
-// general-purpose hashing but not for an authentication boundary where a
-// collision grants an attacker access with another user's cached credentials.
-// SHA-256 provides a 2^128 collision space even after truncation, making
-// intentional collisions computationally infeasible.
-func (fa *forwardAuth) buildCacheKey(r *http.Request) string {
-	h := sha256.New()
-	if fa.cachePrefix != "" {
-		io.WriteString(h, fa.cachePrefix)
-		io.WriteString(h, "|")
-	}
-	keys := fa.cfg.Request.CacheKey
-	if len(keys) == 0 {
-		keys = []string{"Authorization", "Cookie"}
-	}
-	for _, k := range keys {
-		io.WriteString(h, r.Header.Get(k))
-		io.WriteString(h, "|")
-	}
-	io.WriteString(h, r.Method)
-	io.WriteString(h, "|")
-	io.WriteString(h, r.URL.Path)
-	io.WriteString(h, "|")
-	io.WriteString(h, r.URL.RawQuery)
-	// Truncate to 32 hex characters (128 bits). Full SHA-256 is 64 chars —
-	// 128 bits is sufficient for collision resistance while keeping cache keys compact.
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	return tlsCfg, nil
 }
 
 // Package-level helpers (shared across auth middleware files in this package)
@@ -400,27 +422,15 @@ func copyHeadersToRequest(src http.Header, r *http.Request, keys []string) {
 	}
 }
 
-// buildTLSConfig builds a tls.Config from the ForwardTLS block.
-func buildTLSConfig(cfg alaye.ForwardTLS) (*tls.Config, error) {
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.InsecureSkipVerify {
-		tlsCfg.InsecureSkipVerify = true
+// newForwardAuthWithDialer is used by tests to inject a custom DialContext so
+// httptest servers (127.0.0.1) are reachable without AllowPrivate = true.
+func newForwardAuthWithDialer(res *resource.Resource, cfg *alaye.ForwardAuth, dial dialContextFunc) func(http.Handler) http.Handler {
+	if cfg.Enabled.NotActive() || cfg.URL == "" {
+		return func(next http.Handler) http.Handler { return next }
 	}
-	if cfg.ClientCert != "" && cfg.ClientKey != "" {
-		cert, err := tls.X509KeyPair([]byte(cfg.ClientCert.String()), []byte(cfg.ClientKey.String()))
-		if err != nil {
-			return nil, errors.Newf("failed to parse client cert/key: %w", err)
-		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
-	}
-	if cfg.CA != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(cfg.CA.String())) {
-			return nil, errors.New("failed to parse CA certificate")
-		}
-		tlsCfg.RootCAs = pool
-	}
-	return tlsCfg, nil
+	fa := &forwardAuth{res: res, cfg: cfg, dialContext: dial}
+	fa.init()
+	return fa.middleware
 }
 
 // ssrfSafeDialContext returns a DialContext that blocks connections to private,
@@ -429,13 +439,4 @@ func buildTLSConfig(cfg alaye.ForwardTLS) (*tls.Config, error) {
 // reference ssrfSafeDialContext by name continue to compile.
 func ssrfSafeDialContext(d *net.Dialer) dialContextFunc {
 	return safedial.New(d, "forward_auth")
-}
-
-// errorTransport is an http.RoundTripper that always returns a fixed error.
-// Used when TLS config construction fails so the error surfaces at request
-// time with a clear message rather than panicking at construction time.
-type errorTransport struct{ err error }
-
-func (e *errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, e.err
 }

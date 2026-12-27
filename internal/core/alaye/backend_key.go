@@ -14,11 +14,6 @@ type Key struct {
 	Addr     string
 }
 
-// String is used for logging and identification, never on the hot path.
-func (k Key) String() string {
-	return strings.Join([]string{k.Protocol, k.Domain, k.Path, k.Addr}, "|")
-}
-
 // ID is used for logging and identification, never on the hot path.
 func (k Key) ID(counter uint64) string {
 	return strings.Join([]string{
@@ -28,4 +23,9 @@ func (k Key) ID(counter uint64) string {
 		k.Addr,
 		strconv.FormatUint(counter, 10),
 	}, "|")
+}
+
+// String is used for logging and identification, never on the hot path.
+func (k Key) String() string {
+	return strings.Join([]string{k.Protocol, k.Domain, k.Path, k.Addr}, "|")
 }

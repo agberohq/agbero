@@ -13,41 +13,6 @@ func echoHandler(method string, params json.RawMessage) (any, error) {
 	return method + ":" + s, nil
 }
 
-func TestAnchorOwnerAttachAndRelease(t *testing.T) {
-	dir := t.TempDir()
-	a := New("keeper", dir)
-	ctx := context.Background()
-
-	owner, release, isOwner, err := a.Open(ctx, Options{Role: RoleService, Exclusive: true}, HandlerFunc(echoHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !isOwner {
-		t.Fatal("first opener should own")
-	}
-
-	client, closeClient, isOwner, err := a.Open(ctx, Options{Role: RoleCLI}, HandlerFunc(echoHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if isOwner {
-		t.Fatal("second opener should attach")
-	}
-	var out string
-	if err := client.Call(ctx, "get", "hello", &out); err != nil {
-		t.Fatal(err)
-	}
-	if out != "get:hello" {
-		t.Fatalf("out = %q", out)
-	}
-	closeClient()
-	release()
-
-	if err := owner.Call(ctx, "get", "after-close", &out); err == nil {
-		t.Fatal("owner client survived release")
-	}
-}
-
 func TestAnchorExclusiveServiceRefusesServiceOwner(t *testing.T) {
 	dir := t.TempDir()
 	a := New("keeper", dir)
@@ -81,5 +46,40 @@ func TestAnchorExclusiveServiceWaitsForCLI(t *testing.T) {
 	defer release()
 	if !owner {
 		t.Fatal("service did not become owner after CLI released")
+	}
+}
+
+func TestAnchorOwnerAttachAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	a := New("keeper", dir)
+	ctx := context.Background()
+
+	owner, release, isOwner, err := a.Open(ctx, Options{Role: RoleService, Exclusive: true}, HandlerFunc(echoHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isOwner {
+		t.Fatal("first opener should own")
+	}
+
+	client, closeClient, isOwner, err := a.Open(ctx, Options{Role: RoleCLI}, HandlerFunc(echoHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isOwner {
+		t.Fatal("second opener should attach")
+	}
+	var out string
+	if err := client.Call(ctx, "get", "hello", &out); err != nil {
+		t.Fatal(err)
+	}
+	if out != "get:hello" {
+		t.Fatalf("out = %q", out)
+	}
+	closeClient()
+	release()
+
+	if err := owner.Call(ctx, "get", "after-close", &out); err == nil {
+		t.Fatal("owner client survived release")
 	}
 }

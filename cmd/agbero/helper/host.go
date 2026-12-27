@@ -9,9 +9,10 @@ import (
 	"text/template"
 
 	"charm.land/huh/v2"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	discovery "github.com/agberohq/agbero/internal/hub/discovery"
+	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 )
 
@@ -34,51 +35,6 @@ type Host struct {
 	TCPTpl    string
 }
 
-func (h *Host) List(configPath string) error {
-	global, err := loadGlobal(configPath)
-	if err != nil {
-		return err
-	}
-
-	hm := discovery.NewHost(global.Storage.HostsDir, discovery.WithLogger(h.p.Logger))
-	hosts, err := hm.LoadAll()
-	if err != nil {
-		return err
-	}
-
-	u := ui.New()
-	u.Render(func() { u.SectionHeader("Hosts") })
-	if len(hosts) == 0 {
-		u.Render(func() { u.WarnLine("no hosts found") })
-		return nil
-	}
-
-	names := make([]string, 0, len(hosts))
-	for name := range hosts {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	rows := make([][]string, 0, len(hosts))
-	for _, name := range names {
-		c := hosts[name]
-		domains := strings.Join(c.Domains, ", ")
-		routes := fmt.Sprintf("%d", len(c.Routes))
-		tls := "—"
-		if c.TLS.Mode == def.ModeLocalAuto {
-			tls = "auto"
-		} else if c.TLS.Local.CertFile != "" {
-			tls = "local"
-		}
-		rows = append(rows, []string{name, domains, routes, tls})
-	}
-
-	u.Render(func() {
-		u.Table([]string{"Host", "Domains", "Routes", "TLS"}, rows)
-	})
-	return nil
-}
-
 func (h *Host) Add(configPath string) {
 	hostsDir := h.resolveHostsDir(configPath)
 
@@ -88,10 +44,10 @@ func (h *Host) Add(configPath string) {
 	u.Flush()
 
 	var (
-		rType  string
 		domain string
-		target string
 		port   string
+		rType  string
+		target string
 	)
 
 	if err := huh.NewSelect[string]().
@@ -206,6 +162,51 @@ func (h *Host) Add(configPath string) {
 		u.SuccessLine("host created: " + filePath)
 		u.InfoLine("daemon will pick up changes automatically")
 	})
+}
+
+func (h *Host) List(configPath string) error {
+	global, err := loadGlobal(configPath)
+	if err != nil {
+		return err
+	}
+
+	hm := discovery.NewHost(global.Storage.HostsDir, discovery.WithLogger(h.p.Logger))
+	hosts, err := hm.LoadAll()
+	if err != nil {
+		return err
+	}
+
+	u := ui.New()
+	u.Render(func() { u.SectionHeader("Hosts") })
+	if len(hosts) == 0 {
+		u.Render(func() { u.WarnLine("no hosts found") })
+		return nil
+	}
+
+	names := make([]string, 0, len(hosts))
+	for name := range hosts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	rows := make([][]string, 0, len(hosts))
+	for _, name := range names {
+		c := hosts[name]
+		domains := strings.Join(c.Domains, ", ")
+		routes := fmt.Sprintf("%d", len(c.Routes))
+		tls := "—"
+		if c.TLS.Mode == def.ModeLocalAuto {
+			tls = "auto"
+		} else if c.TLS.Local.CertFile != "" {
+			tls = "local"
+		}
+		rows = append(rows, []string{name, domains, routes, tls})
+	}
+
+	u.Render(func() {
+		u.Table([]string{"Host", "Domains", "Routes", "TLS"}, rows)
+	})
+	return nil
 }
 
 func (h *Host) Remove(configPath string) {

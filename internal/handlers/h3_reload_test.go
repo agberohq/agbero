@@ -12,8 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agberohq/agbero/internal/pkg/sockets"
 	"github.com/quic-go/quic-go/http3"
+
+	"github.com/agberohq/agbero/internal/pkg/sockets"
 )
 
 // A reload replaces the HTTP/3 listener. New clients must be able to connect

@@ -4,9 +4,12 @@ import (
 	"net"
 	"regexp"
 
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
+
+var allowedCommandRe = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
 type Security struct {
 	Enabled  expect.Toggle `hcl:"enabled,attr"          json:"enabled"`
@@ -22,6 +25,21 @@ type Security struct {
 	// block_private_backends = true in the security block. Routes registered
 	// via the Auto API always enforce SSRF protection regardless of this setting.
 	BlockPrivateBackends bool `hcl:"block_private_backends,attr" json:"block_private_backends"`
+}
+
+// Validate checks trusted proxy formats and delegates to Firewall.Validate.
+func (s *Security) Validate() error {
+	if s == nil {
+		return nil
+	}
+	if s.Enabled.NotActive() {
+		return nil
+	}
+	if err := s.Firewall.Validate(); err != nil {
+		return err
+	}
+
+	return s.WAF.Validate()
 }
 
 type Allow struct {
@@ -40,8 +58,6 @@ type Allow struct {
 func (a Allow) IsZero() bool {
 	return len(a.Proxies) == 0 && len(a.Commands) == 0 && !a.ServerlessGit.Active()
 }
-
-var allowedCommandRe = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
 func (a Allow) Validate() error {
 	for i, proxy := range a.Proxies {
@@ -67,19 +83,4 @@ func (a Allow) Validate() error {
 	}
 	return nil
 
-}
-
-// Validate checks trusted proxy formats and delegates to Firewall.Validate.
-func (s *Security) Validate() error {
-	if s == nil {
-		return nil
-	}
-	if s.Enabled.NotActive() {
-		return nil
-	}
-	if err := s.Firewall.Validate(); err != nil {
-		return err
-	}
-
-	return s.WAF.Validate()
 }

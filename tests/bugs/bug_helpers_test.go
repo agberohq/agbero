@@ -23,6 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agberohq/keeper"
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/agberohq/agbero"
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -31,21 +36,17 @@ import (
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/pkg/security"
-	"github.com/agberohq/keeper"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"golang.org/x/crypto/bcrypt"
 )
-
-var testLogger = ll.New("bugtest").Disable()
 
 const (
 	testAdminPassword  = "correct-password"
+	testJWTSecret      = "test-jwt-secret-very-long-string-for-security"
 	testKeeperPasscode = "test-passphrase"
 	// testTOTPSecret is a valid base32 TOTP seed (the classic "Hello!" vector).
 	testTOTPSecret = "JBSWY3DPEHPK3PXP"
-	testJWTSecret  = "test-jwt-secret-very-long-string-for-security"
 )
+
+var testLogger = ll.New("bugtest").Disable()
 
 // serverOpts describes the listener topology a test needs.
 type serverOpts struct {
@@ -85,12 +86,100 @@ func (ts *testServer) Close() {
 	}
 }
 
+func (ts *testServer) adminURL(path string) string {
+	return fmt.Sprintf("http://127.0.0.1:%d%s", ts.AdminPort, path)
+}
+
 func (ts *testServer) httpURL(path string) string {
 	return fmt.Sprintf("http://127.0.0.1:%d%s", ts.HTTPPort, path)
 }
 
-func (ts *testServer) adminURL(path string) string {
-	return fmt.Sprintf("http://127.0.0.1:%d%s", ts.AdminPort, path)
+// doRequest performs a request against addr with an explicit Host header
+// (needed to exercise virtual-host routing on 127.0.0.1).
+func doRequest(t *testing.T, method, addr, host, path string, headers map[string]string) (*http.Response, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(method, addr+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if host != "" {
+		req.Host = host
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s%s: %v", method, addr, path, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp, string(body)
+}
+
+// seedKeeper prepares a keeper store with every key Server.Start() requires
+// (internal PPK, admin user, admin JWT secret, admin TOTP seed).
+func seedKeeper(t *testing.T, dataDir expect.Folder) {
+	t.Helper()
+
+	store, err := secrets.Open(secrets.Config{
+		DataDir:     dataDir,
+		Logger:      testLogger,
+		Interactive: false,
+		Setting: &alaye.Keeper{
+			Enabled:    expect.Active,
+			Logging:    expect.Inactive,
+			Passphrase: expect.Value(testKeeperPasscode),
+		},
+	})
+	if err != nil {
+		t.Fatalf("open keeper for seeding: %v", err)
+	}
+	defer store.Close()
+
+	for _, b := range [][2]string{
+		{"vault", "admin"},
+		{"vault", "key"},
+		{"default", "key"},
+	} {
+		if err := store.CreateBucket(b[0], b[1], keeper.LevelPasswordOnly, "bug-test"); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "immutable") {
+				t.Fatalf("create bucket %s:%s: %v", b[0], b[1], err)
+			}
+		}
+	}
+
+	p := security.NewPassword()
+	hash, err := p.HashWithCost(testAdminPassword, bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash admin password: %v", err)
+	}
+	userJSON, _ := json.Marshal(alaye.User{Username: "admin", PasswordHash: hash})
+	if err := store.Set(expect.Vault().AdminUser("admin"), userJSON); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	if err := store.Set(expect.Vault().AdminJWT("admin"), []byte(testJWTSecret)); err != nil {
+		t.Fatalf("seed admin jwt: %v", err)
+	}
+	if err := store.Set(expect.Vault().AdminTOTP("admin"), []byte(testTOTPSecret)); err != nil {
+		t.Fatalf("seed admin totp: %v", err)
+	}
+
+	_, ppkPEM, err := security.GeneratePPK()
+	if err != nil {
+		t.Fatalf("generate internal PPK: %v", err)
+	}
+	if err := store.Set(expect.Vault().Key("internal"), ppkPEM); err != nil {
+		t.Fatalf("seed internal PPK: %v", err)
+	}
 }
 
 // startTestServer boots a real agbero server on ephemeral loopback ports.
@@ -237,63 +326,6 @@ func startTestServer(t *testing.T, o serverOpts) *testServer {
 	return ts
 }
 
-// seedKeeper prepares a keeper store with every key Server.Start() requires
-// (internal PPK, admin user, admin JWT secret, admin TOTP seed).
-func seedKeeper(t *testing.T, dataDir expect.Folder) {
-	t.Helper()
-
-	store, err := secrets.Open(secrets.Config{
-		DataDir:     dataDir,
-		Logger:      testLogger,
-		Interactive: false,
-		Setting: &alaye.Keeper{
-			Enabled:    expect.Active,
-			Logging:    expect.Inactive,
-			Passphrase: expect.Value(testKeeperPasscode),
-		},
-	})
-	if err != nil {
-		t.Fatalf("open keeper for seeding: %v", err)
-	}
-	defer store.Close()
-
-	for _, b := range [][2]string{
-		{"vault", "admin"},
-		{"vault", "key"},
-		{"default", "key"},
-	} {
-		if err := store.CreateBucket(b[0], b[1], keeper.LevelPasswordOnly, "bug-test"); err != nil {
-			if !strings.Contains(strings.ToLower(err.Error()), "immutable") {
-				t.Fatalf("create bucket %s:%s: %v", b[0], b[1], err)
-			}
-		}
-	}
-
-	p := security.NewPassword()
-	hash, err := p.HashWithCost(testAdminPassword, bcrypt.MinCost)
-	if err != nil {
-		t.Fatalf("hash admin password: %v", err)
-	}
-	userJSON, _ := json.Marshal(alaye.User{Username: "admin", PasswordHash: hash})
-	if err := store.Set(expect.Vault().AdminUser("admin"), userJSON); err != nil {
-		t.Fatalf("seed admin user: %v", err)
-	}
-	if err := store.Set(expect.Vault().AdminJWT("admin"), []byte(testJWTSecret)); err != nil {
-		t.Fatalf("seed admin jwt: %v", err)
-	}
-	if err := store.Set(expect.Vault().AdminTOTP("admin"), []byte(testTOTPSecret)); err != nil {
-		t.Fatalf("seed admin totp: %v", err)
-	}
-
-	_, ppkPEM, err := security.GeneratePPK()
-	if err != nil {
-		t.Fatalf("generate internal PPK: %v", err)
-	}
-	if err := store.Set(expect.Vault().Key("internal"), ppkPEM); err != nil {
-		t.Fatalf("seed internal PPK: %v", err)
-	}
-}
-
 func waitForPort(t *testing.T, port int) {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -307,35 +339,4 @@ func waitForPort(t *testing.T, port int) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("port %d never became reachable", port)
-}
-
-// doRequest performs a request against addr with an explicit Host header
-// (needed to exercise virtual-host routing on 127.0.0.1).
-func doRequest(t *testing.T, method, addr, host, path string, headers map[string]string) (*http.Response, string) {
-	t.Helper()
-
-	req, err := http.NewRequest(method, addr+path, nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	if host != "" {
-		req.Host = host
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s%s: %v", method, addr, path, err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	return resp, string(body)
 }

@@ -6,37 +6,55 @@ import (
 	"testing"
 )
 
-// Guards the map info panel: config-derived values end up in HTML, so _row
-// must escape them and buildNodeActions must escape its attributes.
-func TestMapInfoPanelEscapesConfigValues(t *testing.T) {
-	src, err := fs.ReadFile(adminFS, "admin/pages/map.js")
+func TestAdminAcceptAliasUI(t *testing.T) {
+	step, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-domain.html")
 	if err != nil {
-		t.Fatalf("read map.js: %v", err)
+		t.Fatal(err)
 	}
-	s := string(src)
+	if !strings.Contains(string(step), `id="wzAcceptAliases"`) {
+		t.Error("add-host wizard is missing the accept aliases field")
+	}
+	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(builder), "host.accept") {
+		t.Error("host builder does not send accept aliases")
+	}
+	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hosts), "cfgHost.accept") {
+		t.Error("hosts list does not render accept aliases")
+	}
+	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(drawer), "Accept aliases") {
+		t.Error("host drawer does not render accept aliases")
+	}
+}
 
-	if !strings.Contains(s, "function _esc(") {
-		t.Fatal("map.js has no _esc helper; config values may be interpolated raw")
+func TestAdminCertsPageHasSearchAndPager(t *testing.T) {
+	html, err := fs.ReadFile(adminFS, "admin/pages/certs.html")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	start := strings.Index(s, "function _row(")
-	if start < 0 {
-		t.Fatal("map.js has no _row helper")
+	for _, id := range []string{"certSearch", "certStatusFilter", "certsClearFilters", "certsPager"} {
+		if !strings.Contains(string(html), `id="`+id+`"`) {
+			t.Errorf("certs page is missing %s", id)
+		}
 	}
-	end := strings.Index(s[start:], "function _statusBadge")
-	if end < 0 {
-		t.Fatal("could not locate the end of _row in map.js")
+	js, err := fs.ReadFile(adminFS, "admin/pages/certs.js")
+	if err != nil {
+		t.Fatal(err)
 	}
-	row := s[start : start+end]
-	if !strings.Contains(row, "raw ? val : _esc(val)") {
-		t.Fatalf("_row interpolates values without escaping:\n%s", row)
-	}
-
-	if !strings.Contains(s, "const host = _esc(node.meta?.hostname || '')") {
-		t.Fatal("buildNodeActions does not escape the hostname attribute")
-	}
-	if strings.Contains(s, `data-hostname="${node.meta.hostname}"`) {
-		t.Fatal("buildNodeActions still interpolates the raw hostname into an attribute")
+	for _, want := range []string{"pagination(", "pg.mount", "pg.updateTotal", "pg.slice", "certs.search"} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("certs page is missing %q", want)
+		}
 	}
 }
 
@@ -81,6 +99,75 @@ func TestAdminFocusDashboardAssets(t *testing.T) {
 	}
 }
 
+func TestAdminGitModeSelector(t *testing.T) {
+	routes, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-routes.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`engineData.git_mode`,
+		`value="auto"`,
+		`value="pull"`,
+		`value="push"`,
+		`value="both"`,
+	} {
+		if !strings.Contains(string(routes), want) {
+			t.Errorf("add-host Git form missing %q", want)
+		}
+	}
+
+	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(builder), "web.git.mode") {
+		t.Error("host builder is missing the Git mode wiring")
+	}
+
+	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(drawer), "configuredMode === 'auto'") {
+		t.Error("git drawer does not resolve auto mode")
+	}
+}
+
+func TestAdminHCLFormatterKeepsNewlineAfterClosingBrace(t *testing.T) {
+	src, err := fs.ReadFile(adminFS, "admin/js/hcl.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	start := strings.Index(s, "// Closing brace")
+	if start < 0 {
+		t.Fatal("closing-brace formatter block not found")
+	}
+	end := strings.Index(s[start:], "// Apply indentation")
+	if end < 0 {
+		t.Fatal("end of closing-brace formatter block not found")
+	}
+	block := s[start : start+end]
+	if !strings.Contains(block, "lastWasNewline = false;") {
+		t.Fatal("formatter suppresses the newline after a closing brace; blocks will be glued together")
+	}
+	if strings.Contains(block, "lastWasNewline = true;") {
+		t.Fatal("formatter still marks the closing brace as a newline")
+	}
+}
+
+func TestAdminHostBuilderRendersWebMounts(t *testing.T) {
+	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"web.mounts", "out.git"} {
+		if !strings.Contains(string(builder), want) {
+			t.Errorf("host builder does not send web mounts (%q)", want)
+		}
+	}
+}
+
 func TestAdminLoginPreservesFocusRoute(t *testing.T) {
 	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
 	if err != nil {
@@ -94,6 +181,89 @@ func TestAdminLoginPreservesFocusRoute(t *testing.T) {
 	}
 }
 
+func TestAdminRouteManagerAssets(t *testing.T) {
+	for _, name := range []string{"admin/pages/routes.html", "admin/pages/routes.js"} {
+		if _, err := fs.ReadFile(adminFS, name); err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+	}
+	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(main), "appGroup.Get('/routes'") {
+		t.Error("admin router does not register /routes")
+	}
+	html, _ := fs.ReadFile(adminFS, "admin/pages/routes.html")
+	for _, tab := range []string{"overview", "backends", "access", "policy", "cache", "hcl"} {
+		if !strings.Contains(string(html), `data-rm-tab="`+tab+`"`) {
+			t.Errorf("route manager missing the %s tab", tab)
+		}
+	}
+	js, _ := fs.ReadFile(adminFS, "admin/pages/routes.js")
+	if !strings.Contains(string(js), "#/routes?") {
+		t.Error("route manager does not use #/routes hash routing")
+	}
+	// Access reuses the auth manager; embedded, it must not rewrite the URL.
+	icept, _ := fs.ReadFile(adminFS, "admin/pages/intercept.js")
+	if !strings.Contains(string(icept), "if (embedded) return;") {
+		t.Error("intercept page rewrites the URL when embedded in the route manager")
+	}
+}
+
+func TestAdminSearchAndRelayClientUI(t *testing.T) {
+	searchHTML, err := fs.ReadFile(adminFS, "admin/pages/search.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(searchHTML), `id="adminSearch"`) {
+		t.Error("search page is missing adminSearch")
+	}
+	searchJS, err := fs.ReadFile(adminFS, "admin/pages/search.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"new Search(", "Relay client", "Relay server", "GROUP_ORDER"} {
+		if !strings.Contains(string(searchJS), want) {
+			t.Errorf("search.js is missing %q", want)
+		}
+	}
+	shell, err := fs.ReadFile(adminFS, "admin/layouts/shell.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(shell), `path: '/search'`) {
+		t.Error("shell nav is missing /search")
+	}
+	relayHTML, err := fs.ReadFile(adminFS, "admin/pages/relay.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`data-relay-tab="servers"`, `data-relay-tab="clients"`, `id="relayClients"`} {
+		if !strings.Contains(string(relayHTML), want) {
+			t.Errorf("relay page is missing %q", want)
+		}
+	}
+	relayJS, err := fs.ReadFile(adminFS, "admin/pages/relay.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"configuredClients", "relay.tab", "relay.search"} {
+		if !strings.Contains(string(relayJS), want) {
+			t.Errorf("relay.js is missing %q", want)
+		}
+	}
+	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"relay relay-server", "relay relay-client", "cleanURL"} {
+		if !strings.Contains(string(hosts), want) {
+			t.Errorf("host search is missing %q", want)
+		}
+	}
+}
+
 func TestAdminSharesAuthWithFocusTabs(t *testing.T) {
 	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
 	if err != nil {
@@ -103,6 +273,79 @@ func TestAdminSharesAuthWithFocusTabs(t *testing.T) {
 		if !strings.Contains(string(main), want) {
 			t.Errorf("main.js missing cross-tab auth handoff %q", want)
 		}
+	}
+}
+
+func TestAdminWebMountEditor(t *testing.T) {
+	routes, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-routes.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Web Mounts",
+		"wz-add-mount",
+		`data-mount-field="path"`,
+		`data-mount-field="root"`,
+		`data-mount-field="git_enabled"`,
+		`data-mount-field="git_mode"`,
+		`data-mount-field="git_auth_type"`,
+		`data-mount-field="git_auth_user"`,
+		`data-mount-field="git_auth_pass"`,
+		`data-mount-field="git_ssh_key"`,
+	} {
+		if !strings.Contains(string(routes), want) {
+			t.Errorf("add-host web mount editor missing %q", want)
+		}
+	}
+
+	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Array.isArray(data.mounts)", "web.mounts = mounts", "out.git.auth = { type: authType }"} {
+		if !strings.Contains(string(builder), want) {
+			t.Errorf("host builder does not serialize web mounts (%q)", want)
+		}
+	}
+}
+
+func TestInterceptIsSeparateFromFocusAndAdmin(t *testing.T) {
+	html, err := fs.ReadFile(adminFS, "admin/pages/intercept.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(html), "Route Intercept") {
+		t.Fatal("intercept page does not identify itself")
+	}
+	if strings.Contains(string(html), "focus") {
+		t.Fatal("intercept page still contains focus-dashboard markup")
+	}
+
+	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(main), "appGroup.Get('/admin'") {
+		t.Fatal("route auth page still uses /admin, which collides with the Agbero admin server")
+	}
+	shell, err := fs.ReadFile(adminFS, "admin/layouts/shell.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(shell), "path: '/admin'") {
+		t.Fatal("navigation still exposes the route auth page as /admin")
+	}
+
+	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Route auth lives in the route manager's Access tab.
+	if !strings.Contains(string(hosts), "/routes?host=") || !strings.Contains(string(hosts), "tab=access") {
+		t.Error("hosts page has no entry point for route auth")
+	}
+	if !strings.Contains(string(hosts), "PROTECT") {
+		t.Error("hosts page does not badge protect routes")
 	}
 }
 
@@ -206,122 +449,37 @@ func TestInterceptPageAssets(t *testing.T) {
 	}
 }
 
-func TestInterceptIsSeparateFromFocusAndAdmin(t *testing.T) {
-	html, err := fs.ReadFile(adminFS, "admin/pages/intercept.html")
+// Guards the map info panel: config-derived values end up in HTML, so _row
+// must escape them and buildNodeActions must escape its attributes.
+func TestMapInfoPanelEscapesConfigValues(t *testing.T) {
+	src, err := fs.ReadFile(adminFS, "admin/pages/map.js")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read map.js: %v", err)
 	}
-	if !strings.Contains(string(html), "Route Intercept") {
-		t.Fatal("intercept page does not identify itself")
-	}
-	if strings.Contains(string(html), "focus") {
-		t.Fatal("intercept page still contains focus-dashboard markup")
+	s := string(src)
+
+	if !strings.Contains(s, "function _esc(") {
+		t.Fatal("map.js has no _esc helper; config values may be interpolated raw")
 	}
 
-	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
-	if err != nil {
-		t.Fatal(err)
+	start := strings.Index(s, "function _row(")
+	if start < 0 {
+		t.Fatal("map.js has no _row helper")
 	}
-	if strings.Contains(string(main), "appGroup.Get('/admin'") {
-		t.Fatal("route auth page still uses /admin, which collides with the Agbero admin server")
+	end := strings.Index(s[start:], "function _statusBadge")
+	if end < 0 {
+		t.Fatal("could not locate the end of _row in map.js")
 	}
-	shell, err := fs.ReadFile(adminFS, "admin/layouts/shell.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(shell), "path: '/admin'") {
-		t.Fatal("navigation still exposes the route auth page as /admin")
+	row := s[start : start+end]
+	if !strings.Contains(row, "raw ? val : _esc(val)") {
+		t.Fatalf("_row interpolates values without escaping:\n%s", row)
 	}
 
-	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(s, "const host = _esc(node.meta?.hostname || '')") {
+		t.Fatal("buildNodeActions does not escape the hostname attribute")
 	}
-	// Route auth lives in the route manager's Access tab.
-	if !strings.Contains(string(hosts), "/routes?host=") || !strings.Contains(string(hosts), "tab=access") {
-		t.Error("hosts page has no entry point for route auth")
-	}
-	if !strings.Contains(string(hosts), "PROTECT") {
-		t.Error("hosts page does not badge protect routes")
-	}
-}
-
-func TestAdminGitModeSelector(t *testing.T) {
-	routes, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-routes.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		`engineData.git_mode`,
-		`value="auto"`,
-		`value="pull"`,
-		`value="push"`,
-		`value="both"`,
-	} {
-		if !strings.Contains(string(routes), want) {
-			t.Errorf("add-host Git form missing %q", want)
-		}
-	}
-
-	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(builder), "web.git.mode") {
-		t.Error("host builder is missing the Git mode wiring")
-	}
-
-	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(drawer), "configuredMode === 'auto'") {
-		t.Error("git drawer does not resolve auto mode")
-	}
-}
-
-func TestAdminHostBuilderRendersWebMounts(t *testing.T) {
-	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"web.mounts", "out.git"} {
-		if !strings.Contains(string(builder), want) {
-			t.Errorf("host builder does not send web mounts (%q)", want)
-		}
-	}
-}
-
-func TestAdminWebMountEditor(t *testing.T) {
-	routes, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-routes.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"Web Mounts",
-		"wz-add-mount",
-		`data-mount-field="path"`,
-		`data-mount-field="root"`,
-		`data-mount-field="git_enabled"`,
-		`data-mount-field="git_mode"`,
-		`data-mount-field="git_auth_type"`,
-		`data-mount-field="git_auth_user"`,
-		`data-mount-field="git_auth_pass"`,
-		`data-mount-field="git_ssh_key"`,
-	} {
-		if !strings.Contains(string(routes), want) {
-			t.Errorf("add-host web mount editor missing %q", want)
-		}
-	}
-
-	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"Array.isArray(data.mounts)", "web.mounts = mounts", "out.git.auth = { type: authType }"} {
-		if !strings.Contains(string(builder), want) {
-			t.Errorf("host builder does not serialize web mounts (%q)", want)
-		}
+	if strings.Contains(s, `data-hostname="${node.meta.hostname}"`) {
+		t.Fatal("buildNodeActions still interpolates the raw hostname into an attribute")
 	}
 }
 
@@ -346,163 +504,5 @@ func TestOperationLoginPageTemplate(t *testing.T) {
 	}
 	if strings.Contains(page, "<script>") {
 		t.Error("embedded login page should not contain inline script")
-	}
-}
-
-func TestAdminHCLFormatterKeepsNewlineAfterClosingBrace(t *testing.T) {
-	src, err := fs.ReadFile(adminFS, "admin/js/hcl.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(src)
-	start := strings.Index(s, "// Closing brace")
-	if start < 0 {
-		t.Fatal("closing-brace formatter block not found")
-	}
-	end := strings.Index(s[start:], "// Apply indentation")
-	if end < 0 {
-		t.Fatal("end of closing-brace formatter block not found")
-	}
-	block := s[start : start+end]
-	if !strings.Contains(block, "lastWasNewline = false;") {
-		t.Fatal("formatter suppresses the newline after a closing brace; blocks will be glued together")
-	}
-	if strings.Contains(block, "lastWasNewline = true;") {
-		t.Fatal("formatter still marks the closing brace as a newline")
-	}
-}
-
-func TestAdminRouteManagerAssets(t *testing.T) {
-	for _, name := range []string{"admin/pages/routes.html", "admin/pages/routes.js"} {
-		if _, err := fs.ReadFile(adminFS, name); err != nil {
-			t.Fatalf("missing %s: %v", name, err)
-		}
-	}
-	main, err := fs.ReadFile(adminFS, "admin/js/main.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(main), "appGroup.Get('/routes'") {
-		t.Error("admin router does not register /routes")
-	}
-	html, _ := fs.ReadFile(adminFS, "admin/pages/routes.html")
-	for _, tab := range []string{"overview", "backends", "access", "policy", "cache", "hcl"} {
-		if !strings.Contains(string(html), `data-rm-tab="`+tab+`"`) {
-			t.Errorf("route manager missing the %s tab", tab)
-		}
-	}
-	js, _ := fs.ReadFile(adminFS, "admin/pages/routes.js")
-	if !strings.Contains(string(js), "#/routes?") {
-		t.Error("route manager does not use #/routes hash routing")
-	}
-	// Access reuses the auth manager; embedded, it must not rewrite the URL.
-	icept, _ := fs.ReadFile(adminFS, "admin/pages/intercept.js")
-	if !strings.Contains(string(icept), "if (embedded) return;") {
-		t.Error("intercept page rewrites the URL when embedded in the route manager")
-	}
-}
-
-func TestAdminCertsPageHasSearchAndPager(t *testing.T) {
-	html, err := fs.ReadFile(adminFS, "admin/pages/certs.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"certSearch", "certStatusFilter", "certsClearFilters", "certsPager"} {
-		if !strings.Contains(string(html), `id="`+id+`"`) {
-			t.Errorf("certs page is missing %s", id)
-		}
-	}
-	js, err := fs.ReadFile(adminFS, "admin/pages/certs.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"pagination(", "pg.mount", "pg.updateTotal", "pg.slice", "certs.search"} {
-		if !strings.Contains(string(js), want) {
-			t.Errorf("certs page is missing %q", want)
-		}
-	}
-}
-
-func TestAdminAcceptAliasUI(t *testing.T) {
-	step, err := fs.ReadFile(adminFS, "admin/pages/add-host/step-domain.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(step), `id="wzAcceptAliases"`) {
-		t.Error("add-host wizard is missing the accept aliases field")
-	}
-	builder, err := fs.ReadFile(adminFS, "admin/js/host-builder.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(builder), "host.accept") {
-		t.Error("host builder does not send accept aliases")
-	}
-	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(hosts), "cfgHost.accept") {
-		t.Error("hosts list does not render accept aliases")
-	}
-	drawer, err := fs.ReadFile(adminFS, "admin/js/drawer-listeners.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(drawer), "Accept aliases") {
-		t.Error("host drawer does not render accept aliases")
-	}
-}
-
-func TestAdminSearchAndRelayClientUI(t *testing.T) {
-	searchHTML, err := fs.ReadFile(adminFS, "admin/pages/search.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(searchHTML), `id="adminSearch"`) {
-		t.Error("search page is missing adminSearch")
-	}
-	searchJS, err := fs.ReadFile(adminFS, "admin/pages/search.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"new Search(", "Relay client", "Relay server", "GROUP_ORDER"} {
-		if !strings.Contains(string(searchJS), want) {
-			t.Errorf("search.js is missing %q", want)
-		}
-	}
-	shell, err := fs.ReadFile(adminFS, "admin/layouts/shell.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(shell), `path: '/search'`) {
-		t.Error("shell nav is missing /search")
-	}
-	relayHTML, err := fs.ReadFile(adminFS, "admin/pages/relay.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{`data-relay-tab="servers"`, `data-relay-tab="clients"`, `id="relayClients"`} {
-		if !strings.Contains(string(relayHTML), want) {
-			t.Errorf("relay page is missing %q", want)
-		}
-	}
-	relayJS, err := fs.ReadFile(adminFS, "admin/pages/relay.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"configuredClients", "relay.tab", "relay.search"} {
-		if !strings.Contains(string(relayJS), want) {
-			t.Errorf("relay.js is missing %q", want)
-		}
-	}
-	hosts, err := fs.ReadFile(adminFS, "admin/pages/hosts/index.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"relay relay-server", "relay relay-client", "cleanURL"} {
-		if !strings.Contains(string(hosts), want) {
-			t.Errorf("host search is missing %q", want)
-		}
 	}
 }

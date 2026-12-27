@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/olekukonko/errors"
+	"github.com/olekukonko/mappo"
+	"github.com/pires/go-proxyproto"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
@@ -19,10 +21,13 @@ import (
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/lb"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
-	tunnelpkg "github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/olekukonko/mappo"
-	"github.com/pires/go-proxyproto"
+	"github.com/agberohq/agbero/internal/pkg/tunnel"
 )
+
+type connEntry struct {
+	conn   net.Conn
+	closed atomic.Bool
+}
 
 type tcpRoute struct {
 	selector      *lb.Selector
@@ -40,11 +45,6 @@ func (r *tcpRoute) Stop() {
 	}
 }
 
-type connEntry struct {
-	conn   net.Conn
-	closed atomic.Bool
-}
-
 type Proxy struct {
 	Listen      string
 	IdleTimeout time.Duration
@@ -59,7 +59,7 @@ type Proxy struct {
 	connCnt atomic.Int64
 
 	res         *resource.Resource
-	tunnelPools map[string]*tunnelpkg.Pool
+	tunnelPools map[string]*tunnel.Pool
 	quit        chan struct{}
 	life        *lifecycle.Controller
 	ln          net.Listener
@@ -73,54 +73,6 @@ func NewProxy(res *resource.Resource, listen string) *Proxy {
 		res:    res,
 		quit:   make(chan struct{}),
 		life:   lifecycle.New(),
-	}
-}
-
-// WithTunnelPools sets the named tunnel pool registry for this proxy.
-// Must be called before AddRoute or buildRoute.
-func (p *Proxy) WithTunnelPools(pools map[string]*tunnelpkg.Pool) {
-	p.tunnelPools = pools
-}
-
-// Returns the total number of currently tracked active connections
-// Uses atomic operations to ensure thread-safe connection counting
-func (p *Proxy) BackendCount() int {
-	return int(p.connCnt.Load())
-}
-
-// Configures the maximum idle duration before a connection is dropped
-// Applies to both client and backend TCP streams within the proxy
-func (p *Proxy) SetIdleTimeout(timeout time.Duration) {
-	p.IdleTimeout = timeout
-}
-
-// Constructs a TCP route structure from the provided proxy configuration.
-// Initializes the load balancing selector and parses protocol settings.
-func (p *Proxy) buildRoute(cfg alaye.Proxy) *tcpRoute {
-	var backends []lb.Backend
-	for _, srv := range cfg.Backends {
-		pool := resolveTCPTunnelPool(cfg, p.tunnelPools)
-		be, err := NewBackend(BackendConfig{
-			Server:     srv,
-			Proxy:      cfg,
-			Resource:   p.res,
-			Logger:     p.res.Logger,
-			TunnelPool: pool,
-		})
-		if err == nil {
-			backends = append(backends, be)
-		}
-	}
-	strategy := lb.ParseStrategy(cfg.Strategy)
-	stratName := cfg.Strategy
-	if stratName == "" {
-		stratName = def.StrategyRoundRobin
-	}
-	selector := lb.NewSelector(backends, strategy)
-	return &tcpRoute{
-		selector:      selector,
-		strategyName:  stratName,
-		proxyProtocol: cfg.ProxyProtocol,
 	}
 }
 
@@ -138,23 +90,10 @@ func (p *Proxy) AddRoute(hostname string, cfg alaye.Proxy) {
 	}
 }
 
-// Swaps the active routing table safely using mutex locks
-// Stops any previously configured routes that are no longer active
-func (p *Proxy) UpdateRoutes(newRoutes map[string]*tcpRoute, newDefault *tcpRoute) {
-	p.mu.Lock()
-	oldDef := p.def
-	oldRoutes := p.routes
-	p.routes = newRoutes
-	p.def = newDefault
-	p.mu.Unlock()
-
-	if oldDef != nil {
-		oldDef.Stop()
-	}
-	for _, r := range oldRoutes {
-		r.Stop()
-	}
-	p.res.Logger.Fields("listen", p.Listen).Info("tcp proxy routes updated")
+// Returns the total number of currently tracked active connections
+// Uses atomic operations to ensure thread-safe connection counting
+func (p *Proxy) BackendCount() int {
+	return int(p.connCnt.Load())
 }
 
 // Bind takes the listening socket without accepting from it yet.
@@ -168,6 +107,128 @@ func (p *Proxy) Bind() error {
 	}
 	p.ln = ln
 	return nil
+}
+
+// GracefulStop signals the proxy to stop accepting new connections and waits
+// for all active connections to finish naturally up to the given deadline.
+// Connections still open at the deadline are closed forcibly.
+//
+// This is the correct shutdown path during configuration reloads — it avoids
+// severing long-lived streaming or database connections that happen to be
+// active when the operator adds an unrelated new route.
+//
+// Call Stop() instead when an immediate hard shutdown is needed (e.g. process
+// exit under SIGKILL).
+func (p *Proxy) GracefulStop(deadline time.Time) {
+	ctx := context.Background()
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+	}
+	if err := p.GracefulStopCtx(ctx); err != nil {
+		p.res.Logger.Fields("bind", p.Listen, "err", err).Warn("xtcp: graceful stop did not drain fully")
+	}
+}
+
+// GracefulStopCtx stops accepting, force-closes at the context deadline, and
+// waits for handlers only until the context expires.
+func (p *Proxy) GracefulStopCtx(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(def.DefaultTransportDrainTimeout)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	if !p.closing.CompareAndSwap(false, true) {
+		return p.life.Wait(ctx)
+	}
+	p.life.Close()
+	close(p.quit)
+
+	// Set a read/write deadline on every active connection. This causes any
+	// blocked Read or Write to return with a timeout error, unblocking the
+	// proxy goroutine so it can clean up and decrement the wait group.
+	// Connections that complete before the deadline are not disturbed.
+	p.conns.Range(func(key, value any) bool {
+		c := key.(net.Conn)
+		_ = c.SetDeadline(deadline)
+		return true
+	})
+
+	// Wait for the accept loop and all handlers. Past the deadline, force-close
+	// the remainder and report a drain timeout.
+	drainErr := p.life.Wait(ctx)
+	if drainErr != nil {
+		p.forceCloseConns()
+	}
+	if drainErr == nil {
+		p.conns.Clear()
+		p.connCnt.Store(0)
+	}
+
+	p.mu.RLock()
+	def := p.def
+	routes := p.routes
+	p.mu.RUnlock()
+
+	if def != nil {
+		def.Stop()
+	}
+	for _, r := range routes {
+		r.Stop()
+	}
+
+	p.res.Logger.Fields("bind", p.Listen, "err", drainErr).Info("xtcp: proxy stopped gracefully")
+	return drainErr
+}
+
+// Configures the maximum idle duration before a connection is dropped
+// Applies to both client and backend TCP streams within the proxy
+func (p *Proxy) SetIdleTimeout(timeout time.Duration) {
+	p.IdleTimeout = timeout
+}
+
+// Retrieves a snapshot of all active backends across configured routes
+// Iterates deeply through the load balancer hierarchy to extract endpoints
+func (p *Proxy) SnapBackends() []*Backend {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	var all []*Backend
+	extract := func(sel *lb.Selector) {
+		for _, b := range sel.Backends() {
+			if be, ok := b.(*Backend); ok {
+				all = append(all, be)
+			}
+		}
+	}
+
+	unwrap := func(bal lb.Balancer) {
+		for bal != nil {
+			if sel, ok := bal.(*lb.Selector); ok {
+				extract(sel)
+				return
+			}
+			if u, ok := bal.(interface{ Unwrap() lb.Balancer }); ok {
+				bal = u.Unwrap()
+			} else {
+				return
+			}
+		}
+	}
+
+	for _, route := range p.routes {
+		unwrap(route.selector)
+	}
+	if p.def != nil {
+		unwrap(p.def.selector)
+	}
+	return all
 }
 
 // Opens the TCP listener and spawns a goroutine to accept connections
@@ -259,84 +320,6 @@ func (p *Proxy) Start() error {
 	return nil
 }
 
-// GracefulStop signals the proxy to stop accepting new connections and waits
-// for all active connections to finish naturally up to the given deadline.
-// Connections still open at the deadline are closed forcibly.
-//
-// This is the correct shutdown path during configuration reloads — it avoids
-// severing long-lived streaming or database connections that happen to be
-// active when the operator adds an unrelated new route.
-//
-// Call Stop() instead when an immediate hard shutdown is needed (e.g. process
-// exit under SIGKILL).
-func (p *Proxy) GracefulStop(deadline time.Time) {
-	ctx := context.Background()
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(context.Background(), deadline)
-		defer cancel()
-	}
-	if err := p.GracefulStopCtx(ctx); err != nil {
-		p.res.Logger.Fields("bind", p.Listen, "err", err).Warn("xtcp: graceful stop did not drain fully")
-	}
-}
-
-// GracefulStopCtx stops accepting, force-closes at the context deadline, and
-// waits for handlers only until the context expires.
-func (p *Proxy) GracefulStopCtx(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(def.DefaultTransportDrainTimeout)
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
-	if !p.closing.CompareAndSwap(false, true) {
-		return p.life.Wait(ctx)
-	}
-	p.life.Close()
-	close(p.quit)
-
-	// Set a read/write deadline on every active connection. This causes any
-	// blocked Read or Write to return with a timeout error, unblocking the
-	// proxy goroutine so it can clean up and decrement the wait group.
-	// Connections that complete before the deadline are not disturbed.
-	p.conns.Range(func(key, value any) bool {
-		c := key.(net.Conn)
-		_ = c.SetDeadline(deadline)
-		return true
-	})
-
-	// Wait for the accept loop and all handlers. Past the deadline, force-close
-	// the remainder and report a drain timeout.
-	drainErr := p.life.Wait(ctx)
-	if drainErr != nil {
-		p.forceCloseConns()
-	}
-	if drainErr == nil {
-		p.conns.Clear()
-		p.connCnt.Store(0)
-	}
-
-	p.mu.RLock()
-	def := p.def
-	routes := p.routes
-	p.mu.RUnlock()
-
-	if def != nil {
-		def.Stop()
-	}
-	for _, r := range routes {
-		r.Stop()
-	}
-
-	p.res.Logger.Fields("bind", p.Listen, "err", drainErr).Info("xtcp: proxy stopped gracefully")
-	return drainErr
-}
-
 // Stop immediately closes all active connections and shuts down the proxy.
 // Prefer GracefulStop during configuration reloads to avoid severing
 // long-lived connections that are unrelated to the config change.
@@ -373,6 +356,61 @@ func (p *Proxy) Stop() {
 	p.res.Logger.Fields("bind", p.Listen).Info("xtcp: proxy stopped")
 }
 
+// Swaps the active routing table safely using mutex locks
+// Stops any previously configured routes that are no longer active
+func (p *Proxy) UpdateRoutes(newRoutes map[string]*tcpRoute, newDefault *tcpRoute) {
+	p.mu.Lock()
+	oldDef := p.def
+	oldRoutes := p.routes
+	p.routes = newRoutes
+	p.def = newDefault
+	p.mu.Unlock()
+
+	if oldDef != nil {
+		oldDef.Stop()
+	}
+	for _, r := range oldRoutes {
+		r.Stop()
+	}
+	p.res.Logger.Fields("listen", p.Listen).Info("tcp proxy routes updated")
+}
+
+// WithTunnelPools sets the named tunnel pool registry for this proxy.
+// Must be called before AddRoute or buildRoute.
+func (p *Proxy) WithTunnelPools(pools map[string]*tunnel.Pool) {
+	p.tunnelPools = pools
+}
+
+// Constructs a TCP route structure from the provided proxy configuration.
+// Initializes the load balancing selector and parses protocol settings.
+func (p *Proxy) buildRoute(cfg alaye.Proxy) *tcpRoute {
+	var backends []lb.Backend
+	for _, srv := range cfg.Backends {
+		pool := resolveTCPTunnelPool(cfg, p.tunnelPools)
+		be, err := NewBackend(BackendConfig{
+			Server:     srv,
+			Proxy:      cfg,
+			Resource:   p.res,
+			Logger:     p.res.Logger,
+			TunnelPool: pool,
+		})
+		if err == nil {
+			backends = append(backends, be)
+		}
+	}
+	strategy := lb.ParseStrategy(cfg.Strategy)
+	stratName := cfg.Strategy
+	if stratName == "" {
+		stratName = def.StrategyRoundRobin
+	}
+	selector := lb.NewSelector(backends, strategy)
+	return &tcpRoute{
+		selector:      selector,
+		strategyName:  stratName,
+		proxyProtocol: cfg.ProxyProtocol,
+	}
+}
+
 func (p *Proxy) forceCloseConns() {
 	p.conns.Range(func(key, value any) bool {
 		c, e := key.(net.Conn), value.(*connEntry)
@@ -381,37 +419,6 @@ func (p *Proxy) forceCloseConns() {
 		}
 		return true
 	})
-}
-
-// Safely tracks or untracks active connections in the concurrent map
-// Immediately closes incoming connections if the proxy is shutting down
-func (p *Proxy) trackConn(c net.Conn, add bool) {
-	if add {
-		entry := &connEntry{conn: c}
-		p.conns.Store(c, entry)
-		p.connCnt.Add(1)
-
-		if p.closing.Load() {
-			if val, ok := p.conns.LoadAndDelete(c); ok {
-				if e, ok := val.(*connEntry); ok {
-					if e.closed.CompareAndSwap(false, true) {
-						_ = c.Close()
-					}
-				}
-				p.connCnt.Add(-1)
-			}
-			return
-		}
-	} else {
-		if val, ok := p.conns.LoadAndDelete(c); ok {
-			if e, ok := val.(*connEntry); ok {
-				if e.closed.CompareAndSwap(false, true) {
-					_ = c.Close()
-				}
-			}
-			p.connCnt.Add(-1)
-		}
-	}
 }
 
 // Manages a single accepted connection through SNI extraction and dialing
@@ -433,10 +440,10 @@ func (p *Proxy) handle(src net.Conn) {
 	p.mu.RUnlock()
 
 	var (
-		peekBuf   []byte
 		n         int
-		sni       string
+		peekBuf   []byte
 		readBytes bool
+		sni       string
 	)
 
 	if needSNI {
@@ -485,8 +492,8 @@ func (p *Proxy) handle(src net.Conn) {
 
 	tried := make(map[lb.Backend]bool)
 	var (
-		dst     net.Conn
 		backend *Backend
+		dst     net.Conn
 		err     error
 	)
 
@@ -560,6 +567,15 @@ func (p *Proxy) handle(src net.Conn) {
 	}
 
 	p.pipe(client, dst, backend.Activity)
+}
+
+// Determines whether a given network error represents a timeout condition
+// Casts the error to the net.Error interface to evaluate its timeout flag
+func (p *Proxy) isTimeout(err error) bool {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
+		return netErr.Timeout()
+	}
+	return false
 }
 
 // Matches an extracted SNI hostname against configured routing rules
@@ -718,58 +734,42 @@ func (p *Proxy) readClientHello(data []byte) (string, error) {
 	return "", nil
 }
 
-// Determines whether a given network error represents a timeout condition
-// Casts the error to the net.Error interface to evaluate its timeout flag
-func (p *Proxy) isTimeout(err error) bool {
-	if netErr, ok := errors.AsType[net.Error](err); ok {
-		return netErr.Timeout()
-	}
-	return false
-}
+// Safely tracks or untracks active connections in the concurrent map
+// Immediately closes incoming connections if the proxy is shutting down
+func (p *Proxy) trackConn(c net.Conn, add bool) {
+	if add {
+		entry := &connEntry{conn: c}
+		p.conns.Store(c, entry)
+		p.connCnt.Add(1)
 
-// Retrieves a snapshot of all active backends across configured routes
-// Iterates deeply through the load balancer hierarchy to extract endpoints
-func (p *Proxy) SnapBackends() []*Backend {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	var all []*Backend
-	extract := func(sel *lb.Selector) {
-		for _, b := range sel.Backends() {
-			if be, ok := b.(*Backend); ok {
-				all = append(all, be)
+		if p.closing.Load() {
+			if val, ok := p.conns.LoadAndDelete(c); ok {
+				if e, ok := val.(*connEntry); ok {
+					if e.closed.CompareAndSwap(false, true) {
+						_ = c.Close()
+					}
+				}
+				p.connCnt.Add(-1)
 			}
+			return
+		}
+	} else {
+		if val, ok := p.conns.LoadAndDelete(c); ok {
+			if e, ok := val.(*connEntry); ok {
+				if e.closed.CompareAndSwap(false, true) {
+					_ = c.Close()
+				}
+			}
+			p.connCnt.Add(-1)
 		}
 	}
-
-	unwrap := func(bal lb.Balancer) {
-		for bal != nil {
-			if sel, ok := bal.(*lb.Selector); ok {
-				extract(sel)
-				return
-			}
-			if u, ok := bal.(interface{ Unwrap() lb.Balancer }); ok {
-				bal = u.Unwrap()
-			} else {
-				return
-			}
-		}
-	}
-
-	for _, route := range p.routes {
-		unwrap(route.selector)
-	}
-	if p.def != nil {
-		unwrap(p.def.selector)
-	}
-	return all
 }
 
 // resolveTCPTunnelPool returns the tunnel pool for a TCP proxy route, mirroring
 // the HTTP route resolution in handlers/routes.go. TCP proxies use the same
 // named `via` convention on the Proxy config if it is ever extended; for now
 // only global named pools are considered.
-func resolveTCPTunnelPool(cfg alaye.Proxy, pools map[string]*tunnelpkg.Pool) *tunnelpkg.Pool {
+func resolveTCPTunnelPool(cfg alaye.Proxy, pools map[string]*tunnel.Pool) *tunnel.Pool {
 	if len(pools) == 0 {
 		return nil
 	}

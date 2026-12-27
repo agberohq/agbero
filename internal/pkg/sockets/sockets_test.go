@@ -17,6 +17,24 @@ func freeAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+func TestEphemeralPortsAndNilPoolAreNotShared(t *testing.T) {
+	for _, p := range []*Pool{nil, NewPool()} {
+		a, err := p.ListenTCP("127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := p.ListenTCP("127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Addr().String() == b.Addr().String() {
+			t.Error("port 0 returned the same socket twice")
+		}
+		a.Close()
+		b.Close()
+	}
+}
+
 func TestTCP_HandoverKeepsSocketOpen(t *testing.T) {
 	p, addr := NewPool(), freeAddr(t)
 	oldLn, err := p.ListenTCP(addr)
@@ -87,23 +105,5 @@ func TestUDP_SharedUntilLastRelease(t *testing.T) {
 	releaseB()
 	if err := b.SetReadDeadline(time.Now()); err == nil {
 		t.Fatal("socket still open after the last release")
-	}
-}
-
-func TestEphemeralPortsAndNilPoolAreNotShared(t *testing.T) {
-	for _, p := range []*Pool{nil, NewPool()} {
-		a, err := p.ListenTCP("127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, err := p.ListenTCP("127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if a.Addr().String() == b.Addr().String() {
-			t.Error("port 0 returned the same socket twice")
-		}
-		a.Close()
-		b.Close()
 	}
 }

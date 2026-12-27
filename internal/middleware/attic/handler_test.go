@@ -9,19 +9,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
-// Helpers
-
-// backendWithCookie returns a handler that always responds with a Set-Cookie
-// header in addition to the supplied body.
-func backendWithCookie(body, cookieVal string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		w.Header().Set("Set-Cookie", cookieVal)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(body))
-	})
-}
-
 // backendChangingCookie returns successive bodies and cookies on each call.
 // The first call returns body1/cookie1; every subsequent call returns body2/cookie2.
 func backendChangingCookie(body1, cookie1, body2, cookie2 string) http.Handler {
@@ -39,6 +26,146 @@ func backendChangingCookie(body1, cookie1, body2, cookie2 string) http.Handler {
 			_, _ = w.Write([]byte(body2))
 		}
 	})
+}
+
+// Helpers
+
+// backendWithCookie returns a handler that always responds with a Set-Cookie
+// header in addition to the supplied body.
+func backendWithCookie(body, cookieVal string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Set-Cookie", cookieVal)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+// Regression: cacheable responses without Set-Cookie still work normally
+
+// TestNoSetCookie_StillCached ensures the fix does not break normal caching
+// for responses that carry no Set-Cookie header.
+func TestNoSetCookie_StillCached(t *testing.T) {
+	cfg := &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  "memory",
+		Methods: []string{"GET"},
+		TTL:     expect.Duration(time.Minute),
+	}
+	mw := New(cfg, nil)
+	h := mw(backendWith(200, "public content", "text/plain"))
+
+	doGET(h, "/public") // prime
+
+	w := doGET(h, "/public")
+	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
+		t.Errorf("public response without Set-Cookie should be cached: want HIT, got %q", got)
+	}
+}
+
+// TestSetCookie_CacheControlPublicWithCookie — Cache-Control: public does NOT
+// override the Set-Cookie prohibition (RFC 7234 §3).
+func TestSetCookie_CacheControlPublicWithCookie(t *testing.T) {
+	cfg := &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  "memory",
+		Methods: []string{"GET"},
+		TTL:     expect.Duration(time.Minute),
+	}
+	mw := New(cfg, nil)
+
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header().Set("Set-Cookie", "session_id=TRAP; Path=/")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("body"))
+	})
+
+	h := mw(backend)
+	doGET(h, "/public-with-cookie")
+
+	w := doGET(h, "/public-with-cookie")
+	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+		t.Error("Cache-Control: public must not override the Set-Cookie no-cache rule")
+	}
+}
+
+// TestSetCookie_DifferentCookiesPerUser verifies that two users receive their
+// own distinct cookies and not each other's.
+func TestSetCookie_DifferentCookiesPerUser(t *testing.T) {
+	cfg := &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  "memory",
+		Methods: []string{"GET"},
+		TTL:     expect.Duration(time.Minute),
+	}
+	mw := New(cfg, nil)
+	h := mw(backendChangingCookie(
+		"user1-body", "session_id=USER1; Path=/",
+		"user2-body", "session_id=USER2; Path=/",
+	))
+
+	w1 := doGET(h, "/home")
+	w2 := doGET(h, "/home")
+
+	cookie1 := w1.Header().Get("Set-Cookie")
+	cookie2 := w2.Header().Get("Set-Cookie")
+
+	// User 2 must not receive User 1's session cookie via the cache.
+	if w2.Header().Get("X-Cache-Status") == "HIT" && cookie2 == cookie1 {
+		t.Errorf("SECURITY: user2 received user1's Set-Cookie via cache HIT: %q", cookie2)
+	}
+}
+
+// Edge cases
+
+// TestSetCookie_EmptyValue — an explicit but empty Set-Cookie header should
+// still prevent caching (belt-and-suspenders; some frameworks emit this).
+func TestSetCookie_EmptyValue_DoesNotBypassCheck(t *testing.T) {
+	cfg := &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  "memory",
+		Methods: []string{"GET"},
+		TTL:     expect.Duration(time.Minute),
+	}
+	mw := New(cfg, nil)
+
+	// Backend emits Set-Cookie with an empty string value.
+	emptySetCookieBackend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Set-Cookie"] = []string{""} // explicitly set empty
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("body"))
+	})
+
+	h := mw(emptySetCookieBackend)
+	doGET(h, "/empty-cookie")
+
+	w := doGET(h, "/empty-cookie")
+	// An empty Set-Cookie is still a Set-Cookie — the response must not be a HIT.
+	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+		t.Error("response with empty Set-Cookie header should not be cached")
+	}
+}
+
+// TestSetCookie_NeverHit ensures that repeated requests to a Set-Cookie
+// endpoint never produce a cache HIT, regardless of how many times it is
+// called.
+func TestSetCookie_NeverHit(t *testing.T) {
+	cfg := &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  "memory",
+		Methods: []string{"GET"},
+		TTL:     expect.Duration(time.Minute),
+	}
+	mw := New(cfg, nil)
+	h := mw(backendWithCookie("body", "session_id=abc; Path=/"))
+
+	for i := 0; i < 5; i++ {
+		w := doGET(h, "/session-endpoint")
+		if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+			t.Errorf("request %d: got HIT for a Set-Cookie response — must never be cached", i+1)
+		}
+	}
 }
 
 // Core CVE tests: Set-Cookie must never be served from cache
@@ -76,54 +203,6 @@ func TestSetCookie_ResponseNotCached(t *testing.T) {
 	}
 }
 
-// TestSetCookie_NeverHit ensures that repeated requests to a Set-Cookie
-// endpoint never produce a cache HIT, regardless of how many times it is
-// called.
-func TestSetCookie_NeverHit(t *testing.T) {
-	cfg := &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  "memory",
-		Methods: []string{"GET"},
-		TTL:     expect.Duration(time.Minute),
-	}
-	mw := New(cfg, nil)
-	h := mw(backendWithCookie("body", "session_id=abc; Path=/"))
-
-	for i := 0; i < 5; i++ {
-		w := doGET(h, "/session-endpoint")
-		if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-			t.Errorf("request %d: got HIT for a Set-Cookie response — must never be cached", i+1)
-		}
-	}
-}
-
-// TestSetCookie_DifferentCookiesPerUser verifies that two users receive their
-// own distinct cookies and not each other's.
-func TestSetCookie_DifferentCookiesPerUser(t *testing.T) {
-	cfg := &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  "memory",
-		Methods: []string{"GET"},
-		TTL:     expect.Duration(time.Minute),
-	}
-	mw := New(cfg, nil)
-	h := mw(backendChangingCookie(
-		"user1-body", "session_id=USER1; Path=/",
-		"user2-body", "session_id=USER2; Path=/",
-	))
-
-	w1 := doGET(h, "/home")
-	w2 := doGET(h, "/home")
-
-	cookie1 := w1.Header().Get("Set-Cookie")
-	cookie2 := w2.Header().Get("Set-Cookie")
-
-	// User 2 must not receive User 1's session cookie via the cache.
-	if w2.Header().Get("X-Cache-Status") == "HIT" && cookie2 == cookie1 {
-		t.Errorf("SECURITY: user2 received user1's Set-Cookie via cache HIT: %q", cookie2)
-	}
-}
-
 // TestSetCookie_StripFromStoredEntry is a belt-and-suspenders test: even if a
 // Set-Cookie response somehow slips past isResponseCacheable, the header must
 // be stripped from the stored entry before it is replayed.
@@ -148,84 +227,5 @@ func TestSetCookie_StripFromStoredEntry(t *testing.T) {
 		if got := w.Header().Get("Set-Cookie"); got != "" {
 			t.Errorf("SECURITY: Set-Cookie %q was replayed from cache entry — session hijack vector", got)
 		}
-	}
-}
-
-// Regression: cacheable responses without Set-Cookie still work normally
-
-// TestNoSetCookie_StillCached ensures the fix does not break normal caching
-// for responses that carry no Set-Cookie header.
-func TestNoSetCookie_StillCached(t *testing.T) {
-	cfg := &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  "memory",
-		Methods: []string{"GET"},
-		TTL:     expect.Duration(time.Minute),
-	}
-	mw := New(cfg, nil)
-	h := mw(backendWith(200, "public content", "text/plain"))
-
-	doGET(h, "/public") // prime
-
-	w := doGET(h, "/public")
-	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
-		t.Errorf("public response without Set-Cookie should be cached: want HIT, got %q", got)
-	}
-}
-
-// Edge cases
-
-// TestSetCookie_EmptyValue — an explicit but empty Set-Cookie header should
-// still prevent caching (belt-and-suspenders; some frameworks emit this).
-func TestSetCookie_EmptyValue_DoesNotBypassCheck(t *testing.T) {
-	cfg := &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  "memory",
-		Methods: []string{"GET"},
-		TTL:     expect.Duration(time.Minute),
-	}
-	mw := New(cfg, nil)
-
-	// Backend emits Set-Cookie with an empty string value.
-	emptySetCookieBackend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header()["Set-Cookie"] = []string{""} // explicitly set empty
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("body"))
-	})
-
-	h := mw(emptySetCookieBackend)
-	doGET(h, "/empty-cookie")
-
-	w := doGET(h, "/empty-cookie")
-	// An empty Set-Cookie is still a Set-Cookie — the response must not be a HIT.
-	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-		t.Error("response with empty Set-Cookie header should not be cached")
-	}
-}
-
-// TestSetCookie_CacheControlPublicWithCookie — Cache-Control: public does NOT
-// override the Set-Cookie prohibition (RFC 7234 §3).
-func TestSetCookie_CacheControlPublicWithCookie(t *testing.T) {
-	cfg := &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  "memory",
-		Methods: []string{"GET"},
-		TTL:     expect.Duration(time.Minute),
-	}
-	mw := New(cfg, nil)
-
-	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		w.Header().Set("Set-Cookie", "session_id=TRAP; Path=/")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("body"))
-	})
-
-	h := mw(backend)
-	doGET(h, "/public-with-cookie")
-
-	w := doGET(h, "/public-with-cookie")
-	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-		t.Error("Cache-Control: public must not override the Set-Cookie no-cache rule")
 	}
 }

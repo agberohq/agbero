@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/ll"
 )
 
 type testRequest struct {
@@ -22,6 +23,71 @@ type testRequest struct {
 	respHeaders  map[string]string
 	respStatus   int
 	expectStatus int
+}
+
+func backendWith(status int, body, ct string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ct)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	})
+}
+
+// Surrogate tag extraction from Surrogate-Key / Cache-Tag headers
+
+func backendWithTags(tags string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Surrogate-Key", tags)
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, "tagged content")
+	})
+}
+
+func doGET(handler http.Handler, path string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w
+}
+
+// Helpers
+
+func enabledCache(driver string) *alaye.Cache {
+	return &alaye.Cache{
+		Enabled: expect.Active,
+		Driver:  driver,
+		TTL:     expect.Duration(5 * time.Minute),
+		Methods: []string{"GET"},
+	}
+}
+
+func TestCacheDisabled(t *testing.T) {
+	logger := ll.New(" ").Disable()
+	cfg := &alaye.Cache{
+		Enabled: expect.Inactive,
+	}
+	handler := New(cfg, logger)
+	if handler == nil {
+		t.Fatal("handler is nil")
+	}
+
+	called := false
+	wrapped := handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.Write([]byte("ok"))
+	}))
+
+	r := httptest.NewRequest("GET", "/test", nil)
+	w := httptest.NewRecorder()
+	wrapped.ServeHTTP(w, r)
+
+	if !called {
+		t.Error("handler not called when cache disabled")
+	}
+	if w.Header().Get("X-Cache") != "" {
+		t.Error("X-Cache header set when cache disabled")
+	}
 }
 
 func TestCacheMiddleware(t *testing.T) {
@@ -250,111 +316,57 @@ func TestCacheMiddleware(t *testing.T) {
 	}
 }
 
-func TestCacheDisabled(t *testing.T) {
-	logger := ll.New(" ").Disable()
-	cfg := &alaye.Cache{
-		Enabled: expect.Inactive,
-	}
-	handler := New(cfg, logger)
-	if handler == nil {
-		t.Fatal("handler is nil")
-	}
+// 5xx response — not cached
 
-	called := false
-	wrapped := handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.Write([]byte("ok"))
-	}))
+func TestHandler_5xxNotCached(t *testing.T) {
+	mw := New(enabledCache("memory"), nil)
+	h := mw(backendWith(500, "error", "text/plain"))
 
-	r := httptest.NewRequest("GET", "/test", nil)
-	w := httptest.NewRecorder()
-	wrapped.ServeHTTP(w, r)
-
-	if !called {
-		t.Error("handler not called when cache disabled")
-	}
-	if w.Header().Get("X-Cache") != "" {
-		t.Error("X-Cache header set when cache disabled")
+	doGET(h, "/err") // attempt to cache 500
+	w := doGET(h, "/err")
+	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+		t.Error("500 response should not be cached")
 	}
 }
 
-// Helpers
+// Age header on HIT
 
-func enabledCache(driver string) *alaye.Cache {
-	return &alaye.Cache{
-		Enabled: expect.Active,
-		Driver:  driver,
-		TTL:     expect.Duration(5 * time.Minute),
-		Methods: []string{"GET"},
+func TestHandler_AgeHeader_OnHit(t *testing.T) {
+	mw := New(enabledCache("memory"), nil)
+	h := mw(backendWith(200, "body", "text/plain"))
+
+	doGET(h, "/age-test") // prime
+	w := doGET(h, "/age-test")
+
+	// Age must be a non-negative integer string
+	age := w.Header().Get("Age")
+	if age == "" {
+		t.Error("HIT response should include Age header")
 	}
 }
 
-func backendWith(status int, body, ct string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, body)
+// Conditional requests — If-None-Match on cached entry
+
+func TestHandler_ConditionalRequest_IfNoneMatch_Returns304(t *testing.T) {
+	mw := New(enabledCache("memory"), nil)
+
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"abc123"`)
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, "body")
 	})
-}
 
-func doGET(handler http.Handler, path string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodGet, path, nil)
+	h := mw(backend)
+	doGET(h, "/etag") // prime
+
+	r := httptest.NewRequest(http.MethodGet, "/etag", nil)
+	r.Header.Set("If-None-Match", `"abc123"`)
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-	return w
-}
+	h.ServeHTTP(w, r)
 
-// X-Cache-Status header (CDN: HIT / MISS / BYPASS / STALE)
-
-func TestHandler_XCacheStatus_Miss(t *testing.T) {
-	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWith(200, "hello", "text/plain"))
-
-	w := doGET(h, "/test")
-	if got := w.Header().Get("X-Cache-Status"); got != "MISS" {
-		t.Errorf("first request: want X-Cache-Status=MISS, got %q", got)
-	}
-}
-
-func TestHandler_XCacheStatus_Hit(t *testing.T) {
-	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWith(200, "hello", "text/plain"))
-
-	doGET(h, "/hit-test") // prime
-	w := doGET(h, "/hit-test")
-	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
-		t.Errorf("second request: want X-Cache-Status=HIT, got %q", got)
-	}
-}
-
-func TestHandler_XCacheStatus_Bypass_LargeBody(t *testing.T) {
-	cfg := enabledCache("memory")
-	cfg.MaxCacheableSize = 10 // 10 bytes — tiny limit to force bypass
-
-	mw := New(cfg, nil)
-	h := mw(backendWith(200, strings.Repeat("X", 100), "text/plain"))
-
-	w := doGET(h, "/large")
-	if got := w.Header().Get("X-Cache-Status"); got != "BYPASS" {
-		t.Errorf("oversized response: want X-Cache-Status=BYPASS, got %q", got)
-	}
-
-	// Second request should also be BYPASS (not cached)
-	w2 := doGET(h, "/large")
-	if got := w2.Header().Get("X-Cache-Status"); got != "BYPASS" {
-		t.Errorf("second oversized request: want X-Cache-Status=BYPASS, got %q", got)
-	}
-}
-
-func TestHandler_XCacheStatus_NotSetWhenCacheDisabled(t *testing.T) {
-	cfg := &alaye.Cache{Enabled: expect.Inactive}
-	mw := New(cfg, nil)
-	h := mw(backendWith(200, "ok", "text/plain"))
-
-	w := doGET(h, "/disabled")
-	// When cache is off the middleware is a passthrough — no X-Cache-Status
-	if got := w.Header().Get("X-Cache-Status"); got != "" {
-		t.Errorf("disabled cache should not set X-Cache-Status, got %q", got)
+	if w.Code != http.StatusNotModified {
+		t.Errorf("matching ETag: want 304, got %d", w.Code)
 	}
 }
 
@@ -388,45 +400,37 @@ func TestHandler_MaxCacheableSize_ZeroMeansDefaultLimit(t *testing.T) {
 	}
 }
 
-// Surrogate tag extraction from Surrogate-Key / Cache-Tag headers
+// Non-GET method — not cached
 
-func backendWithTags(tags string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Surrogate-Key", tags)
-		w.Header().Set("Content-Type", "text/plain")
-		w.WriteHeader(200)
-		_, _ = io.WriteString(w, "tagged content")
-	})
-}
-
-func TestHandler_SurrogateTags_ParsedOnStore(t *testing.T) {
+func TestHandler_PostNotCached(t *testing.T) {
 	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWithTags("product:1 category:books"))
+	h := mw(backendWith(200, "ok", "text/plain"))
 
-	doGET(h, "/tagged") // caches entry with tags
-	w := doGET(h, "/tagged")
-	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
-		t.Errorf("tagged entry should be cached: want HIT, got %q", got)
-	}
-	// Surrogate-Key header should be forwarded to the client
-	if got := w.Header().Get("Surrogate-Key"); got == "" {
-		t.Error("Surrogate-Key header should be forwarded on HIT")
+	for i := 0; i < 2; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/post", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+			t.Errorf("POST request %d should not be served from cache", i+1)
+		}
 	}
 }
 
-// Age header on HIT
+// Cache-Control: no-store on request bypasses cache read
 
-func TestHandler_AgeHeader_OnHit(t *testing.T) {
+func TestHandler_RequestNoStore_BypassesCache(t *testing.T) {
 	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWith(200, "body", "text/plain"))
+	h := mw(backendWith(200, "fresh", "text/plain"))
 
-	doGET(h, "/age-test") // prime
-	w := doGET(h, "/age-test")
+	doGET(h, "/nocache") // prime cache
 
-	// Age must be a non-negative integer string
-	age := w.Header().Get("Age")
-	if age == "" {
-		t.Error("HIT response should include Age header")
+	r := httptest.NewRequest(http.MethodGet, "/nocache", nil)
+	r.Header.Set("Cache-Control", "no-store")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+
+	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
+		t.Error("no-store request should not serve from cache")
 	}
 }
 
@@ -465,74 +469,71 @@ func TestHandler_StaleWhileRevalidate_ServesStaleImmediately(t *testing.T) {
 	}
 }
 
-// Conditional requests — If-None-Match on cached entry
-
-func TestHandler_ConditionalRequest_IfNoneMatch_Returns304(t *testing.T) {
+func TestHandler_SurrogateTags_ParsedOnStore(t *testing.T) {
 	mw := New(enabledCache("memory"), nil)
+	h := mw(backendWithTags("product:1 category:books"))
 
-	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("ETag", `"abc123"`)
-		w.Header().Set("Content-Type", "text/plain")
-		w.WriteHeader(200)
-		_, _ = io.WriteString(w, "body")
-	})
-
-	h := mw(backend)
-	doGET(h, "/etag") // prime
-
-	r := httptest.NewRequest(http.MethodGet, "/etag", nil)
-	r.Header.Set("If-None-Match", `"abc123"`)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-
-	if w.Code != http.StatusNotModified {
-		t.Errorf("matching ETag: want 304, got %d", w.Code)
+	doGET(h, "/tagged") // caches entry with tags
+	w := doGET(h, "/tagged")
+	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
+		t.Errorf("tagged entry should be cached: want HIT, got %q", got)
+	}
+	// Surrogate-Key header should be forwarded to the client
+	if got := w.Header().Get("Surrogate-Key"); got == "" {
+		t.Error("Surrogate-Key header should be forwarded on HIT")
 	}
 }
 
-// Cache-Control: no-store on request bypasses cache read
+func TestHandler_XCacheStatus_Bypass_LargeBody(t *testing.T) {
+	cfg := enabledCache("memory")
+	cfg.MaxCacheableSize = 10 // 10 bytes — tiny limit to force bypass
 
-func TestHandler_RequestNoStore_BypassesCache(t *testing.T) {
-	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWith(200, "fresh", "text/plain"))
+	mw := New(cfg, nil)
+	h := mw(backendWith(200, strings.Repeat("X", 100), "text/plain"))
 
-	doGET(h, "/nocache") // prime cache
+	w := doGET(h, "/large")
+	if got := w.Header().Get("X-Cache-Status"); got != "BYPASS" {
+		t.Errorf("oversized response: want X-Cache-Status=BYPASS, got %q", got)
+	}
 
-	r := httptest.NewRequest(http.MethodGet, "/nocache", nil)
-	r.Header.Set("Cache-Control", "no-store")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-
-	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-		t.Error("no-store request should not serve from cache")
+	// Second request should also be BYPASS (not cached)
+	w2 := doGET(h, "/large")
+	if got := w2.Header().Get("X-Cache-Status"); got != "BYPASS" {
+		t.Errorf("second oversized request: want X-Cache-Status=BYPASS, got %q", got)
 	}
 }
 
-// Non-GET method — not cached
-
-func TestHandler_PostNotCached(t *testing.T) {
+func TestHandler_XCacheStatus_Hit(t *testing.T) {
 	mw := New(enabledCache("memory"), nil)
+	h := mw(backendWith(200, "hello", "text/plain"))
+
+	doGET(h, "/hit-test") // prime
+	w := doGET(h, "/hit-test")
+	if got := w.Header().Get("X-Cache-Status"); got != "HIT" {
+		t.Errorf("second request: want X-Cache-Status=HIT, got %q", got)
+	}
+}
+
+// X-Cache-Status header (CDN: HIT / MISS / BYPASS / STALE)
+
+func TestHandler_XCacheStatus_Miss(t *testing.T) {
+	mw := New(enabledCache("memory"), nil)
+	h := mw(backendWith(200, "hello", "text/plain"))
+
+	w := doGET(h, "/test")
+	if got := w.Header().Get("X-Cache-Status"); got != "MISS" {
+		t.Errorf("first request: want X-Cache-Status=MISS, got %q", got)
+	}
+}
+
+func TestHandler_XCacheStatus_NotSetWhenCacheDisabled(t *testing.T) {
+	cfg := &alaye.Cache{Enabled: expect.Inactive}
+	mw := New(cfg, nil)
 	h := mw(backendWith(200, "ok", "text/plain"))
 
-	for i := 0; i < 2; i++ {
-		r := httptest.NewRequest(http.MethodPost, "/post", nil)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-			t.Errorf("POST request %d should not be served from cache", i+1)
-		}
-	}
-}
-
-// 5xx response — not cached
-
-func TestHandler_5xxNotCached(t *testing.T) {
-	mw := New(enabledCache("memory"), nil)
-	h := mw(backendWith(500, "error", "text/plain"))
-
-	doGET(h, "/err") // attempt to cache 500
-	w := doGET(h, "/err")
-	if got := w.Header().Get("X-Cache-Status"); got == "HIT" {
-		t.Error("500 response should not be cached")
+	w := doGET(h, "/disabled")
+	// When cache is off the middleware is a passthrough — no X-Cache-Status
+	if got := w.Header().Get("X-Cache-Status"); got != "" {
+		t.Errorf("disabled cache should not set X-Cache-Status, got %q", got)
 	}
 }

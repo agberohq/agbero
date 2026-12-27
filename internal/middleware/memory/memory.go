@@ -9,26 +9,20 @@ import (
 	"sync/atomic"
 )
 
-type ctxKey struct{}
-
 var requestIDKey = &ctxKey{}
 
 var (
-	// serverPrefix is generated once on startup to ensure globally unique IDs across restarts/nodes
-	serverPrefix   string
 	requestCounter atomic.Uint64
+	// serverPrefix is generated once on startup to ensure globally unique IDs across restarts/nodes
+	serverPrefix string
 )
+
+type ctxKey struct{}
 
 func init() {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	serverPrefix = hex.EncodeToString(b) + "-"
-}
-
-// Generate creates a highly performant, lock-free unique request ID.
-// It avoids making syscalls to /dev/urandom on the hot path.
-func Generate() string {
-	return serverPrefix + strconv.FormatUint(requestCounter.Add(1), 36)
 }
 
 func FromContext(ctx context.Context) string {
@@ -40,8 +34,10 @@ func FromContext(ctx context.Context) string {
 	return ""
 }
 
-func WithRequestID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, requestIDKey, id)
+// Generate creates a highly performant, lock-free unique request ID.
+// It avoids making syscalls to /dev/urandom on the hot path.
+func Generate() string {
+	return serverPrefix + strconv.FormatUint(requestCounter.Add(1), 36)
 }
 
 func Middleware(next http.Handler) http.Handler {
@@ -61,4 +57,8 @@ func Middleware(next http.Handler) http.Handler {
 		ctx := WithRequestID(r.Context(), reqID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey, id)
 }

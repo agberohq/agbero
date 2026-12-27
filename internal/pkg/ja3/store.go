@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const ttl = 30 * time.Second // connection setup completes well within this window
+
 // store is the package-level fingerprint store. It is a singleton because
 // GetConfigForClient receives a *tls.ClientHelloInfo whose Conn field provides
 // the remote address — the only key available at handshake time — and the
@@ -20,17 +22,26 @@ type entry struct {
 	at   time.Time
 }
 
+func init() {
+	// Background sweeper — prevents unbounded growth under high connection rates.
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			store.sweep()
+		}
+	}()
+}
+
 type fingerprintStore struct {
 	mu      sync.RWMutex
 	entries map[string]entry
 }
 
-const ttl = 30 * time.Second // connection setup completes well within this window
-
-// set stores hash and raw fingerprint keyed by remoteAddr.
-func (s *fingerprintStore) set(remoteAddr, hash, raw string) {
+// evict removes an entry. Called when the connection closes or on explicit cleanup.
+func (s *fingerprintStore) evict(remoteAddr string) {
 	s.mu.Lock()
-	s.entries[remoteAddr] = entry{hash: hash, raw: raw, at: time.Now()}
+	delete(s.entries, remoteAddr)
 	s.mu.Unlock()
 }
 
@@ -46,10 +57,10 @@ func (s *fingerprintStore) get(remoteAddr string) (hash, raw string, ok bool) {
 	return e.hash, e.raw, true
 }
 
-// evict removes an entry. Called when the connection closes or on explicit cleanup.
-func (s *fingerprintStore) evict(remoteAddr string) {
+// set stores hash and raw fingerprint keyed by remoteAddr.
+func (s *fingerprintStore) set(remoteAddr, hash, raw string) {
 	s.mu.Lock()
-	delete(s.entries, remoteAddr)
+	s.entries[remoteAddr] = entry{hash: hash, raw: raw, at: time.Now()}
 	s.mu.Unlock()
 }
 
@@ -65,27 +76,26 @@ func (s *fingerprintStore) sweep() {
 	s.mu.Unlock()
 }
 
-func init() {
-	// Background sweeper — prevents unbounded growth under high connection rates.
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			store.sweep()
-		}
-	}()
+// Evict removes the fingerprint entry for a remote address.
+// Call this when a connection closes to free memory immediately rather
+// than waiting for TTL expiry.
+func Evict(remoteAddr string) {
+	store.evict(remoteAddr)
 }
 
-// InjectHello computes and stores the JA3 fingerprint for a ClientHello.
-// Use this inside a GetConfigForClient wrapper when you do not need to clone
-// the full tls.Config (e.g. when you are already inside a custom callback).
-func InjectHello(hello *tls.ClientHelloInfo) {
-	if hello == nil || hello.Conn == nil {
-		return
-	}
-	hash := Compute(hello)
-	raw := Raw(hello)
-	store.set(hello.Conn.RemoteAddr().String(), hash, raw)
+// Get returns the JA3 hash for a remote address previously captured during
+// the TLS handshake. Returns ("", false) for plain HTTP connections or if
+// the entry has expired.
+func Get(remoteAddr string) (string, bool) {
+	hash, _, ok := store.get(remoteAddr)
+	return hash, ok
+}
+
+// GetRaw returns the unhashed JA3 string for a remote address. Useful for
+// logging — the raw string shows which fields differ between clients.
+func GetRaw(remoteAddr string) (string, bool) {
+	_, raw, ok := store.get(remoteAddr)
+	return raw, ok
 }
 
 // InjectFingerprint wraps base *tls.Config so that every incoming TLS
@@ -120,26 +130,16 @@ func InjectFingerprint(base *tls.Config) *tls.Config {
 	return cfg
 }
 
-// Get returns the JA3 hash for a remote address previously captured during
-// the TLS handshake. Returns ("", false) for plain HTTP connections or if
-// the entry has expired.
-func Get(remoteAddr string) (string, bool) {
-	hash, _, ok := store.get(remoteAddr)
-	return hash, ok
-}
-
-// GetRaw returns the unhashed JA3 string for a remote address. Useful for
-// logging — the raw string shows which fields differ between clients.
-func GetRaw(remoteAddr string) (string, bool) {
-	_, raw, ok := store.get(remoteAddr)
-	return raw, ok
-}
-
-// Evict removes the fingerprint entry for a remote address.
-// Call this when a connection closes to free memory immediately rather
-// than waiting for TTL expiry.
-func Evict(remoteAddr string) {
-	store.evict(remoteAddr)
+// InjectHello computes and stores the JA3 fingerprint for a ClientHello.
+// Use this inside a GetConfigForClient wrapper when you do not need to clone
+// the full tls.Config (e.g. when you are already inside a custom callback).
+func InjectHello(hello *tls.ClientHelloInfo) {
+	if hello == nil || hello.Conn == nil {
+		return
+	}
+	hash := Compute(hello)
+	raw := Raw(hello)
+	store.set(hello.Conn.RemoteAddr().String(), hash, raw)
 }
 
 // SetForTest seeds the fingerprint store directly. Only for use in tests —

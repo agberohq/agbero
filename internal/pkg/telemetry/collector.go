@@ -4,10 +4,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/hub/discovery"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/metrics"
-	"github.com/olekukonko/ll"
 )
 
 // Collector scrapes the live uptime data on a fixed interval and

@@ -7,9 +7,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/jack"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 // session represents one active client→backend UDP flow.
@@ -21,17 +22,6 @@ type session struct {
 	removed     atomic.Bool
 }
 
-func newSession(b *Backend, bc net.Conn) *session {
-	s := &session{backend: b, backendConn: bc}
-	s.lastSeen.Store(time.Now().UnixNano())
-	return s
-}
-
-// touch updates the last-seen timestamp.
-func (s *session) touch() {
-	s.lastSeen.Store(time.Now().UnixNano())
-}
-
 // age returns how long ago this session last saw traffic.
 func (s *session) age() time.Duration {
 	return time.Duration(time.Now().UnixNano() - s.lastSeen.Load())
@@ -40,6 +30,11 @@ func (s *session) age() time.Duration {
 // close shuts down the backend conn exactly once.
 func (s *session) close() {
 	s.closeOnce.Do(func() { _ = s.backendConn.Close() })
+}
+
+// touch updates the last-seen timestamp.
+func (s *session) touch() {
+	s.lastSeen.Store(time.Now().UnixNano())
 }
 
 // sessionTable manages the full set of active UDP sessions.
@@ -57,42 +52,16 @@ type sessionTable struct {
 	stopOnce sync.Once
 }
 
-func newSessionTable(ttl time.Duration, maxSessions int64) *sessionTable {
-	if ttl <= 0 {
-		ttl = def.UDPDefaultSessionTTL
+func (t *sessionTable) closeAll() {
+	t.stopSweeper()
+	var keys []string
+	t.sessions.Range(func(key string, _ *session) bool {
+		keys = append(keys, key)
+		return true
+	})
+	for _, key := range keys {
+		t.delete(key)
 	}
-	if maxSessions <= 0 {
-		maxSessions = def.UDPMaxSessions
-	}
-
-	t := &sessionTable{
-		sessions: mappo.NewConcurrent[string, *session](),
-		ttl:      ttl,
-		maxSess:  maxSessions,
-		lifetime: jack.NewLifetime(jack.LifetimeWithShards(def.LifetimeShards)),
-	}
-
-	// Periodic sweep as a fallback — also lets tests call tbl.sweep() directly.
-	sched, _ := jack.NewScheduler(
-		def.UDPSweepRoutineName,
-		jack.NewPool(def.UDPSweepPoolSize),
-		jack.Routine{Interval: def.UDPSweepIntervalSeconds},
-	)
-	_ = sched.Do(jack.Do(t.sweep))
-	t.sweeper = sched
-
-	return t
-}
-
-func (t *sessionTable) get(key string) *session {
-	s, ok := t.sessions.Get(key)
-	if !ok {
-		return nil
-	}
-	s.touch()
-	// Reset the Lifetime timer — extends the session deadline on each packet.
-	t.lifetime.ResetTimed(key)
-	return s
 }
 
 // create stores a new session and schedules its TTL via jack.Lifetime.
@@ -166,6 +135,28 @@ func (t *sessionTable) delete(key string) {
 	// so we must not decrement it — the new session is healthy.
 }
 
+func (t *sessionTable) get(key string) *session {
+	s, ok := t.sessions.Get(key)
+	if !ok {
+		return nil
+	}
+	s.touch()
+	// Reset the Lifetime timer — extends the session deadline on each packet.
+	t.lifetime.ResetTimed(key)
+	return s
+}
+
+func (t *sessionTable) len() int64 { return t.count.Load() }
+
+func (t *sessionTable) stopSweeper() {
+	t.stopOnce.Do(func() {
+		if t.sweeper != nil {
+			_ = t.sweeper.Terminate(true) // with its worker pool
+		}
+		t.lifetime.StopAll()
+	})
+}
+
 // sweep evicts sessions idle longer than ttl.
 // Called periodically by the scheduler and directly by tests.
 func (t *sessionTable) sweep() {
@@ -181,25 +172,35 @@ func (t *sessionTable) sweep() {
 	}
 }
 
-func (t *sessionTable) len() int64 { return t.count.Load() }
-
-func (t *sessionTable) stopSweeper() {
-	t.stopOnce.Do(func() {
-		if t.sweeper != nil {
-			_ = t.sweeper.Terminate(true) // with its worker pool
-		}
-		t.lifetime.StopAll()
-	})
+func newSession(b *Backend, bc net.Conn) *session {
+	s := &session{backend: b, backendConn: bc}
+	s.lastSeen.Store(time.Now().UnixNano())
+	return s
 }
 
-func (t *sessionTable) closeAll() {
-	t.stopSweeper()
-	var keys []string
-	t.sessions.Range(func(key string, _ *session) bool {
-		keys = append(keys, key)
-		return true
-	})
-	for _, key := range keys {
-		t.delete(key)
+func newSessionTable(ttl time.Duration, maxSessions int64) *sessionTable {
+	if ttl <= 0 {
+		ttl = def.UDPDefaultSessionTTL
 	}
+	if maxSessions <= 0 {
+		maxSessions = def.UDPMaxSessions
+	}
+
+	t := &sessionTable{
+		sessions: mappo.NewConcurrent[string, *session](),
+		ttl:      ttl,
+		maxSess:  maxSessions,
+		lifetime: jack.NewLifetime(jack.LifetimeWithShards(def.LifetimeShards)),
+	}
+
+	// Periodic sweep as a fallback — also lets tests call tbl.sweep() directly.
+	sched, _ := jack.NewScheduler(
+		def.UDPSweepRoutineName,
+		jack.NewPool(def.UDPSweepPoolSize),
+		jack.Routine{Interval: def.UDPSweepIntervalSeconds},
+	)
+	_ = sched.Do(jack.Do(t.sweep))
+	t.sweeper = sched
+
+	return t
 }

@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/agberohq/agbero/internal/core/def"
-	relayhub "github.com/agberohq/agbero/internal/hub/relay"
+	"github.com/agberohq/agbero/internal/hub/relay"
 )
 
 // agberoRunSubcommand is the CLI verb that starts the proxy.
@@ -24,46 +24,8 @@ type agberoProcess struct {
 	Args string
 }
 
-// localAgberoProcesses lists `agbero run` processes on this host. Every such
-// process that loads the same configuration connects the same agents, and the
-// relay keeps only the newest session per agent name.
-func localAgberoProcesses() ([]agberoProcess, error) {
-	if runtime.GOOS == "windows" {
-		return nil, fmt.Errorf("process listing is not supported on windows")
-	}
-	out, err := exec.Command("ps", "-axo", "pid=,args=").Output()
-	if err != nil {
-		return nil, fmt.Errorf("ps: %w", err)
-	}
-	self := os.Getpid()
-	var procs []agberoProcess
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		pid, err := strconv.Atoi(fields[0])
-		if err != nil || pid == self {
-			continue
-		}
-		if filepath.Base(fields[1]) != "agbero" {
-			continue
-		}
-		isRun := false
-		for _, a := range fields[2:] {
-			if a == agberoRunSubcommand {
-				isRun = true
-				break
-			}
-			if !strings.HasPrefix(a, "-") {
-				break
-			}
-		}
-		if isRun {
-			procs = append(procs, agberoProcess{PID: pid, Args: strings.Join(fields[1:], " ")})
-		}
-	}
-	return procs, nil
+func ago(report *relay.SessionReport, t time.Time) string {
+	return short(report.Now.Sub(t))
 }
 
 func describeProcesses(procs []agberoProcess) string {
@@ -76,7 +38,7 @@ func describeProcesses(procs []agberoProcess) string {
 
 // doctorProcesses reports the local agbero processes, cross-checked against
 // the relay's session for the agent.
-func doctorProcesses(rep *doctorReport, name string, report *relayhub.SessionReport) {
+func doctorProcesses(rep *doctorReport, name string, report *relay.SessionReport) {
 	procs, err := localAgberoProcesses()
 	if err != nil {
 		rep.add(stageProcesses, doctorSkip, err.Error())
@@ -100,7 +62,7 @@ func doctorProcesses(rep *doctorReport, name string, report *relayhub.SessionRep
 }
 
 // doctorSession turns the relay's session report into stages.
-func doctorSession(rep *doctorReport, name string, exposes []string, relayAddrs []string, report *relayhub.SessionReport) {
+func doctorSession(rep *doctorReport, name string, exposes []string, relayAddrs []string, report *relay.SessionReport) {
 	if report == nil {
 		rep.add(stageSession, doctorSkip, "the relay does not report session state (relay build predates it)",
 			"redeploy the relay with this build so the doctor can see the agent's session")
@@ -192,24 +154,6 @@ func doctorSession(rep *doctorReport, name string, exposes []string, relayAddrs 
 	}
 }
 
-// relayErrorsSince fetches the session report again after a failed public
-// probe and returns the proxy errors the relay recorded for it.
-func relayErrorsSince(relayURL, agent, secret string, insecure bool, since time.Time) []relayhub.SessionEvent {
-	ctx, cancel := context.WithTimeout(context.Background(), def.RelayAuthTimeout)
-	defer cancel()
-	report, err := relayhub.ProbeSession(ctx, relayURL, agent, secret, "", insecure)
-	if err != nil || report == nil {
-		return nil
-	}
-	var out []relayhub.SessionEvent
-	for _, ev := range report.History {
-		if ev.Kind == def.RelayEventProxyError && !ev.At.Before(since) {
-			out = append(out, ev)
-		}
-	}
-	return out
-}
-
 // explainProxyError maps the relay's proxy error to where the failure is.
 func explainProxyError(reason string) []string {
 	r := strings.ToLower(reason)
@@ -227,8 +171,64 @@ func explainProxyError(reason string) []string {
 	}
 }
 
-func ago(report *relayhub.SessionReport, t time.Time) string {
-	return short(report.Now.Sub(t))
+// localAgberoProcesses lists `agbero run` processes on this host. Every such
+// process that loads the same configuration connects the same agents, and the
+// relay keeps only the newest session per agent name.
+func localAgberoProcesses() ([]agberoProcess, error) {
+	if runtime.GOOS == "windows" {
+		return nil, fmt.Errorf("process listing is not supported on windows")
+	}
+	out, err := exec.Command("ps", "-axo", "pid=,args=").Output()
+	if err != nil {
+		return nil, fmt.Errorf("ps: %w", err)
+	}
+	self := os.Getpid()
+	var procs []agberoProcess
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid == self {
+			continue
+		}
+		if filepath.Base(fields[1]) != "agbero" {
+			continue
+		}
+		isRun := false
+		for _, a := range fields[2:] {
+			if a == agberoRunSubcommand {
+				isRun = true
+				break
+			}
+			if !strings.HasPrefix(a, "-") {
+				break
+			}
+		}
+		if isRun {
+			procs = append(procs, agberoProcess{PID: pid, Args: strings.Join(fields[1:], " ")})
+		}
+	}
+	return procs, nil
+}
+
+// relayErrorsSince fetches the session report again after a failed public
+// probe and returns the proxy errors the relay recorded for it.
+func relayErrorsSince(relayURL, agent, secret string, insecure bool, since time.Time) []relay.SessionEvent {
+	ctx, cancel := context.WithTimeout(context.Background(), def.RelayAuthTimeout)
+	defer cancel()
+	report, err := relay.ProbeSession(ctx, relayURL, agent, secret, "", insecure)
+	if err != nil || report == nil {
+		return nil
+	}
+	var out []relay.SessionEvent
+	for _, ev := range report.History {
+		if ev.Kind == def.RelayEventProxyError && !ev.At.Before(since) {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func short(d time.Duration) string {

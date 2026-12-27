@@ -50,6 +50,53 @@ func splitDomain(domain string) []string {
 	return labels
 }
 
+func TestDNSMatcher_CaseNormalized(t *testing.T) {
+	// DNS labels are case-insensitive; key should be lowercased
+	pkt := buildDNSQuery("Example.COM")
+	m := &dnsMatcher{}
+	key, ok := m.Match(pkt)
+	if !ok {
+		t.Fatal("expected DNS match")
+	}
+	if key != "example.com" {
+		t.Fatalf("expected lowercase %q, got %q", "example.com", key)
+	}
+}
+
+func TestDNSMatcher_Name(t *testing.T) {
+	m := &dnsMatcher{}
+	if m.Name() != "dns" {
+		t.Fatalf("expected %q, got %q", "dns", m.Name())
+	}
+}
+
+func TestDNSMatcher_NonDNSPayload(t *testing.T) {
+	m := &dnsMatcher{}
+	_, ok := m.Match([]byte("this is not dns at all"))
+	if ok {
+		t.Fatal("expected no match for non-DNS payload")
+	}
+}
+
+func TestDNSMatcher_RegisteredInRegistry(t *testing.T) {
+	m := lookupMatcher("dns")
+	if m == nil {
+		t.Fatal("dns matcher not found in registry")
+	}
+}
+
+func TestDNSMatcher_ResponseIgnored(t *testing.T) {
+	// QR=1 means response — should not match
+	pkt := buildDNSQuery("example.com")
+	pkt[2] |= 0x80 // set QR bit
+
+	m := &dnsMatcher{}
+	_, ok := m.Match(pkt)
+	if ok {
+		t.Fatal("expected no match for DNS response")
+	}
+}
+
 func TestDNSMatcher_SimpleQuery(t *testing.T) {
 	pkt := buildDNSQuery("example.com")
 	m := &dnsMatcher{}
@@ -74,56 +121,11 @@ func TestDNSMatcher_SubdomainQuery(t *testing.T) {
 	}
 }
 
-func TestDNSMatcher_CaseNormalized(t *testing.T) {
-	// DNS labels are case-insensitive; key should be lowercased
-	pkt := buildDNSQuery("Example.COM")
-	m := &dnsMatcher{}
-	key, ok := m.Match(pkt)
-	if !ok {
-		t.Fatal("expected DNS match")
-	}
-	if key != "example.com" {
-		t.Fatalf("expected lowercase %q, got %q", "example.com", key)
-	}
-}
-
-func TestDNSMatcher_ResponseIgnored(t *testing.T) {
-	// QR=1 means response — should not match
-	pkt := buildDNSQuery("example.com")
-	pkt[2] |= 0x80 // set QR bit
-
-	m := &dnsMatcher{}
-	_, ok := m.Match(pkt)
-	if ok {
-		t.Fatal("expected no match for DNS response")
-	}
-}
-
 func TestDNSMatcher_TooShort(t *testing.T) {
 	m := &dnsMatcher{}
 	_, ok := m.Match([]byte{0x12, 0x34, 0x01, 0x00})
 	if ok {
 		t.Fatal("expected no match for too-short packet")
-	}
-}
-
-func TestDNSMatcher_ZeroQDCount(t *testing.T) {
-	pkt := buildDNSQuery("example.com")
-	pkt[4] = 0x00
-	pkt[5] = 0x00 // QDCOUNT = 0
-
-	m := &dnsMatcher{}
-	_, ok := m.Match(pkt)
-	if ok {
-		t.Fatal("expected no match when QDCOUNT is 0")
-	}
-}
-
-func TestDNSMatcher_NonDNSPayload(t *testing.T) {
-	m := &dnsMatcher{}
-	_, ok := m.Match([]byte("this is not dns at all"))
-	if ok {
-		t.Fatal("expected no match for non-DNS payload")
 	}
 }
 
@@ -140,17 +142,15 @@ func TestDNSMatcher_TruncatedQNAME(t *testing.T) {
 	}
 }
 
-func TestDNSMatcher_Name(t *testing.T) {
-	m := &dnsMatcher{}
-	if m.Name() != "dns" {
-		t.Fatalf("expected %q, got %q", "dns", m.Name())
-	}
-}
+func TestDNSMatcher_ZeroQDCount(t *testing.T) {
+	pkt := buildDNSQuery("example.com")
+	pkt[4] = 0x00
+	pkt[5] = 0x00 // QDCOUNT = 0
 
-func TestDNSMatcher_RegisteredInRegistry(t *testing.T) {
-	m := lookupMatcher("dns")
-	if m == nil {
-		t.Fatal("dns matcher not found in registry")
+	m := &dnsMatcher{}
+	_, ok := m.Match(pkt)
+	if ok {
+		t.Fatal("expected no match when QDCOUNT is 0")
 	}
 }
 

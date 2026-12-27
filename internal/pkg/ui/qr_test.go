@@ -5,25 +5,6 @@ import (
 	"testing"
 )
 
-func TestQRTerminalANSIHasNoImageProtocol(t *testing.T) {
-	q, err := NewQr("otpauth://totp/Agbero:admin?secret=JBSWY3DPEHPK3PXP&issuer=Agbero", QRLevelM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := q.Result(4)
-	if r.ANSI == "" || !strings.Contains(r.ANSI, qrInk+qrPaper) {
-		t.Fatal("ANSI QR missing colors")
-	}
-	// Palette colors are remapped by terminal themes and can make the code
-	// unscannable; only fixed cube colors are allowed.
-	if strings.Contains(r.ANSI, "\x1b[30;47m") || strings.Contains(r.ANSI, "\x1b[47m") {
-		t.Fatal("ANSI QR uses themeable palette colors")
-	}
-	if strings.Contains(r.ANSI, "\x1b[?") || strings.Contains(r.ANSI, "\x1b_G") {
-		t.Fatal("ANSI QR contains a terminal-image protocol query")
-	}
-}
-
 func TestQRImageDetection(t *testing.T) {
 	t.Setenv("AGBERO_QR", "ansi")
 	if qrImageSupported() {
@@ -74,5 +55,24 @@ func TestQRPNGIsOpaqueBlackAndWhite(t *testing.T) {
 	}
 	if !seenBlack || !seenWhite {
 		t.Fatalf("PNG is not black/white: black=%v white=%v", seenBlack, seenWhite)
+	}
+}
+
+func TestQRTerminalANSIHasNoImageProtocol(t *testing.T) {
+	q, err := NewQr("otpauth://totp/Agbero:admin?secret=JBSWY3DPEHPK3PXP&issuer=Agbero", QRLevelM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := q.Result(4)
+	if r.ANSI == "" || !strings.Contains(r.ANSI, qrInk+qrPaper) {
+		t.Fatal("ANSI QR missing colors")
+	}
+	// Palette colors are remapped by terminal themes and can make the code
+	// unscannable; only fixed cube colors are allowed.
+	if strings.Contains(r.ANSI, "\x1b[30;47m") || strings.Contains(r.ANSI, "\x1b[47m") {
+		t.Fatal("ANSI QR uses themeable palette colors")
+	}
+	if strings.Contains(r.ANSI, "\x1b[?") || strings.Contains(r.ANSI, "\x1b_G") {
+		t.Fatal("ANSI QR contains a terminal-image protocol query")
 	}
 }

@@ -9,6 +9,15 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+type Static struct {
+	Domain   string
+	Target   expect.Address
+	IsProxy  bool
+	Markdown bool
+	SPA      bool
+	PHP      string
+}
+
 // NewEphemeralGlobal creates a minimal in-memory Global config for ephemeral/CLI use.
 // It sets sensible defaults without requiring a config file on disk.
 func NewEphemeralGlobal(port int, https bool) *alaye.Global {
@@ -44,15 +53,6 @@ func NewEphemeralGlobal(port int, https bool) *alaye.Global {
 	}
 
 	return g
-}
-
-type Static struct {
-	Domain   string
-	Target   expect.Address
-	IsProxy  bool
-	Markdown bool
-	SPA      bool
-	PHP      string
 }
 
 // NewStaticHost creates a Host config for a single domain pointing to a static

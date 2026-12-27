@@ -9,6 +9,83 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
+// TestAdaptiveStop covers graceful shutdown
+func TestAdaptiveStop(t *testing.T) {
+	b1 := newMockBackend(1, true, 1)
+	base := NewSelector([]Backend{b1}, StrategyRoundRobin)
+	a := NewAdaptive(base, 0.1)
+
+	// Should not panic
+	a.Stop()
+	a.Stop() // Idempotent
+}
+
+// TestAdaptiveUpdate covers backend list updates
+func TestAdaptiveUpdate(t *testing.T) {
+	b1 := newMockBackend(1, true, 1)
+	base := NewSelector([]Backend{b1}, StrategyRoundRobin)
+	a := NewAdaptive(base, 0.0)
+
+	b2 := newMockBackend(2, true, 1)
+	b3 := newMockBackend(3, true, 1)
+	a.Update([]Backend{b2, b3})
+
+	backends := a.Backends()
+	if len(backends) != 2 {
+		t.Errorf("expected 2 backends after update, got %d", len(backends))
+	}
+}
+
+// TestConcurrencyAdvanced tests thread safety of advanced selectors
+func TestConcurrencyAdvanced(t *testing.T) {
+	t.Run("adaptive concurrent", func(t *testing.T) {
+		b1 := newMockBackend(1, true, 1)
+		b2 := newMockBackend(2, true, 1)
+		base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
+		a := NewAdaptive(base, 0.5)
+
+		// Pre-seed metrics for exploitation path
+		b1.SetResponseTime(1000)
+		b2.SetResponseTime(2000)
+
+		done := make(chan bool)
+		for range 10 {
+			go func() {
+				for range 100 {
+					a.Pick(nil, nil)
+				}
+				done <- true
+			}()
+		}
+		for range 10 {
+			<-done
+		}
+	})
+
+	t.Run("sticky concurrent", func(t *testing.T) {
+		b1 := newMockBackend(1, true, 1)
+		b2 := newMockBackend(2, true, 1)
+		base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
+
+		extractor := func(r *http.Request) string { return "session" }
+		s := NewSticky(base, time.Hour, extractor)
+
+		done := make(chan bool)
+		for i := range 10 {
+			go func(id int) {
+				for range 100 {
+					req := httptest.NewRequest("GET", "/", nil)
+					s.Pick(req, nil)
+				}
+				done <- true
+			}(i)
+		}
+		for range 10 {
+			<-done
+		}
+	})
+}
+
 // TestNewAdaptive covers adaptive selector creation
 func TestNewAdaptive(t *testing.T) {
 	t.Run("default learning rate", func(t *testing.T) {
@@ -155,83 +232,6 @@ func TestPickAdaptiveWithHash(t *testing.T) {
 			if b := aExp.Pick(nil, keyFunc); b != first {
 				t.Error("exploration should preserve base strategy consistency")
 			}
-		}
-	})
-}
-
-// TestAdaptiveUpdate covers backend list updates
-func TestAdaptiveUpdate(t *testing.T) {
-	b1 := newMockBackend(1, true, 1)
-	base := NewSelector([]Backend{b1}, StrategyRoundRobin)
-	a := NewAdaptive(base, 0.0)
-
-	b2 := newMockBackend(2, true, 1)
-	b3 := newMockBackend(3, true, 1)
-	a.Update([]Backend{b2, b3})
-
-	backends := a.Backends()
-	if len(backends) != 2 {
-		t.Errorf("expected 2 backends after update, got %d", len(backends))
-	}
-}
-
-// TestAdaptiveStop covers graceful shutdown
-func TestAdaptiveStop(t *testing.T) {
-	b1 := newMockBackend(1, true, 1)
-	base := NewSelector([]Backend{b1}, StrategyRoundRobin)
-	a := NewAdaptive(base, 0.1)
-
-	// Should not panic
-	a.Stop()
-	a.Stop() // Idempotent
-}
-
-// TestConcurrencyAdvanced tests thread safety of advanced selectors
-func TestConcurrencyAdvanced(t *testing.T) {
-	t.Run("adaptive concurrent", func(t *testing.T) {
-		b1 := newMockBackend(1, true, 1)
-		b2 := newMockBackend(2, true, 1)
-		base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
-		a := NewAdaptive(base, 0.5)
-
-		// Pre-seed metrics for exploitation path
-		b1.SetResponseTime(1000)
-		b2.SetResponseTime(2000)
-
-		done := make(chan bool)
-		for range 10 {
-			go func() {
-				for range 100 {
-					a.Pick(nil, nil)
-				}
-				done <- true
-			}()
-		}
-		for range 10 {
-			<-done
-		}
-	})
-
-	t.Run("sticky concurrent", func(t *testing.T) {
-		b1 := newMockBackend(1, true, 1)
-		b2 := newMockBackend(2, true, 1)
-		base := NewSelector([]Backend{b1, b2}, StrategyRoundRobin)
-
-		extractor := func(r *http.Request) string { return "session" }
-		s := NewSticky(base, time.Hour, extractor)
-
-		done := make(chan bool)
-		for i := range 10 {
-			go func(id int) {
-				for range 100 {
-					req := httptest.NewRequest("GET", "/", nil)
-					s.Pick(req, nil)
-				}
-				done <- true
-			}(i)
-		}
-		for range 10 {
-			<-done
 		}
 	})
 }

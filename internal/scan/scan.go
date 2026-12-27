@@ -15,15 +15,15 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
-type Severity string
-
 const (
+	Critical Severity = "critical"
+	High     Severity = "high"
 	Info     Severity = "info"
 	Low      Severity = "low"
 	Medium   Severity = "medium"
-	High     Severity = "high"
-	Critical Severity = "critical"
 )
+
+type Severity string
 
 type Finding struct {
 	Severity    Severity `json:"severity"`
@@ -51,25 +51,6 @@ type Report struct {
 	Findings    []Finding `json:"findings"`
 }
 
-func Run(g *alaye.Global, hosts map[string]*alaye.Host, paths Paths) Report {
-	r := Report{GeneratedAt: time.Now().UTC(), Paths: paths}
-	if g == nil {
-		r.add(High, "config.missing", "No global configuration was loaded", "", "run `agbero config validate`")
-		return r
-	}
-	if err := g.Validate(); err != nil {
-		r.add(High, "config.invalid", "Global configuration does not validate", err.Error(), "fix the reported configuration error")
-	}
-	r.checkAdmin(g)
-	r.checkSecurity(g)
-	r.checkStorage(g, paths)
-	r.checkHosts(g, hosts)
-	sort.SliceStable(r.Findings, func(i, j int) bool {
-		return rank(r.Findings[i].Severity) > rank(r.Findings[j].Severity)
-	})
-	return r
-}
-
 func (r *Report) add(s Severity, code, message, evidence, fix string) {
 	r.Findings = append(r.Findings, Finding{Severity: s, Code: code, Message: message, Evidence: evidence, Remediation: fix})
 }
@@ -91,6 +72,51 @@ func (r *Report) checkAdmin(g *alaye.Global) {
 	}
 	if g.Admin.Pprof.Enabled.Active() {
 		r.add(Medium, "admin.pprof", "pprof is enabled", g.Admin.Pprof.Bind, "disable pprof on production systems")
+	}
+}
+
+func (r *Report) checkHosts(g *alaye.Global, hosts map[string]*alaye.Host) {
+	if len(hosts) == 0 {
+		r.add(Medium, "hosts.empty", "No hosts are configured", "", "add a host with `agbero host add`")
+		return
+	}
+	seen := map[string]string{}
+	for canonical, h := range hosts {
+		if h == nil {
+			continue
+		}
+		if err := h.Validate(); err != nil {
+			r.add(High, "host.invalid", "Host configuration does not validate", canonical+": "+err.Error(), "fix the host configuration")
+		}
+		names := append([]string{canonical}, h.Domains...)
+		for _, name := range names {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" {
+				continue
+			}
+			if prev, ok := seen[key]; ok && prev != canonical {
+				r.add(Medium, "hosts.duplicate_domain", "Domain is claimed by more than one host", key+" ("+prev+" and "+canonical+")", "remove the duplicate domain/alias")
+			}
+			seen[key] = canonical
+		}
+		if h.TLS.Mode == def.ModeLocalNone {
+			r.add(Medium, "host.tls.disabled", "Host has TLS disabled", canonical, "enable TLS for public hosts")
+		}
+		for _, route := range h.Routes {
+			if route.Web.Enabled.Active() && route.Web.Root.String() == "." {
+				r.add(High, "host.web_root.dot", "A web route serves the working directory", canonical+" "+route.Path, "set web.root to a dedicated directory")
+			}
+			if route.Web.Enabled.Active() && route.Web.Listing.Active() {
+				r.add(Medium, "host.directory_listing", "Directory listing is enabled", canonical+" "+route.Path, "disable web.listing")
+			}
+			if !g.Security.BlockPrivateBackends {
+				for _, srv := range route.Backends.Servers {
+					if isPrivateAddress(srv.Address.String()) {
+						r.add(Medium, "host.private_backend", "Route points at a private/loopback backend", canonical+" "+route.Path+" -> "+srv.Address.String(), "enable block_private_backends or add explicit egress controls")
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -160,72 +186,30 @@ func (r *Report) checkStorage(g *alaye.Global, p Paths) {
 	}
 }
 
-func (r *Report) checkHosts(g *alaye.Global, hosts map[string]*alaye.Host) {
-	if len(hosts) == 0 {
-		r.add(Medium, "hosts.empty", "No hosts are configured", "", "add a host with `agbero host add`")
-		return
+func LogPath(g *alaye.Global, dataDir string) string {
+	if g != nil && strings.TrimSpace(g.Logging.File.Path) != "" {
+		return g.Logging.File.Path
 	}
-	seen := map[string]string{}
-	for canonical, h := range hosts {
-		if h == nil {
-			continue
-		}
-		if err := h.Validate(); err != nil {
-			r.add(High, "host.invalid", "Host configuration does not validate", canonical+": "+err.Error(), "fix the host configuration")
-		}
-		names := append([]string{canonical}, h.Domains...)
-		for _, name := range names {
-			key := strings.ToLower(strings.TrimSpace(name))
-			if key == "" {
-				continue
-			}
-			if prev, ok := seen[key]; ok && prev != canonical {
-				r.add(Medium, "hosts.duplicate_domain", "Domain is claimed by more than one host", key+" ("+prev+" and "+canonical+")", "remove the duplicate domain/alias")
-			}
-			seen[key] = canonical
-		}
-		if h.TLS.Mode == def.ModeLocalNone {
-			r.add(Medium, "host.tls.disabled", "Host has TLS disabled", canonical, "enable TLS for public hosts")
-		}
-		for _, route := range h.Routes {
-			if route.Web.Enabled.Active() && route.Web.Root.String() == "." {
-				r.add(High, "host.web_root.dot", "A web route serves the working directory", canonical+" "+route.Path, "set web.root to a dedicated directory")
-			}
-			if route.Web.Enabled.Active() && route.Web.Listing.Active() {
-				r.add(Medium, "host.directory_listing", "Directory listing is enabled", canonical+" "+route.Path, "disable web.listing")
-			}
-			if !g.Security.BlockPrivateBackends {
-				for _, srv := range route.Backends.Servers {
-					if isPrivateAddress(srv.Address.String()) {
-						r.add(Medium, "host.private_backend", "Route points at a private/loopback backend", canonical+" "+route.Path+" -> "+srv.Address.String(), "enable block_private_backends or add explicit egress controls")
-					}
-				}
-			}
-		}
-	}
+	return filepath.Join(dataDir, "logs.d")
 }
 
-func rank(s Severity) int {
-	switch s {
-	case Critical:
-		return 5
-	case High:
-		return 4
-	case Medium:
-		return 3
-	case Low:
-		return 2
-	default:
-		return 1
+func Run(g *alaye.Global, hosts map[string]*alaye.Host, paths Paths) Report {
+	r := Report{GeneratedAt: time.Now().UTC(), Paths: paths}
+	if g == nil {
+		r.add(High, "config.missing", "No global configuration was loaded", "", "run `agbero config validate`")
+		return r
 	}
-}
-
-func isLoopback(s string) bool {
-	if strings.EqualFold(s, "localhost") {
-		return true
+	if err := g.Validate(); err != nil {
+		r.add(High, "config.invalid", "Global configuration does not validate", err.Error(), "fix the reported configuration error")
 	}
-	ip := net.ParseIP(s)
-	return ip != nil && ip.IsLoopback()
+	r.checkAdmin(g)
+	r.checkSecurity(g)
+	r.checkStorage(g, paths)
+	r.checkHosts(g, hosts)
+	sort.SliceStable(r.Findings, func(i, j int) bool {
+		return rank(r.Findings[i].Severity) > rank(r.Findings[j].Severity)
+	})
+	return r
 }
 
 func broadCIDR(ips []string) bool {
@@ -242,6 +226,14 @@ func broadCIDR(ips []string) bool {
 		}
 	}
 	return false
+}
+
+func isLoopback(s string) bool {
+	if strings.EqualFold(s, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isPrivateAddress(raw string) bool {
@@ -265,9 +257,17 @@ func isPrivateAddress(raw string) bool {
 	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
 }
 
-func LogPath(g *alaye.Global, dataDir string) string {
-	if g != nil && strings.TrimSpace(g.Logging.File.Path) != "" {
-		return g.Logging.File.Path
+func rank(s Severity) int {
+	switch s {
+	case Critical:
+		return 5
+	case High:
+		return 4
+	case Medium:
+		return 3
+	case Low:
+		return 2
+	default:
+		return 1
 	}
-	return filepath.Join(dataDir, "logs.d")
 }

@@ -16,14 +16,14 @@ type lateWriter struct {
 	header http.Header
 }
 
-func (w *lateWriter) WriteHeader(int) { w.Header().Set("X-Outer", "added") }
-
 func (w *lateWriter) Write(b []byte) (int, error) {
 	if w.header == nil {
 		w.header = w.Header().Clone()
 	}
 	return len(b), nil
 }
+
+func (w *lateWriter) WriteHeader(int) { w.Header().Set("X-Outer", "added") }
 
 func TestMiddleware_KeepsHeadersAddedOutside(t *testing.T) {
 	e := newEngine(t, &alaye.WAF{Status: expect.Active})

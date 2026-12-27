@@ -6,6 +6,95 @@ import (
 	"testing"
 )
 
+// Compute — determinism and format
+
+func TestCompute_Deterministic(t *testing.T) {
+	hello := &tls.ClientHelloInfo{
+		CipherSuites:      []uint16{0xc02b, 0xc02c},
+		SupportedVersions: []uint16{tls.VersionTLS13},
+		SupportedCurves:   []tls.CurveID{tls.X25519},
+		SupportedPoints:   []uint8{0},
+		ServerName:        "example.com",
+	}
+	a := Compute(hello)
+	b := Compute(hello)
+	if a != b {
+		t.Errorf("Compute not deterministic: %q != %q", a, b)
+	}
+}
+
+func TestCompute_DifferentHellosDiffer(t *testing.T) {
+	hello1 := &tls.ClientHelloInfo{
+		CipherSuites:      []uint16{0xc02b},
+		SupportedVersions: []uint16{tls.VersionTLS13},
+		ServerName:        "a.com",
+	}
+	hello2 := &tls.ClientHelloInfo{
+		CipherSuites:      []uint16{0xc02c},
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		ServerName:        "b.com",
+	}
+	fp1 := Compute(hello1)
+	fp2 := Compute(hello2)
+	if fp1 == fp2 {
+		t.Error("different ClientHellos produced the same JA3 fingerprint")
+	}
+}
+
+func TestCompute_IsMD5Hex(t *testing.T) {
+	hello := &tls.ClientHelloInfo{
+		CipherSuites:      []uint16{0xc02b},
+		SupportedVersions: []uint16{tls.VersionTLS13},
+		ServerName:        "test.com",
+	}
+	fp := Compute(hello)
+	if len(fp) != 32 {
+		t.Errorf("Compute: expected 32-char MD5 hex, got len=%d %q", len(fp), fp)
+	}
+	for _, c := range fp {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			t.Errorf("Compute: non-hex character %q in %q", c, fp)
+			break
+		}
+	}
+}
+
+func TestCompute_NilHello(t *testing.T) {
+	got := Compute(nil)
+	if got != "" {
+		t.Errorf("Compute(nil) = %q, want \"\"", got)
+	}
+}
+
+// containsVersion
+
+func TestContainsVersion(t *testing.T) {
+	versions := []uint16{tls.VersionTLS12, tls.VersionTLS13}
+	if !containsVersion(versions, tls.VersionTLS13) {
+		t.Error("containsVersion: should find TLS 1.3")
+	}
+	if containsVersion(versions, 0x0301) {
+		t.Error("containsVersion: should not find TLS 1.0")
+	}
+	if containsVersion(nil, tls.VersionTLS13) {
+		t.Error("containsVersion: nil slice should return false")
+	}
+}
+
+func TestFilterAndJoin16_AllGREASE(t *testing.T) {
+	got := filterAndJoin16([]uint16{0x0a0a, 0x1a1a, 0xfafa})
+	if got != "" {
+		t.Errorf("filterAndJoin16 all-GREASE = %q, want \"\"", got)
+	}
+}
+
+func TestFilterAndJoin16_Empty(t *testing.T) {
+	got := filterAndJoin16(nil)
+	if got != "" {
+		t.Errorf("filterAndJoin16(nil) = %q, want \"\"", got)
+	}
+}
+
 // filterAndJoin16 / joinUint8s
 
 func TestFilterAndJoin16_FiltersGREASE(t *testing.T) {
@@ -27,17 +116,12 @@ func TestFilterAndJoin16_FiltersGREASE(t *testing.T) {
 	}
 }
 
-func TestFilterAndJoin16_Empty(t *testing.T) {
-	got := filterAndJoin16(nil)
-	if got != "" {
-		t.Errorf("filterAndJoin16(nil) = %q, want \"\"", got)
-	}
-}
-
-func TestFilterAndJoin16_AllGREASE(t *testing.T) {
-	got := filterAndJoin16([]uint16{0x0a0a, 0x1a1a, 0xfafa})
-	if got != "" {
-		t.Errorf("filterAndJoin16 all-GREASE = %q, want \"\"", got)
+func TestFilterAndJoin16_MultipleValues(t *testing.T) {
+	got := filterAndJoin16([]uint16{0x002f, 0x0035, 0xc02b})
+	// Must be dash-separated
+	parts := strings.Split(got, "-")
+	if len(parts) != 3 {
+		t.Errorf("filterAndJoin16: expected 3 parts, got %d in %q", len(parts), got)
 	}
 }
 
@@ -48,13 +132,28 @@ func TestFilterAndJoin16_SingleValue(t *testing.T) {
 	}
 }
 
-func TestFilterAndJoin16_MultipleValues(t *testing.T) {
-	got := filterAndJoin16([]uint16{0x002f, 0x0035, 0xc02b})
-	// Must be dash-separated
-	parts := strings.Split(got, "-")
-	if len(parts) != 3 {
-		t.Errorf("filterAndJoin16: expected 3 parts, got %d in %q", len(parts), got)
+// GREASE table completeness
+
+func TestGreaseTable_AllValues(t *testing.T) {
+	// RFC 8701 defines 16 GREASE values: 0x?a?a for ? in 0..f
+	expected := []uint16{
+		0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a,
+		0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+		0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
+		0xcaca, 0xdada, 0xeaea, 0xfafa,
 	}
+	for _, v := range expected {
+		if !greaseTable[v] {
+			t.Errorf("GREASE value %04x missing from greaseTable", v)
+		}
+	}
+	if len(greaseTable) != 16 {
+		t.Errorf("greaseTable has %d entries, want 16", len(greaseTable))
+	}
+}
+
+func TestInjectHello_NilSafe(t *testing.T) {
+	InjectHello(nil) // must not panic
 }
 
 func TestJoinUint8s(t *testing.T) {
@@ -68,22 +167,6 @@ func TestJoinUint8s_Empty(t *testing.T) {
 	got := joinUint8s(nil)
 	if got != "" {
 		t.Errorf("joinUint8s(nil) = %q, want \"\"", got)
-	}
-}
-
-// Raw / Compute — nil safety
-
-func TestRaw_NilHello(t *testing.T) {
-	got := Raw(nil)
-	if got != "" {
-		t.Errorf("Raw(nil) = %q, want \"\"", got)
-	}
-}
-
-func TestCompute_NilHello(t *testing.T) {
-	got := Compute(nil)
-	if got != "" {
-		t.Errorf("Compute(nil) = %q, want \"\"", got)
 	}
 }
 
@@ -135,56 +218,23 @@ func TestRaw_GREASEFilteredInCiphers(t *testing.T) {
 	}
 }
 
-// Compute — determinism and format
+// Raw / Compute — nil safety
 
-func TestCompute_Deterministic(t *testing.T) {
-	hello := &tls.ClientHelloInfo{
-		CipherSuites:      []uint16{0xc02b, 0xc02c},
-		SupportedVersions: []uint16{tls.VersionTLS13},
-		SupportedCurves:   []tls.CurveID{tls.X25519},
-		SupportedPoints:   []uint8{0},
-		ServerName:        "example.com",
-	}
-	a := Compute(hello)
-	b := Compute(hello)
-	if a != b {
-		t.Errorf("Compute not deterministic: %q != %q", a, b)
+func TestRaw_NilHello(t *testing.T) {
+	got := Raw(nil)
+	if got != "" {
+		t.Errorf("Raw(nil) = %q, want \"\"", got)
 	}
 }
 
-func TestCompute_IsMD5Hex(t *testing.T) {
-	hello := &tls.ClientHelloInfo{
-		CipherSuites:      []uint16{0xc02b},
-		SupportedVersions: []uint16{tls.VersionTLS13},
-		ServerName:        "test.com",
-	}
-	fp := Compute(hello)
-	if len(fp) != 32 {
-		t.Errorf("Compute: expected 32-char MD5 hex, got len=%d %q", len(fp), fp)
-	}
-	for _, c := range fp {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			t.Errorf("Compute: non-hex character %q in %q", c, fp)
-			break
-		}
-	}
+func TestStore_Evict_Idempotent(t *testing.T) {
+	Evict("nonexistent:1") // must not panic
 }
 
-func TestCompute_DifferentHellosDiffer(t *testing.T) {
-	hello1 := &tls.ClientHelloInfo{
-		CipherSuites:      []uint16{0xc02b},
-		SupportedVersions: []uint16{tls.VersionTLS13},
-		ServerName:        "a.com",
-	}
-	hello2 := &tls.ClientHelloInfo{
-		CipherSuites:      []uint16{0xc02c},
-		SupportedVersions: []uint16{tls.VersionTLS12},
-		ServerName:        "b.com",
-	}
-	fp1 := Compute(hello1)
-	fp2 := Compute(hello2)
-	if fp1 == fp2 {
-		t.Error("different ClientHellos produced the same JA3 fingerprint")
+func TestStore_GetMiss(t *testing.T) {
+	_, ok := Get("not.a.real.addr:1")
+	if ok {
+		t.Error("Get: expected ok=false for unknown address")
 	}
 }
 
@@ -217,17 +267,6 @@ func TestStore_SetAndGet(t *testing.T) {
 	}
 }
 
-func TestStore_GetMiss(t *testing.T) {
-	_, ok := Get("not.a.real.addr:1")
-	if ok {
-		t.Error("Get: expected ok=false for unknown address")
-	}
-}
-
-func TestStore_Evict_Idempotent(t *testing.T) {
-	Evict("nonexistent:1") // must not panic
-}
-
 func TestStore_Sweep(t *testing.T) {
 	// Directly insert a stale entry
 	store.mu.Lock()
@@ -240,44 +279,5 @@ func TestStore_Sweep(t *testing.T) {
 	_, ok := Get("stale:1")
 	if ok {
 		t.Error("sweep: stale entry should have been removed")
-	}
-}
-
-func TestInjectHello_NilSafe(t *testing.T) {
-	InjectHello(nil) // must not panic
-}
-
-// GREASE table completeness
-
-func TestGreaseTable_AllValues(t *testing.T) {
-	// RFC 8701 defines 16 GREASE values: 0x?a?a for ? in 0..f
-	expected := []uint16{
-		0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a,
-		0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
-		0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
-		0xcaca, 0xdada, 0xeaea, 0xfafa,
-	}
-	for _, v := range expected {
-		if !greaseTable[v] {
-			t.Errorf("GREASE value %04x missing from greaseTable", v)
-		}
-	}
-	if len(greaseTable) != 16 {
-		t.Errorf("greaseTable has %d entries, want 16", len(greaseTable))
-	}
-}
-
-// containsVersion
-
-func TestContainsVersion(t *testing.T) {
-	versions := []uint16{tls.VersionTLS12, tls.VersionTLS13}
-	if !containsVersion(versions, tls.VersionTLS13) {
-		t.Error("containsVersion: should find TLS 1.3")
-	}
-	if containsVersion(versions, 0x0301) {
-		t.Error("containsVersion: should not find TLS 1.0")
-	}
-	if containsVersion(nil, tls.VersionTLS13) {
-		t.Error("containsVersion: nil slice should return false")
 	}
 }

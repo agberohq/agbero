@@ -7,10 +7,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/oshodi"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 const bucketName = "revoked"
@@ -69,6 +70,22 @@ func New(dataDir expect.Folder, logger *ll.Logger) (*Store, error) {
 	return s, nil
 }
 
+// Close flushes Oshodi and stops the prune loop.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		close(s.quit)
+		<-s.done
+		_ = s.db.Close()
+	})
+	return nil
+}
+
+// DB returns the shared coordinator database. The caller must not close it.
+func (s *Store) DB() *oshodi.DB { return s.db }
+
 // IsRevoked returns true if the JTI is on the revocation list and has not yet expired.
 func (s *Store) IsRevoked(jti string) bool {
 	if jti == "" {
@@ -114,33 +131,6 @@ func (s *Store) Revoke(jti, service string, expiresAt time.Time) error {
 	return nil
 }
 
-func (s *Store) load() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.loadLocked()
-}
-
-func (s *Store) loadLocked() error {
-	now := time.Now()
-	loaded := make(map[string]entry)
-	err := s.bucket.Scan(func(k, v []byte) bool {
-		var e entry
-		if err := json.Unmarshal(v, &e); err != nil {
-			return true
-		}
-		if now.Before(e.ExpiresAt) {
-			loaded[string(k)] = e
-		}
-		return true
-	})
-	if err != nil {
-		return err
-	}
-	s.entries = loaded
-	s.logger.Fields("count", len(s.entries)).Info("revoke: loaded revocation list")
-	return nil
-}
-
 // importLegacyJSON imports the old revoked.json once, for upgrades only.
 func (s *Store) importLegacyJSON(dataDir expect.Folder) {
 	if len(s.entries) != 0 {
@@ -168,35 +158,31 @@ func (s *Store) importLegacyJSON(dataDir expect.Folder) {
 	s.logger.Fields("count", len(s.entries)).Info("revoke: imported legacy revoked.json")
 }
 
-// DB returns the shared coordinator database. The caller must not close it.
-func (s *Store) DB() *oshodi.DB { return s.db }
-
-// Close flushes Oshodi and stops the prune loop.
-func (s *Store) Close() error {
-	if s == nil {
-		return nil
-	}
-	s.closeOnce.Do(func() {
-		close(s.quit)
-		<-s.done
-		_ = s.db.Close()
-	})
-	return nil
+func (s *Store) load() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked()
 }
 
-func (s *Store) pruneLoop() {
-	defer close(s.done)
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			s.prune()
-		case <-s.quit:
-			s.prune()
-			return
+func (s *Store) loadLocked() error {
+	now := time.Now()
+	loaded := make(map[string]entry)
+	err := s.bucket.Scan(func(k, v []byte) bool {
+		var e entry
+		if err := json.Unmarshal(v, &e); err != nil {
+			return true
 		}
+		if now.Before(e.ExpiresAt) {
+			loaded[string(k)] = e
+		}
+		return true
+	})
+	if err != nil {
+		return err
 	}
+	s.entries = loaded
+	s.logger.Fields("count", len(s.entries)).Info("revoke: loaded revocation list")
+	return nil
 }
 
 func (s *Store) prune() {
@@ -218,4 +204,19 @@ func (s *Store) prune() {
 	}
 	_ = s.db.Flush()
 	s.logger.Fields("pruned", len(expired)).Info("revoke: pruned expired entries")
+}
+
+func (s *Store) pruneLoop() {
+	defer close(s.done)
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.prune()
+		case <-s.quit:
+			s.prune()
+			return
+		}
+	}
 }

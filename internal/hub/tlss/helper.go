@@ -4,9 +4,10 @@ import (
 	"os"
 	"os/user"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/ll"
 )
 
 func BootstrapEnv(logger *ll.Logger) error {

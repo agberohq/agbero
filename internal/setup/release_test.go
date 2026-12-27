@@ -15,6 +15,20 @@ func readRepoFile(t *testing.T, rel string) string {
 	return string(data)
 }
 
+func TestMakefileHasNoLocalPublishPath(t *testing.T) {
+	makefile := readRepoFile(t, "../../Makefile")
+
+	if strings.Contains(strings.ToLower(makefile), "goreleaser") {
+		t.Error("Makefile still references GoReleaser")
+	}
+	if !strings.Contains(makefile, "release: tag") {
+		t.Error("Makefile release target is not tag-only")
+	}
+	if !strings.Contains(makefile, `git push $(REMOTE) "v$(RELEASE_VERSION)"`) {
+		t.Error("Makefile does not push v-prefixed tags")
+	}
+}
+
 func TestReleaseWorkflowKeepsTrustInvariants(t *testing.T) {
 	workflow := readRepoFile(t, "../../.github/workflows/release.yaml")
 
@@ -35,19 +49,5 @@ func TestReleaseWorkflowKeepsTrustInvariants(t *testing.T) {
 
 	if strings.Contains(workflow, "prerelease: true") {
 		t.Error("release workflow still marks every release as prerelease")
-	}
-}
-
-func TestMakefileHasNoLocalPublishPath(t *testing.T) {
-	makefile := readRepoFile(t, "../../Makefile")
-
-	if strings.Contains(strings.ToLower(makefile), "goreleaser") {
-		t.Error("Makefile still references GoReleaser")
-	}
-	if !strings.Contains(makefile, "release: tag") {
-		t.Error("Makefile release target is not tag-only")
-	}
-	if !strings.Contains(makefile, `git push $(REMOTE) "v$(RELEASE_VERSION)"`) {
-		t.Error("Makefile does not push v-prefixed tags")
 	}
 }

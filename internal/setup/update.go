@@ -16,13 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
+	"github.com/minio/selfupdate"
+	"github.com/yeka/zip"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 	"github.com/agberohq/agbero/internal/pkg/version"
-	"github.com/klauspost/compress/gzip"
-	"github.com/minio/selfupdate"
-	"github.com/yeka/zip"
 )
 
 // Update fetches the latest release from GitHub, verifies the SHA-256 checksum
@@ -135,31 +136,6 @@ func (s *System) Update(force, autoYes bool) error {
 	return nil
 }
 
-// fetchLatestRelease queries the GitHub Releases API for the most recent release.
-func (s *System) fetchLatestRelease() (*githubRelease, error) {
-	apiURL := def.GitHubReleaseAPIURL
-	if s.cfg.githubAPIURL != "" {
-		apiURL = s.cfg.githubAPIURL
-	}
-	client := &http.Client{Timeout: def.UpdateFetchTimeout}
-	if s.cfg.httpClient != nil {
-		client = s.cfg.httpClient
-	}
-	resp, err := client.Get(apiURL)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
-	}
-	var release githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("failed to decode release: %w", err)
-	}
-	return &release, nil
-}
-
 // buildAssetName returns the expected binary asset filename for the current platform.
 func (s *System) buildAssetName(_ string) string {
 	if runtime.GOOS == def.Windows {
@@ -171,16 +147,6 @@ func (s *System) buildAssetName(_ string) string {
 // buildChecksumName returns the checksums filename produced by the release workflow.
 func (s *System) buildChecksumName(_ string) string {
 	return "checksums.txt"
-}
-
-// findAsset searches assets for one whose Name matches target (case-insensitive).
-func (s *System) findAsset(assets []githubAsset, name string) *githubAsset {
-	for i := range assets {
-		if strings.EqualFold(assets[i].Name, name) {
-			return &assets[i]
-		}
-	}
-	return nil
 }
 
 // downloadArchive downloads rawURL to a temp file without extracting it.
@@ -218,6 +184,22 @@ func (s *System) downloadArchive(rawURL, assetName string, timeout time.Duration
 		return "", err
 	}
 	return tmp.Name(), nil
+}
+
+func (s *System) downloadBytes(rawURL string, timeout time.Duration) ([]byte, error) {
+	client := &http.Client{Timeout: timeout}
+	if s.cfg.httpClient != nil {
+		client = s.cfg.httpClient
+	}
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
 }
 
 func (s *System) extractBinary(archivePath, assetName string) (*os.File, error) {
@@ -269,20 +251,39 @@ func (s *System) extractBinary(archivePath, assetName string) (*os.File, error) 
 	return tmp, nil
 }
 
-func (s *System) downloadBytes(rawURL string, timeout time.Duration) ([]byte, error) {
-	client := &http.Client{Timeout: timeout}
+// fetchLatestRelease queries the GitHub Releases API for the most recent release.
+func (s *System) fetchLatestRelease() (*githubRelease, error) {
+	apiURL := def.GitHubReleaseAPIURL
+	if s.cfg.githubAPIURL != "" {
+		apiURL = s.cfg.githubAPIURL
+	}
+	client := &http.Client{Timeout: def.UpdateFetchTimeout}
 	if s.cfg.httpClient != nil {
 		client = s.cfg.httpClient
 	}
-	resp, err := client.Get(rawURL)
+	resp, err := client.Get(apiURL)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	var release githubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+		return nil, fmt.Errorf("failed to decode release: %w", err)
+	}
+	return &release, nil
+}
+
+// findAsset searches assets for one whose Name matches target (case-insensitive).
+func (s *System) findAsset(assets []githubAsset, name string) *githubAsset {
+	for i := range assets {
+		if strings.EqualFold(assets[i].Name, name) {
+			return &assets[i]
+		}
+	}
+	return nil
 }
 
 func extractBinaryFromTarGz(r io.Reader, dst *os.File) error {
@@ -343,16 +344,17 @@ func extractBinaryFromZip(archivePath string, dst *os.File) error {
 	return fmt.Errorf("binary %q not found in zip archive", binaryName)
 }
 
-// rejectInsecureURL returns an error when rawURL does not use HTTPS.
-func rejectInsecureURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("invalid URL %q: %w", rawURL, err)
+		return "", err
 	}
-	if !strings.EqualFold(u.Scheme, def.Https) {
-		return fmt.Errorf("refusing insecure URL %q — only HTTPS is accepted for updates", rawURL)
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
 	}
-	return nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // parseChecksumFile finds the SHA-256 hash for assetName in a GoReleaser
@@ -374,15 +376,14 @@ func parseChecksumFile(data []byte, assetName string) (string, error) {
 	return "", fmt.Errorf("no checksum found for %q in checksums file", assetName)
 }
 
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+// rejectInsecureURL returns an error when rawURL does not use HTTPS.
+func rejectInsecureURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", err
+		return fmt.Errorf("invalid URL %q: %w", rawURL, err)
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	if !strings.EqualFold(u.Scheme, def.Https) {
+		return fmt.Errorf("refusing insecure URL %q — only HTTPS is accepted for updates", rawURL)
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return nil
 }

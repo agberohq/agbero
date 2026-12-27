@@ -8,39 +8,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agberohq/keeper"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/secrets"
-	"github.com/agberohq/keeper"
-	"github.com/olekukonko/ll"
 )
 
 const testKeeperPassphrase = "service-preflight-test-passphrase-32!!"
-
-func writePreflightConfig(t *testing.T, dir string) string {
-	t.Helper()
-	configPath := filepath.Join(dir, "agbero.hcl")
-	config := `version = 1
-
-storage {
-  hosts_dir = "` + filepath.ToSlash(filepath.Join(dir, "hosts.d")) + `"
-  certs_dir = "` + filepath.ToSlash(filepath.Join(dir, "certs.d")) + `"
-  data_dir  = "` + filepath.ToSlash(filepath.Join(dir, "data.d")) + `"
-  work_dir  = "` + filepath.ToSlash(filepath.Join(dir, "work.d")) + `"
-}
-
-security {
-  keeper {
-    enabled    = "on"
-    passphrase = "` + testKeeperPassphrase + `"
-  }
-}
-`
-	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return configPath
-}
 
 func createPreflightKeeper(t *testing.T, dir string, withInternal, withJWT bool) {
 	t.Helper()
@@ -76,39 +52,29 @@ func createPreflightKeeper(t *testing.T, dir string, withInternal, withJWT bool)
 	}
 }
 
-func TestServicePreflightAcceptsCanonicalKeeperKeys(t *testing.T) {
-	dir := t.TempDir()
-	configPath := writePreflightConfig(t, dir)
-	createPreflightKeeper(t, dir, true, true)
+func writePreflightConfig(t *testing.T, dir string) string {
+	t.Helper()
+	configPath := filepath.Join(dir, "agbero.hcl")
+	config := `version = 1
 
-	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
-	if err := svc.preflightCheck(configPath); err != nil {
-		t.Fatalf("preflightCheck: %v", err)
-	}
+storage {
+  hosts_dir = "` + filepath.ToSlash(filepath.Join(dir, "hosts.d")) + `"
+  certs_dir = "` + filepath.ToSlash(filepath.Join(dir, "certs.d")) + `"
+  data_dir  = "` + filepath.ToSlash(filepath.Join(dir, "data.d")) + `"
+  work_dir  = "` + filepath.ToSlash(filepath.Join(dir, "work.d")) + `"
 }
 
-func TestServicePreflightReportsMissingInternalKey(t *testing.T) {
-	dir := t.TempDir()
-	configPath := writePreflightConfig(t, dir)
-	createPreflightKeeper(t, dir, false, true)
-
-	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
-	err := svc.preflightCheck(configPath)
-	if err == nil || !strings.Contains(err.Error(), "vault:key/internal") {
-		t.Fatalf("error = %v, want missing internal key", err)
-	}
+security {
+  keeper {
+    enabled    = "on"
+    passphrase = "` + testKeeperPassphrase + `"
+  }
 }
-
-func TestServicePreflightReportsMissingJWT(t *testing.T) {
-	dir := t.TempDir()
-	configPath := writePreflightConfig(t, dir)
-	createPreflightKeeper(t, dir, true, false)
-
-	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
-	err := svc.preflightCheck(configPath)
-	if err == nil || !strings.Contains(err.Error(), "vault:admin/jwt") {
-		t.Fatalf("error = %v, want missing admin JWT", err)
+`
+	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
+		t.Fatal(err)
 	}
+	return configPath
 }
 
 func writePreflightConfigWithPassphraseFile(t *testing.T, dir string, mode os.FileMode) string {
@@ -138,32 +104,6 @@ security {
 		t.Fatal(err)
 	}
 	return configPath
-}
-
-func TestServicePreflightAcceptsPassphraseFile(t *testing.T) {
-	dir := t.TempDir()
-	configPath := writePreflightConfigWithPassphraseFile(t, dir, 0600)
-	createPreflightKeeper(t, dir, true, true)
-
-	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
-	if err := svc.preflightCheck(configPath); err != nil {
-		t.Fatalf("preflightCheck: %v", err)
-	}
-}
-
-func TestServicePreflightRejectsInsecurePassphraseFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX file modes")
-	}
-	dir := t.TempDir()
-	configPath := writePreflightConfigWithPassphraseFile(t, dir, 0644)
-	createPreflightKeeper(t, dir, true, true)
-
-	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
-	err := svc.preflightCheck(configPath)
-	if err == nil || !strings.Contains(err.Error(), "accessible by other users") {
-		t.Fatalf("error = %v, want insecure mode rejection", err)
-	}
 }
 
 func TestServicePIDAndStaleRemoval(t *testing.T) {
@@ -199,5 +139,66 @@ func TestServicePIDAndStaleRemoval(t *testing.T) {
 	removeStalePID(configPath)
 	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
 		t.Fatalf("stale pid file was not removed: %v", err)
+	}
+}
+
+func TestServicePreflightAcceptsCanonicalKeeperKeys(t *testing.T) {
+	dir := t.TempDir()
+	configPath := writePreflightConfig(t, dir)
+	createPreflightKeeper(t, dir, true, true)
+
+	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
+	if err := svc.preflightCheck(configPath); err != nil {
+		t.Fatalf("preflightCheck: %v", err)
+	}
+}
+
+func TestServicePreflightAcceptsPassphraseFile(t *testing.T) {
+	dir := t.TempDir()
+	configPath := writePreflightConfigWithPassphraseFile(t, dir, 0600)
+	createPreflightKeeper(t, dir, true, true)
+
+	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
+	if err := svc.preflightCheck(configPath); err != nil {
+		t.Fatalf("preflightCheck: %v", err)
+	}
+}
+
+func TestServicePreflightRejectsInsecurePassphraseFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes")
+	}
+	dir := t.TempDir()
+	configPath := writePreflightConfigWithPassphraseFile(t, dir, 0644)
+	createPreflightKeeper(t, dir, true, true)
+
+	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
+	err := svc.preflightCheck(configPath)
+	if err == nil || !strings.Contains(err.Error(), "accessible by other users") {
+		t.Fatalf("error = %v, want insecure mode rejection", err)
+	}
+}
+
+func TestServicePreflightReportsMissingInternalKey(t *testing.T) {
+	dir := t.TempDir()
+	configPath := writePreflightConfig(t, dir)
+	createPreflightKeeper(t, dir, false, true)
+
+	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
+	err := svc.preflightCheck(configPath)
+	if err == nil || !strings.Contains(err.Error(), "vault:key/internal") {
+		t.Fatalf("error = %v, want missing internal key", err)
+	}
+}
+
+func TestServicePreflightReportsMissingJWT(t *testing.T) {
+	dir := t.TempDir()
+	configPath := writePreflightConfig(t, dir)
+	createPreflightKeeper(t, dir, true, false)
+
+	svc := &Service{p: &Helper{Logger: ll.New("preflight-test").Disable()}}
+	err := svc.preflightCheck(configPath)
+	if err == nil || !strings.Contains(err.Error(), "vault:admin/jwt") {
+		t.Fatalf("error = %v, want missing admin JWT", err)
 	}
 }

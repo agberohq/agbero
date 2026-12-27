@@ -6,6 +6,69 @@ import (
 	"testing"
 )
 
+func TestKey_AcceptEncodingChangesKey(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2.Header.Set("Accept-Encoding", "gzip")
+
+	if Key(r1, nil) == Key(r2, nil) {
+		t.Error("different Accept-Encoding must produce different keys")
+	}
+}
+
+func TestKey_DifferentPathsDifferentKeys(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/a", nil)
+	r2, _ := http.NewRequest("GET", "http://example.com/b", nil)
+
+	if Key(r1, nil) == Key(r2, nil) {
+		t.Error("different paths must produce different keys")
+	}
+}
+
+func TestKey_DifferentQueryDifferentKeys(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/?v=1", nil)
+	r2, _ := http.NewRequest("GET", "http://example.com/?v=2", nil)
+
+	if Key(r1, nil) == Key(r2, nil) {
+		t.Error("different query strings must produce different keys")
+	}
+}
+
+func TestKey_SameRequestProducesSameKey(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/path?q=1", nil)
+	r2, _ := http.NewRequest("GET", "http://example.com/path?q=1", nil)
+
+	if Key(r1, nil) != Key(r2, nil) {
+		t.Error("identical requests must produce identical keys")
+	}
+}
+
+func TestKey_ScopeHeaderIncluded(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r1.Header.Set("X-Tenant", "a")
+
+	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2.Header.Set("X-Tenant", "b")
+
+	scope := []string{"header:X-Tenant"}
+	if Key(r1, scope) == Key(r2, scope) {
+		t.Error("different scoped headers must produce different keys")
+	}
+}
+
+func TestKey_ScopeHeaderNotInScope_SameKey(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r1.Header.Set("X-Not-Scoped", "a")
+
+	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2.Header.Set("X-Not-Scoped", "b")
+
+	// No scope — header ignored in key
+	if Key(r1, nil) != Key(r2, nil) {
+		t.Error("headers outside scope should not affect the cache key")
+	}
+}
+
 func TestKeyGeneration(t *testing.T) {
 	req, _ := http.NewRequest("GET", "https://example.com/test", nil)
 	req.Host = "example.com"
@@ -57,6 +120,35 @@ func TestKeyGeneration(t *testing.T) {
 	}
 }
 
+func TestKeyGenerationWithAuthScope(t *testing.T) {
+	req, _ := http.NewRequest("GET", "https://example.com/test", nil)
+	req.Host = "example.com"
+
+	ctx := context.WithValue(req.Context(), "auth_id", "user123")
+	req = req.WithContext(ctx)
+
+	scope := []string{"auth"}
+	key1 := Key(req, scope)
+
+	req2, _ := http.NewRequest("GET", "https://example.com/test", nil)
+	req2.Host = "example.com"
+	ctx2 := context.WithValue(req2.Context(), "auth_id", "user456")
+	req2 = req2.WithContext(ctx2)
+	key2 := Key(req2, scope)
+
+	if key1 == key2 {
+		t.Error("different auth ID should change key when auth in scope")
+	}
+
+	req3, _ := http.NewRequest("GET", "https://example.com/test", nil)
+	req3.Host = "example.com"
+	key3 := Key(req3, scope)
+
+	if key1 == key3 {
+		t.Error("missing auth ID should change key when auth in scope")
+	}
+}
+
 func TestKeyGenerationWithScope(t *testing.T) {
 	req, _ := http.NewRequest("GET", "https://example.com/test?q=foo&r=bar", nil)
 	req.Host = "example.com"
@@ -93,35 +185,6 @@ func TestKeyGenerationWithScope(t *testing.T) {
 
 	if key1 == key4 {
 		t.Error("scope should affect key generation")
-	}
-}
-
-func TestKeyGenerationWithAuthScope(t *testing.T) {
-	req, _ := http.NewRequest("GET", "https://example.com/test", nil)
-	req.Host = "example.com"
-
-	ctx := context.WithValue(req.Context(), "auth_id", "user123")
-	req = req.WithContext(ctx)
-
-	scope := []string{"auth"}
-	key1 := Key(req, scope)
-
-	req2, _ := http.NewRequest("GET", "https://example.com/test", nil)
-	req2.Host = "example.com"
-	ctx2 := context.WithValue(req2.Context(), "auth_id", "user456")
-	req2 = req2.WithContext(ctx2)
-	key2 := Key(req2, scope)
-
-	if key1 == key2 {
-		t.Error("different auth ID should change key when auth in scope")
-	}
-
-	req3, _ := http.NewRequest("GET", "https://example.com/test", nil)
-	req3.Host = "example.com"
-	key3 := Key(req3, scope)
-
-	if key1 == key3 {
-		t.Error("missing auth ID should change key when auth in scope")
 	}
 }
 
@@ -166,6 +229,36 @@ func TestKeyWithCustomHeaders(t *testing.T) {
 	}
 }
 
+func TestKeyWithCustomHeaders_AbsentCustomHeader_SameKey(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
+
+	// Neither request has CF-IPCountry set — keys must be identical
+	k1 := KeyWithCustomHeaders(r1, nil, []string{"CF-IPCountry"})
+	k2 := KeyWithCustomHeaders(r2, nil, []string{"CF-IPCountry"})
+
+	if k1 != k2 {
+		t.Error("absent custom header should not affect key consistency")
+	}
+}
+
+// KeyWithCustomHeaders — CDN Vary key expansion
+
+func TestKeyWithCustomHeaders_CustomHeaderChangesKey(t *testing.T) {
+	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r1.Header.Set("CF-IPCountry", "NG")
+
+	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
+	r2.Header.Set("CF-IPCountry", "US")
+
+	k1 := KeyWithCustomHeaders(r1, nil, []string{"CF-IPCountry"})
+	k2 := KeyWithCustomHeaders(r2, nil, []string{"CF-IPCountry"})
+
+	if k1 == k2 {
+		t.Error("different CF-IPCountry should produce different custom-header keys")
+	}
+}
+
 func TestKeyWithCustomHeadersAndScope(t *testing.T) {
 	req, _ := http.NewRequest("GET", "https://example.com/test?q=foo", nil)
 	req.Host = "example.com"
@@ -205,98 +298,5 @@ func TestKeyWithCustomHeadersAndScope(t *testing.T) {
 
 	if key1 == key4 {
 		t.Error("different scoped header should change key")
-	}
-}
-
-func TestKey_SameRequestProducesSameKey(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/path?q=1", nil)
-	r2, _ := http.NewRequest("GET", "http://example.com/path?q=1", nil)
-
-	if Key(r1, nil) != Key(r2, nil) {
-		t.Error("identical requests must produce identical keys")
-	}
-}
-
-func TestKey_DifferentPathsDifferentKeys(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/a", nil)
-	r2, _ := http.NewRequest("GET", "http://example.com/b", nil)
-
-	if Key(r1, nil) == Key(r2, nil) {
-		t.Error("different paths must produce different keys")
-	}
-}
-
-func TestKey_DifferentQueryDifferentKeys(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/?v=1", nil)
-	r2, _ := http.NewRequest("GET", "http://example.com/?v=2", nil)
-
-	if Key(r1, nil) == Key(r2, nil) {
-		t.Error("different query strings must produce different keys")
-	}
-}
-
-func TestKey_AcceptEncodingChangesKey(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2.Header.Set("Accept-Encoding", "gzip")
-
-	if Key(r1, nil) == Key(r2, nil) {
-		t.Error("different Accept-Encoding must produce different keys")
-	}
-}
-
-func TestKey_ScopeHeaderIncluded(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r1.Header.Set("X-Tenant", "a")
-
-	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2.Header.Set("X-Tenant", "b")
-
-	scope := []string{"header:X-Tenant"}
-	if Key(r1, scope) == Key(r2, scope) {
-		t.Error("different scoped headers must produce different keys")
-	}
-}
-
-func TestKey_ScopeHeaderNotInScope_SameKey(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r1.Header.Set("X-Not-Scoped", "a")
-
-	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2.Header.Set("X-Not-Scoped", "b")
-
-	// No scope — header ignored in key
-	if Key(r1, nil) != Key(r2, nil) {
-		t.Error("headers outside scope should not affect the cache key")
-	}
-}
-
-// KeyWithCustomHeaders — CDN Vary key expansion
-
-func TestKeyWithCustomHeaders_CustomHeaderChangesKey(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r1.Header.Set("CF-IPCountry", "NG")
-
-	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2.Header.Set("CF-IPCountry", "US")
-
-	k1 := KeyWithCustomHeaders(r1, nil, []string{"CF-IPCountry"})
-	k2 := KeyWithCustomHeaders(r2, nil, []string{"CF-IPCountry"})
-
-	if k1 == k2 {
-		t.Error("different CF-IPCountry should produce different custom-header keys")
-	}
-}
-
-func TestKeyWithCustomHeaders_AbsentCustomHeader_SameKey(t *testing.T) {
-	r1, _ := http.NewRequest("GET", "http://example.com/", nil)
-	r2, _ := http.NewRequest("GET", "http://example.com/", nil)
-
-	// Neither request has CF-IPCountry set — keys must be identical
-	k1 := KeyWithCustomHeaders(r1, nil, []string{"CF-IPCountry"})
-	k2 := KeyWithCustomHeaders(r2, nil, []string{"CF-IPCountry"})
-
-	if k1 != k2 {
-		t.Error("absent custom header should not affect key consistency")
 	}
 }

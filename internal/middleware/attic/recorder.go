@@ -18,18 +18,24 @@ type recorder struct {
 	mu               sync.RWMutex
 }
 
-func newRecorder(w http.ResponseWriter, maxCacheableSize int64) *recorder {
-	initCap := 4096
-	if maxCacheableSize > 0 && maxCacheableSize < int64(initCap) {
-		initCap = int(maxCacheableSize)
+func (r *recorder) Body() []byte {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.cacheable || r.buf == nil {
+		return nil
 	}
-	return &recorder{
-		ResponseWriter:   w,
-		headers:          make(http.Header),
-		buf:              bytes.NewBuffer(make([]byte, 0, initCap)),
-		status:           http.StatusOK,
-		cacheable:        true,
-		maxCacheableSize: maxCacheableSize,
+	return r.buf.Bytes()
+}
+
+func (r *recorder) Cacheable() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cacheable
+}
+
+func (r *recorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }
 
@@ -37,24 +43,22 @@ func (r *recorder) Header() http.Header {
 	return r.headers
 }
 
-func (r *recorder) WriteHeader(code int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *recorder) StatusCode() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.status
+}
 
-	if r.wroteHeader {
-		return
-	}
-
-	r.status = code
-	r.wroteHeader = true
-
-	for k, vv := range r.headers {
-		for _, v := range vv {
-			r.ResponseWriter.Header().Add(k, v)
-		}
-	}
-
-	r.ResponseWriter.WriteHeader(code)
+// Unwrap exposes the wrapped writer so that http.ResponseController can reach
+// capabilities this recorder does not implement itself — most importantly
+// Hijack, which httputil.ReverseProxy uses to tunnel WebSocket / protocol
+// upgrades. Without it every upgrade on a cache-enabled route failed with
+// "feature not supported", even though the request was never served from cache.
+//
+// Hijacked bytes bypass this recorder entirely, and an upgrade response has
+// status 101, which isResponseCacheable() already rejects, so nothing is stored.
+func (r *recorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 func (r *recorder) Write(b []byte) (int, error) {
@@ -84,41 +88,37 @@ func (r *recorder) Write(b []byte) (int, error) {
 	return r.ResponseWriter.Write(b)
 }
 
-func (r *recorder) Body() []byte {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if !r.cacheable || r.buf == nil {
-		return nil
+func (r *recorder) WriteHeader(code int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.wroteHeader {
+		return
 	}
-	return r.buf.Bytes()
-}
 
-func (r *recorder) StatusCode() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.status
-}
+	r.status = code
+	r.wroteHeader = true
 
-func (r *recorder) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	for k, vv := range r.headers {
+		for _, v := range vv {
+			r.ResponseWriter.Header().Add(k, v)
+		}
 	}
+
+	r.ResponseWriter.WriteHeader(code)
 }
 
-// Unwrap exposes the wrapped writer so that http.ResponseController can reach
-// capabilities this recorder does not implement itself — most importantly
-// Hijack, which httputil.ReverseProxy uses to tunnel WebSocket / protocol
-// upgrades. Without it every upgrade on a cache-enabled route failed with
-// "feature not supported", even though the request was never served from cache.
-//
-// Hijacked bytes bypass this recorder entirely, and an upgrade response has
-// status 101, which isResponseCacheable() already rejects, so nothing is stored.
-func (r *recorder) Unwrap() http.ResponseWriter {
-	return r.ResponseWriter
-}
-
-func (r *recorder) Cacheable() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.cacheable
+func newRecorder(w http.ResponseWriter, maxCacheableSize int64) *recorder {
+	initCap := 4096
+	if maxCacheableSize > 0 && maxCacheableSize < int64(initCap) {
+		initCap = int(maxCacheableSize)
+	}
+	return &recorder{
+		ResponseWriter:   w,
+		headers:          make(http.Header),
+		buf:              bytes.NewBuffer(make([]byte, 0, initCap)),
+		status:           http.StatusOK,
+		cacheable:        true,
+		maxCacheableSize: maxCacheableSize,
+	}
 }

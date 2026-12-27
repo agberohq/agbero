@@ -36,6 +36,58 @@ route "/admin" {
 }
 `
 
+const authHCLCommentedUsers = `domains = ["auth.example.com"]
+
+route "/admin" {
+  protect {
+    enabled = "on"
+    users = [
+      # alice label
+      "alice:$2y$10$abcdefghijklmnopqrstuv", # alice trailing
+      # carol label
+      "carol:$2y$10$abcdefghijklmnopqrstuv",
+    ]
+  }
+
+  backend {
+    server { address = "http://127.0.0.1:8080" }
+  }
+}
+`
+
+func boolPtr(v bool) *bool { return &v }
+
+func strPtr(v string) *string { return &v }
+
+func TestMutateAuthCreatesMissingBlock(t *testing.T) {
+	src := `route "/admin" {
+  backend {
+    server { address = "http://127.0.0.1:8080" }
+  }
+}
+`
+	out, err := mutateAuthSettings([]byte(src), "/admin", authModeProtect, authConfigRequest{
+		Enabled: boolPtr(true),
+		Title:   strPtr("Login"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+	if !strings.Contains(got, "protect {") {
+		t.Fatalf("missing protect block:\n%s", got)
+	}
+	if !strings.Contains(got, `enabled = "on"`) {
+		t.Fatalf("enabled attribute missing:\n%s", got)
+	}
+}
+
+func TestMutateAuthInvalidHCLFails(t *testing.T) {
+	if _, err := mutateAuthSettings([]byte("route \"/admin\" {"), "/admin", authModeBasic, authConfigRequest{}); err == nil {
+		t.Fatal("expected an error for invalid HCL")
+	}
+}
+
 func TestMutateAuthSettingsPreservesComments(t *testing.T) {
 	out, err := mutateAuthSettings([]byte(authHCLSample), "/admin", authModeProtect, authConfigRequest{
 		Enabled:    boolPtr(true),
@@ -69,87 +121,11 @@ func TestMutateAuthSettingsPreservesComments(t *testing.T) {
 	}
 }
 
-func TestMutateAuthUsersReplacesOnlyTargetBlock(t *testing.T) {
-	out, err := mutateAuthUsers([]byte(authHCLSample), "/admin", authModeProtect, []string{
-		"carol:$2y$10$abcdefghijklmnopqrstuv",
-		"dave:ss://auth/auth.example.com/admin/protect/dave",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(out)
-	if !strings.Contains(got, `"dave:ss://auth/auth.example.com/admin/protect/dave"`) {
-		t.Fatalf("new user missing:\n%s", got)
-	}
-	if !strings.Contains(got, `"alice:$2y$10$abcdefghijklmnopqrstuv"`) {
-		t.Fatalf("basic_auth users were modified:\n%s", got)
-	}
-	if _, err := parseHostBytes(out); err != nil {
-		t.Fatalf("append produced invalid HCL: %v\n%s", err, got)
-	}
-	for _, want := range []string{"# host-level comment", "# keep this route comment", "# upstream comment"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("comment %q was lost:\n%s", want, got)
-		}
-	}
-}
-
-func TestMutateAuthCreatesMissingBlock(t *testing.T) {
-	src := `route "/admin" {
-  backend {
-    server { address = "http://127.0.0.1:8080" }
-  }
-}
-`
-	out, err := mutateAuthSettings([]byte(src), "/admin", authModeProtect, authConfigRequest{
-		Enabled: boolPtr(true),
-		Title:   strPtr("Login"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(out)
-	if !strings.Contains(got, "protect {") {
-		t.Fatalf("missing protect block:\n%s", got)
-	}
-	if !strings.Contains(got, `enabled = "on"`) {
-		t.Fatalf("enabled attribute missing:\n%s", got)
-	}
-}
-
 func TestMutateAuthUnknownRouteFails(t *testing.T) {
 	if _, err := mutateAuthSettings([]byte(authHCLSample), "/missing", authModeBasic, authConfigRequest{}); err == nil {
 		t.Fatal("expected an error for an unknown route")
 	}
 }
-
-func TestMutateAuthInvalidHCLFails(t *testing.T) {
-	if _, err := mutateAuthSettings([]byte("route \"/admin\" {"), "/admin", authModeBasic, authConfigRequest{}); err == nil {
-		t.Fatal("expected an error for invalid HCL")
-	}
-}
-
-func boolPtr(v bool) *bool    { return &v }
-func strPtr(v string) *string { return &v }
-
-const authHCLCommentedUsers = `domains = ["auth.example.com"]
-
-route "/admin" {
-  protect {
-    enabled = "on"
-    users = [
-      # alice label
-      "alice:$2y$10$abcdefghijklmnopqrstuv", # alice trailing
-      # carol label
-      "carol:$2y$10$abcdefghijklmnopqrstuv",
-    ]
-  }
-
-  backend {
-    server { address = "http://127.0.0.1:8080" }
-  }
-}
-`
 
 func TestMutateAuthUsersPreservesCommentsOnAdd(t *testing.T) {
 	out, err := mutateAuthUsers([]byte(authHCLCommentedUsers), "/admin", authModeProtect, []string{
@@ -168,6 +144,27 @@ func TestMutateAuthUsersPreservesCommentsOnAdd(t *testing.T) {
 	}
 	if _, err := parseHostBytes(out); err != nil {
 		t.Fatalf("append produced invalid HCL: %v\n%s", err, got)
+	}
+}
+
+func TestMutateAuthUsersPreservesCommentsOnDelete(t *testing.T) {
+	out, err := mutateAuthUsers([]byte(authHCLCommentedUsers), "/admin", authModeProtect, []string{
+		"alice:$2y$10$abcdefghijklmnopqrstuv",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+	if strings.Contains(got, "carol") || strings.Contains(got, "# carol label") {
+		t.Errorf("delete left the removed user or its label behind:\n%s", got)
+	}
+	for _, want := range []string{"# alice label", "# alice trailing", "\"alice:$2y$10$abcdefghijklmnopqrstuv\""} {
+		if !strings.Contains(got, want) {
+			t.Errorf("delete lost %q:\n%s", want, got)
+		}
+	}
+	if _, err := parseHostBytes(out); err != nil {
+		t.Fatalf("delete produced invalid HCL: %v\n%s", err, got)
 	}
 }
 
@@ -190,23 +187,27 @@ func TestMutateAuthUsersPreservesCommentsOnReset(t *testing.T) {
 	}
 }
 
-func TestMutateAuthUsersPreservesCommentsOnDelete(t *testing.T) {
-	out, err := mutateAuthUsers([]byte(authHCLCommentedUsers), "/admin", authModeProtect, []string{
-		"alice:$2y$10$abcdefghijklmnopqrstuv",
+func TestMutateAuthUsersReplacesOnlyTargetBlock(t *testing.T) {
+	out, err := mutateAuthUsers([]byte(authHCLSample), "/admin", authModeProtect, []string{
+		"carol:$2y$10$abcdefghijklmnopqrstuv",
+		"dave:ss://auth/auth.example.com/admin/protect/dave",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := string(out)
-	if strings.Contains(got, "carol") || strings.Contains(got, "# carol label") {
-		t.Errorf("delete left the removed user or its label behind:\n%s", got)
+	if !strings.Contains(got, `"dave:ss://auth/auth.example.com/admin/protect/dave"`) {
+		t.Fatalf("new user missing:\n%s", got)
 	}
-	for _, want := range []string{"# alice label", "# alice trailing", "\"alice:$2y$10$abcdefghijklmnopqrstuv\""} {
-		if !strings.Contains(got, want) {
-			t.Errorf("delete lost %q:\n%s", want, got)
-		}
+	if !strings.Contains(got, `"alice:$2y$10$abcdefghijklmnopqrstuv"`) {
+		t.Fatalf("basic_auth users were modified:\n%s", got)
 	}
 	if _, err := parseHostBytes(out); err != nil {
-		t.Fatalf("delete produced invalid HCL: %v\n%s", err, got)
+		t.Fatalf("append produced invalid HCL: %v\n%s", err, got)
+	}
+	for _, want := range []string{"# host-level comment", "# keep this route comment", "# upstream comment"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("comment %q was lost:\n%s", want, got)
+		}
 	}
 }

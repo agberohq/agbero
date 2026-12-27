@@ -8,19 +8,20 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/handlers/xtcp"
 	"github.com/agberohq/agbero/internal/handlers/xudp"
 	"github.com/agberohq/agbero/internal/pkg/sockets"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
 )
 
 type Listener interface {
-	Start() error
-	Stop(ctx context.Context) error
 	Addr() string
 	Kind() string
+	Start() error
+	Stop(ctx context.Context) error
 }
 
 // Binder is a Listener that can take its socket before it starts serving. A
@@ -43,11 +44,7 @@ type HTTPListener struct {
 	accepting chan struct{} // closed once the accept loop has returned
 }
 
-func (h *HTTPListener) listener() net.Listener {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.ln
-}
+func (h *HTTPListener) Addr() string { return h.Srv.Addr }
 
 func (h *HTTPListener) Bind() error {
 	h.mu.Lock()
@@ -61,6 +58,13 @@ func (h *HTTPListener) Bind() error {
 	}
 	h.ln = ln
 	return nil
+}
+
+func (h *HTTPListener) Kind() string {
+	if h.IsTLS {
+		return "https"
+	}
+	return "http"
 }
 
 func (h *HTTPListener) Start() error {
@@ -102,12 +106,10 @@ func (h *HTTPListener) Stop(ctx context.Context) error {
 	return err
 }
 
-func (h *HTTPListener) Addr() string { return h.Srv.Addr }
-func (h *HTTPListener) Kind() string {
-	if h.IsTLS {
-		return "https"
-	}
-	return "http"
+func (h *HTTPListener) listener() net.Listener {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ln
 }
 
 // H3Listener serves HTTP/3. Its QUIC socket is shared with the listener that
@@ -121,6 +123,8 @@ type H3Listener struct {
 	ln      *sockets.QUICListener
 	stopped bool
 }
+
+func (h *H3Listener) Addr() string { return h.Srv.Addr }
 
 func (h *H3Listener) Bind() error {
 	h.mu.Lock()
@@ -139,6 +143,8 @@ func (h *H3Listener) Bind() error {
 	h.ln = ln
 	return nil
 }
+
+func (h *H3Listener) Kind() string { return "h3" }
 
 func (h *H3Listener) Start() error {
 	if err := h.Bind(); err != nil {
@@ -164,16 +170,17 @@ func (h *H3Listener) Stop(ctx context.Context) error {
 	return err
 }
 
-func (h *H3Listener) Addr() string { return h.Srv.Addr }
-func (h *H3Listener) Kind() string { return "h3" }
-
 type TCPListener struct {
 	Proxy *xtcp.Proxy
 }
 
+func (t *TCPListener) Addr() string { return t.Proxy.Listen }
+
 func (t *TCPListener) Bind() error {
 	return t.Proxy.Bind()
 }
+
+func (t *TCPListener) Kind() string { return "tcp" }
 
 func (t *TCPListener) Start() error {
 	return t.Proxy.Start()
@@ -183,17 +190,18 @@ func (t *TCPListener) Stop(ctx context.Context) error {
 	return t.Proxy.GracefulStopCtx(ctx)
 }
 
-func (t *TCPListener) Addr() string { return t.Proxy.Listen }
-func (t *TCPListener) Kind() string { return "tcp" }
-
 // UDPListener wraps an xudp.Proxy and implements the Listener interface.
 type UDPListener struct {
 	Proxy *xudp.Proxy
 }
 
+func (u *UDPListener) Addr() string { return u.Proxy.Listen }
+
 func (u *UDPListener) Bind() error {
 	return u.Proxy.Bind()
 }
+
+func (u *UDPListener) Kind() string { return "udp" }
 
 func (u *UDPListener) Start() error {
 	return u.Proxy.Start()
@@ -202,6 +210,3 @@ func (u *UDPListener) Start() error {
 func (u *UDPListener) Stop(ctx context.Context) error {
 	return u.Proxy.StopCtx(ctx)
 }
-
-func (u *UDPListener) Addr() string { return u.Proxy.Listen }
-func (u *UDPListener) Kind() string { return "udp" }

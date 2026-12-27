@@ -11,6 +11,14 @@ import (
 	"strings"
 	"time"
 
+	keeperlib "github.com/agberohq/keeper"
+	"github.com/integrii/flaggy"
+	"github.com/kardianos/service"
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+	"github.com/olekukonko/ll/lh"
+	"golang.org/x/term"
+
 	"github.com/agberohq/agbero/cmd/agbero/helper"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/woos"
@@ -22,24 +30,9 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/security"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 	"github.com/agberohq/agbero/internal/setup"
-	keeperlib "github.com/agberohq/keeper"
-	"github.com/integrii/flaggy"
-	"github.com/kardianos/service"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
-	"github.com/olekukonko/ll/lh"
-	"golang.org/x/term"
 )
 
 var logger *ll.Logger
-
-// adminToken returns the admin bearer token from the flag or the environment.
-func adminToken(flagValue string) string {
-	if v := strings.TrimSpace(flagValue); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv("AGBERO_ADMIN_TOKEN"))
-}
 
 func main() {
 	logger = ll.New(def.Name,
@@ -57,8 +50,8 @@ func main() {
 	// The watchdog must start only when jack begins shutdown, not when the
 	// process starts. A priority -1 callback runs before all cleanup work.
 	var (
-		watchdog      *time.Timer
 		authorityLock *authority.Lock
+		watchdog      *time.Timer
 	)
 	if err := shutdown.RegisterWithPriority("ShutdownWatchdog", -1, func(context.Context) error {
 		watchdog = time.AfterFunc(def.DefaultShutdownHardTimeout, func() {
@@ -1001,15 +994,111 @@ func main() {
 	).Info("shutdown complete")
 }
 
-func welcome(silent bool) {
-	if silent || os.Getenv("AGBERO_QUIET") == "1" {
-		return
+// adminToken returns the admin bearer token from the flag or the environment.
+func adminToken(flagValue string) string {
+	if v := strings.TrimSpace(flagValue); v != "" {
+		return v
 	}
-	if info, err := os.Stdout.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
-		return
+	return strings.TrimSpace(os.Getenv("AGBERO_ADMIN_TOKEN"))
+}
+
+func runAdmin(a *helper.Admin, cfg *helper.Config, resolvedPath string, totp, setup, qr bool) {
+	switch {
+	case totp && setup:
+		a.TOTPSetup(resolvedPath, cfg.KeeperUser)
+		if cfg.KeeperOutFile != "" {
+			a.TOTPQRPNGFile(resolvedPath, cfg.KeeperUser, cfg.KeeperOutFile)
+		}
+	case totp && qr:
+		a.TOTPQR(resolvedPath, cfg.KeeperUser)
+		if cfg.KeeperOutFile != "" {
+			a.TOTPQRPNGFile(resolvedPath, cfg.KeeperUser, cfg.KeeperOutFile)
+		}
+	default:
+		flaggy.ShowHelpAndExit("admin")
 	}
-	u := ui.New()
-	u.Welcome(def.Name, def.Description, woos.Version, woos.Date, setup.BannerTmpl)
+}
+
+func runKeeperControl(c *secrets.ControlClient, cfg *helper.Config, makeCmd, setCmd, getCmd, listCmd, deleteCmd bool) {
+	f := ui.NewFlow()
+	switch {
+	case makeCmd:
+		if cfg.KeeperKey == "" {
+			f.Abort("key is required")
+		}
+		length := cfg.KeeperMakeLength
+		if length <= 0 {
+			length = 32
+		}
+		f.Start("Generating secret for %s", cfg.KeeperKey)
+		secret, err := security.NewPassword().Generate(length)
+		if err != nil {
+			f.Abort("generate secret: ", err)
+		}
+		if err := c.Set(cfg.KeeperKey, secret); err != nil {
+			f.Abort("store secret: ", err)
+		}
+		f.Done("Secret stored in keeper")
+		f.UI().SecretBox("Generated secret — "+cfg.KeeperKey, secret)
+		f.Info("reference in agbero.hcl as:  ss://" + cfg.KeeperKey)
+	case setCmd:
+		if cfg.KeeperKey == "" {
+			f.Abort("key is required")
+		}
+		value := cfg.KeeperValue
+		if cfg.KeeperFile != "" {
+			data, err := os.ReadFile(cfg.KeeperFile)
+			if err != nil {
+				f.Abort("read value file: ", err)
+			}
+			value = string(data)
+		}
+		if cfg.KeeperB64 {
+			data, err := base64.StdEncoding.DecodeString(value)
+			if err != nil {
+				f.Abort("decode base64: ", err)
+			}
+			value = string(data)
+		}
+		f.Start("Storing %s", cfg.KeeperKey)
+		if err := c.Set(cfg.KeeperKey, value); err != nil {
+			f.Abort("store secret: ", err)
+		}
+		f.Done("Secret stored in keeper")
+		f.Info("reference in agbero.hcl as:  ss://" + cfg.KeeperKey)
+	case getCmd:
+		if cfg.KeeperKey == "" {
+			f.Abort("key is required")
+		}
+		value, err := c.Get(cfg.KeeperKey)
+		if err != nil {
+			f.Abort(err)
+		}
+		f.UI().KeyValue(cfg.KeeperKey, value)
+	case listCmd:
+		keys, err := c.List()
+		if err != nil {
+			f.Abort(err)
+		}
+		if len(keys) == 0 {
+			f.Info("store is empty")
+			return
+		}
+		rows := make([][]string, len(keys))
+		for i, key := range keys {
+			rows[i] = []string{key}
+		}
+		f.UI().Table([]string{"Key"}, rows)
+	case deleteCmd:
+		if cfg.KeeperKey == "" {
+			f.Abort("key is required")
+		}
+		f.Start("Deleting %s", cfg.KeeperKey)
+		if err := c.Delete(cfg.KeeperKey); err != nil {
+			f.Abort(err)
+		}
+		f.Done("Secret deleted")
+	}
 }
 
 func showHelpExamples() {
@@ -1147,101 +1236,13 @@ func showHelpExamples() {
 	})
 }
 
-func runAdmin(a *helper.Admin, cfg *helper.Config, resolvedPath string, totp, setup, qr bool) {
-	switch {
-	case totp && setup:
-		a.TOTPSetup(resolvedPath, cfg.KeeperUser)
-		if cfg.KeeperOutFile != "" {
-			a.TOTPQRPNGFile(resolvedPath, cfg.KeeperUser, cfg.KeeperOutFile)
-		}
-	case totp && qr:
-		a.TOTPQR(resolvedPath, cfg.KeeperUser)
-		if cfg.KeeperOutFile != "" {
-			a.TOTPQRPNGFile(resolvedPath, cfg.KeeperUser, cfg.KeeperOutFile)
-		}
-	default:
-		flaggy.ShowHelpAndExit("admin")
+func welcome(silent bool) {
+	if silent || os.Getenv("AGBERO_QUIET") == "1" {
+		return
 	}
-}
-
-func runKeeperControl(c *secrets.ControlClient, cfg *helper.Config, makeCmd, setCmd, getCmd, listCmd, deleteCmd bool) {
-	f := ui.NewFlow()
-	switch {
-	case makeCmd:
-		if cfg.KeeperKey == "" {
-			f.Abort("key is required")
-		}
-		length := cfg.KeeperMakeLength
-		if length <= 0 {
-			length = 32
-		}
-		f.Start("Generating secret for %s", cfg.KeeperKey)
-		secret, err := security.NewPassword().Generate(length)
-		if err != nil {
-			f.Abort("generate secret: ", err)
-		}
-		if err := c.Set(cfg.KeeperKey, secret); err != nil {
-			f.Abort("store secret: ", err)
-		}
-		f.Done("Secret stored in keeper")
-		f.UI().SecretBox("Generated secret — "+cfg.KeeperKey, secret)
-		f.Info("reference in agbero.hcl as:  ss://" + cfg.KeeperKey)
-	case setCmd:
-		if cfg.KeeperKey == "" {
-			f.Abort("key is required")
-		}
-		value := cfg.KeeperValue
-		if cfg.KeeperFile != "" {
-			data, err := os.ReadFile(cfg.KeeperFile)
-			if err != nil {
-				f.Abort("read value file: ", err)
-			}
-			value = string(data)
-		}
-		if cfg.KeeperB64 {
-			data, err := base64.StdEncoding.DecodeString(value)
-			if err != nil {
-				f.Abort("decode base64: ", err)
-			}
-			value = string(data)
-		}
-		f.Start("Storing %s", cfg.KeeperKey)
-		if err := c.Set(cfg.KeeperKey, value); err != nil {
-			f.Abort("store secret: ", err)
-		}
-		f.Done("Secret stored in keeper")
-		f.Info("reference in agbero.hcl as:  ss://" + cfg.KeeperKey)
-	case getCmd:
-		if cfg.KeeperKey == "" {
-			f.Abort("key is required")
-		}
-		value, err := c.Get(cfg.KeeperKey)
-		if err != nil {
-			f.Abort(err)
-		}
-		f.UI().KeyValue(cfg.KeeperKey, value)
-	case listCmd:
-		keys, err := c.List()
-		if err != nil {
-			f.Abort(err)
-		}
-		if len(keys) == 0 {
-			f.Info("store is empty")
-			return
-		}
-		rows := make([][]string, len(keys))
-		for i, key := range keys {
-			rows[i] = []string{key}
-		}
-		f.UI().Table([]string{"Key"}, rows)
-	case deleteCmd:
-		if cfg.KeeperKey == "" {
-			f.Abort("key is required")
-		}
-		f.Start("Deleting %s", cfg.KeeperKey)
-		if err := c.Delete(cfg.KeeperKey); err != nil {
-			f.Abort(err)
-		}
-		f.Done("Secret deleted")
+	if info, err := os.Stdout.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return
 	}
+	u := ui.New()
+	u.Welcome(def.Name, def.Description, woos.Version, woos.Date, setup.BannerTmpl)
 }

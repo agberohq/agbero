@@ -36,6 +36,16 @@ func TestSiteHostConfigLocal(t *testing.T) {
 	}
 }
 
+func TestSiteHostConfigProxy(t *testing.T) {
+	sess := &session{SiteMode: def.SiteModeProxy, SiteDomain: "api.example.com", SiteUpstream: "http://127.0.0.1:3000"}
+	raw := parseSite(t, sess, "/unused")
+	for _, want := range []string{`domains = ["api.example.com"]`, `address = "http://127.0.0.1:3000"`, `streaming`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("missing %q:\n%s", want, raw)
+		}
+	}
+}
+
 func TestSiteHostConfigWebWithLE(t *testing.T) {
 	sess := &session{SiteMode: def.SiteModeWeb, SiteDomain: "app.example.com", SiteRoot: "/srv/app", LEEmail: "ops@example.com"}
 	raw := parseSite(t, sess, "/unused")
@@ -46,15 +56,5 @@ func TestSiteHostConfigWebWithLE(t *testing.T) {
 	}
 	if siteHostFileName(sess) != "app.example.com.hcl" {
 		t.Fatalf("file = %q", siteHostFileName(sess))
-	}
-}
-
-func TestSiteHostConfigProxy(t *testing.T) {
-	sess := &session{SiteMode: def.SiteModeProxy, SiteDomain: "api.example.com", SiteUpstream: "http://127.0.0.1:3000"}
-	raw := parseSite(t, sess, "/unused")
-	for _, want := range []string{`domains = ["api.example.com"]`, `address = "http://127.0.0.1:3000"`, `streaming`} {
-		if !strings.Contains(raw, want) {
-			t.Errorf("missing %q:\n%s", want, raw)
-		}
 	}
 }

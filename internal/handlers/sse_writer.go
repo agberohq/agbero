@@ -23,35 +23,6 @@ type sseDeadlineWriter struct {
 	streaming bool
 }
 
-func newSSEDeadlineWriter(w http.ResponseWriter) *sseDeadlineWriter {
-	return &sseDeadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
-}
-
-// Unwrap exposes the wrapped writer to http.ResponseController.
-func (w *sseDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *sseDeadlineWriter) maybeClear() {
-	if w.streaming {
-		return
-	}
-	if !strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream") {
-		return
-	}
-	w.streaming = true
-	_ = w.rc.SetWriteDeadline(time.Time{})
-	_ = w.rc.SetReadDeadline(time.Time{})
-}
-
-func (w *sseDeadlineWriter) WriteHeader(code int) {
-	w.maybeClear()
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *sseDeadlineWriter) Write(p []byte) (int, error) {
-	w.maybeClear()
-	return w.ResponseWriter.Write(p)
-}
-
 func (w *sseDeadlineWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -70,4 +41,33 @@ func (w *sseDeadlineWriter) ReadFrom(r io.Reader) (int64, error) {
 		return rf.ReadFrom(r)
 	}
 	return io.Copy(w.ResponseWriter, r)
+}
+
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (w *sseDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sseDeadlineWriter) Write(p []byte) (int, error) {
+	w.maybeClear()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *sseDeadlineWriter) WriteHeader(code int) {
+	w.maybeClear()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sseDeadlineWriter) maybeClear() {
+	if w.streaming {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream") {
+		return
+	}
+	w.streaming = true
+	_ = w.rc.SetWriteDeadline(time.Time{})
+	_ = w.rc.SetReadDeadline(time.Time{})
+}
+
+func newSSEDeadlineWriter(w http.ResponseWriter) *sseDeadlineWriter {
+	return &sseDeadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
 }

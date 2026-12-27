@@ -29,25 +29,26 @@ func TestMemoryStorage_Basic(t *testing.T) {
 	}
 }
 
-func TestMemoryStorage_Priority(t *testing.T) {
+func TestMemoryStorage_Delete(t *testing.T) {
 	store := NewMemory()
 
-	// Save same domain under different issuers
-	store.Save(IssuerCustom, "priority.com", []byte("custom-cert"), []byte("custom-key"))
-	store.Save(IssuerACME, "priority.com", []byte("acme-cert"), []byte("acme-key"))
-	store.Save(IssuerLocal, "priority.com", []byte("local-cert"), []byte("local-key"))
+	store.Save(IssuerACME, "delete.com", []byte("cert"), []byte("key"))
+	store.Save(IssuerCA, "ca", []byte("ca-cert"), []byte("ca-key"))
 
-	// Load should return custom (highest priority)
-	cert, key, err := store.Load("priority.com")
+	// Delete domain
+	if err := store.Delete("delete.com"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	_, _, err := store.Load("delete.com")
+	if err != ErrCertNotFound {
+		t.Errorf("Expected ErrCertNotFound, got %v", err)
+	}
+
+	// CA should still exist
+	_, _, err = store.Load("ca")
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-
-	if string(cert) != "custom-cert" {
-		t.Errorf("Expected custom-cert, got %s", cert)
-	}
-	if string(key) != "custom-key" {
-		t.Errorf("Expected custom-key, got %s", key)
+		t.Errorf("CA should still exist: %v", err)
 	}
 }
 
@@ -69,25 +70,24 @@ func TestMemoryStorage_List(t *testing.T) {
 	}
 }
 
-func TestMemoryStorage_Delete(t *testing.T) {
+func TestMemoryStorage_Priority(t *testing.T) {
 	store := NewMemory()
 
-	store.Save(IssuerACME, "delete.com", []byte("cert"), []byte("key"))
-	store.Save(IssuerCA, "ca", []byte("ca-cert"), []byte("ca-key"))
+	// Save same domain under different issuers
+	store.Save(IssuerCustom, "priority.com", []byte("custom-cert"), []byte("custom-key"))
+	store.Save(IssuerACME, "priority.com", []byte("acme-cert"), []byte("acme-key"))
+	store.Save(IssuerLocal, "priority.com", []byte("local-cert"), []byte("local-key"))
 
-	// Delete domain
-	if err := store.Delete("delete.com"); err != nil {
-		t.Fatalf("Delete failed: %v", err)
-	}
-
-	_, _, err := store.Load("delete.com")
-	if err != ErrCertNotFound {
-		t.Errorf("Expected ErrCertNotFound, got %v", err)
-	}
-
-	// CA should still exist
-	_, _, err = store.Load("ca")
+	// Load should return custom (highest priority)
+	cert, key, err := store.Load("priority.com")
 	if err != nil {
-		t.Errorf("CA should still exist: %v", err)
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if string(cert) != "custom-cert" {
+		t.Errorf("Expected custom-cert, got %s", cert)
+	}
+	if string(key) != "custom-key" {
+		t.Errorf("Expected custom-key, got %s", key)
 	}
 }

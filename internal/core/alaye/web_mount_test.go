@@ -7,6 +7,59 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+func TestRoute_ValidateMountOnlyWebRoute(t *testing.T) {
+	r := Route{
+		Path: "/",
+		Web: Web{
+			Enabled: expect.Active,
+			Mounts: []WebMount{
+				{Path: "/site1", Root: "/var/www/site1"},
+			},
+		},
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("mount-only web route rejected: %v", err)
+	}
+}
+
+func TestWeb_ValidateMountGitIDsUnique(t *testing.T) {
+	gitCfg := Git{
+		Enabled:  expect.Active,
+		ID:       "same-id",
+		URL:      "https://example.com/site.git",
+		Interval: expect.Duration(time.Minute),
+		Mode:     "pull",
+	}
+	w := Web{
+		Enabled: expect.Active,
+		Mounts: []WebMount{
+			{Path: "/site1", Git: gitCfg},
+			{Path: "/site2", Git: gitCfg},
+		},
+	}
+	if err := w.Validate(); err == nil {
+		t.Fatal("duplicate mount git id accepted")
+	}
+}
+
+func TestWeb_ValidateMounts(t *testing.T) {
+	w := Web{
+		Enabled: expect.Active,
+		Mounts: []WebMount{
+			{Path: "/site1", Root: "/var/www/site1"},
+			{Path: "/site2", Root: "/var/www/site2"},
+		},
+	}
+	if err := w.Validate(); err != nil {
+		t.Fatalf("mount-only web config rejected: %v", err)
+	}
+
+	w.Mounts = append(w.Mounts, WebMount{Path: "/site1/", Root: "/var/www/other"})
+	if err := w.Validate(); err == nil {
+		t.Fatal("duplicate mount path accepted")
+	}
+}
+
 func TestWebMount_Validate(t *testing.T) {
 	valid := []WebMount{
 		{Path: "/site1", Root: "/var/www/site1"},
@@ -43,58 +96,5 @@ func TestWebMount_Validate(t *testing.T) {
 		if err := mm.Validate(); err == nil {
 			t.Errorf("Validate(%q) accepted an invalid mount", m.Path)
 		}
-	}
-}
-
-func TestWeb_ValidateMounts(t *testing.T) {
-	w := Web{
-		Enabled: expect.Active,
-		Mounts: []WebMount{
-			{Path: "/site1", Root: "/var/www/site1"},
-			{Path: "/site2", Root: "/var/www/site2"},
-		},
-	}
-	if err := w.Validate(); err != nil {
-		t.Fatalf("mount-only web config rejected: %v", err)
-	}
-
-	w.Mounts = append(w.Mounts, WebMount{Path: "/site1/", Root: "/var/www/other"})
-	if err := w.Validate(); err == nil {
-		t.Fatal("duplicate mount path accepted")
-	}
-}
-
-func TestWeb_ValidateMountGitIDsUnique(t *testing.T) {
-	gitCfg := Git{
-		Enabled:  expect.Active,
-		ID:       "same-id",
-		URL:      "https://example.com/site.git",
-		Interval: expect.Duration(time.Minute),
-		Mode:     "pull",
-	}
-	w := Web{
-		Enabled: expect.Active,
-		Mounts: []WebMount{
-			{Path: "/site1", Git: gitCfg},
-			{Path: "/site2", Git: gitCfg},
-		},
-	}
-	if err := w.Validate(); err == nil {
-		t.Fatal("duplicate mount git id accepted")
-	}
-}
-
-func TestRoute_ValidateMountOnlyWebRoute(t *testing.T) {
-	r := Route{
-		Path: "/",
-		Web: Web{
-			Enabled: expect.Active,
-			Mounts: []WebMount{
-				{Path: "/site1", Root: "/var/www/site1"},
-			},
-		},
-	}
-	if err := r.Validate(); err != nil {
-		t.Fatalf("mount-only web route rejected: %v", err)
 	}
 }

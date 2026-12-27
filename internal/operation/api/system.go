@@ -6,22 +6,11 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/woos"
 	"github.com/go-chi/chi/v5"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/woos"
 )
-
-func SystemHandler(s *Shared, r chi.Router) {
-	h := &System{shared: s, logger: s.Logger.Namespace("api/system")}
-	r.Route("/system", func(r chi.Router) {
-		r.Get("/", h.info)
-	})
-}
-
-type System struct {
-	shared *Shared
-	logger *ll.Logger
-}
 
 type SystemInfo struct {
 	Version   string      `json:"version"`
@@ -38,6 +27,11 @@ type UpdateInfo struct {
 	Latest    string    `json:"latest,omitempty"`
 	Available bool      `json:"available"`
 	CheckedAt time.Time `json:"checked_at,omitempty"`
+}
+
+type System struct {
+	shared *Shared
+	logger *ll.Logger
 }
 
 // info handles GET /api/v1/system.
@@ -69,4 +63,11 @@ func (s *System) info(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		s.logger.Error("failed to encode system info", "err", err)
 	}
+}
+
+func SystemHandler(s *Shared, r chi.Router) {
+	h := &System{shared: s, logger: s.Logger.Namespace("api/system")}
+	r.Route("/system", func(r chi.Router) {
+		r.Get("/", h.info)
+	})
 }

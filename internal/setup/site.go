@@ -5,11 +5,32 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/agberohq/keeper"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/pkg/ui"
-	"github.com/agberohq/keeper"
 )
+
+func (h *Home) askDomain() (string, error) {
+	domain, err := h.u.Input(ui.InputConfig{
+		Title:       "Domain",
+		Description: "Public hostname, for example app.example.com",
+		Placeholder: "app.example.com",
+		Width:       70,
+	})
+	if err != nil {
+		return "", err
+	}
+	domain = strings.TrimSpace(strings.ToLower(domain))
+	if domain == "" {
+		return "", fmt.Errorf("domain is required")
+	}
+	if _, err := expect.NewRaw(domain).Domain(); err != nil {
+		return "", fmt.Errorf("invalid domain %q: %w", domain, err)
+	}
+	return domain, nil
+}
 
 func (h *Home) setupDomain(_ *keeper.Keeper, sess *session) error {
 	if !h.ctx.Interactive {
@@ -100,44 +121,11 @@ func (h *Home) setupDomain(_ *keeper.Keeper, sess *session) error {
 	}
 }
 
-func (h *Home) askDomain() (string, error) {
-	domain, err := h.u.Input(ui.InputConfig{
-		Title:       "Domain",
-		Description: "Public hostname, for example app.example.com",
-		Placeholder: "app.example.com",
-		Width:       70,
-	})
-	if err != nil {
-		return "", err
-	}
-	domain = strings.TrimSpace(strings.ToLower(domain))
-	if domain == "" {
-		return "", fmt.Errorf("domain is required")
-	}
-	if _, err := expect.NewRaw(domain).Domain(); err != nil {
-		return "", fmt.Errorf("invalid domain %q: %w", domain, err)
-	}
-	return domain, nil
-}
-
 func (h *Home) warnPublicTLS(sess *session) {
 	if sess.LEEmail != "" {
 		return
 	}
 	h.u.WarnLine("No Let's Encrypt email was set; this host uses a local certificate. Point DNS at this server and set tls.mode = \"letsencrypt\" when ready.")
-}
-
-func siteHostFileName(sess *session) string {
-	if sess.SiteMode == def.SiteModeLocal || sess.SiteMode == "" {
-		return "web.hcl"
-	}
-	name := strings.TrimSpace(sess.SiteDomain)
-	name = strings.ReplaceAll(name, "*", "wildcard")
-	name = strings.NewReplacer("/", "_", "\\", "_").Replace(name)
-	if name == "" {
-		name = "site"
-	}
-	return name + ".hcl"
 }
 
 func siteHostConfig(sess *session, webRoot string) []byte {
@@ -218,4 +206,17 @@ route "/" {
 }
 `, tlsMode, filepath.ToSlash(webRoot)))
 	}
+}
+
+func siteHostFileName(sess *session) string {
+	if sess.SiteMode == def.SiteModeLocal || sess.SiteMode == "" {
+		return "web.hcl"
+	}
+	name := strings.TrimSpace(sess.SiteDomain)
+	name = strings.ReplaceAll(name, "*", "wildcard")
+	name = strings.NewReplacer("/", "_", "\\", "_").Replace(name)
+	if name == "" {
+		name = "site"
+	}
+	return name + ".hcl"
 }

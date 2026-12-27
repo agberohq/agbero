@@ -10,10 +10,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/middleware/wasm"
-	"github.com/olekukonko/ll"
 )
 
 // minimalWasm is a spec-compliant WebAssembly binary.
@@ -77,6 +78,45 @@ var minimalWasm = []byte{
 	0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
 }
 
+// tinyGoPassthroughSrc is a minimal TinyGo WASI plugin that always passes
+// through (calls agbero_done(0)).
+var tinyGoPassthroughSrc = []byte(`package main
+
+//export agbero_done
+func agberoDone(status uint32)
+
+//export agbero_get_header
+func agberoGetHeader(keyPtr, keyLen, bufPtr, bufLen uint32) uint32
+
+//export agbero_set_header
+func agberoSetHeader(keyPtr, keyLen, valPtr, valLen uint32)
+
+//export agbero_get_config
+func agberoGetConfig(bufPtr, bufLen uint32) uint32
+
+//export handle_request
+func handleRequest() {
+	agberoDone(0)
+}
+
+func main() {}
+`)
+
+// enabledWasmCfg returns a minimal *alaye.Wasm with Enabled=true and the
+// given module path and access list.
+func enabledWasmCfg(module string, access ...string) *alaye.Wasm {
+	return &alaye.Wasm{
+		Enabled: expect.Active,
+		Module:  module,
+		Access:  access,
+	}
+}
+
+// newLogger returns a no-op logger suitable for tests.
+func newLogger() *ll.Logger {
+	return ll.New("test")
+}
+
 // writeTempWasm writes minimalWasm to a temp file and returns the path.
 func writeTempWasm(t *testing.T) string {
 	t.Helper()
@@ -93,19 +133,18 @@ func writeTempWasm(t *testing.T) string {
 	return f.Name()
 }
 
-// newLogger returns a no-op logger suitable for tests.
-func newLogger() *ll.Logger {
-	return ll.New("test")
-}
+func TestCloseInstance_NilSafe(t *testing.T) {
+	wasmPath := writeTempWasm(t)
+	cfg := enabledWasmCfg(wasmPath)
 
-// enabledWasmCfg returns a minimal *alaye.Wasm with Enabled=true and the
-// given module path and access list.
-func enabledWasmCfg(module string, access ...string) *alaye.Wasm {
-	return &alaye.Wasm{
-		Enabled: expect.Active,
-		Module:  module,
-		Access:  access,
+	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
 	}
+	defer mgr.Close(context.Background())
+
+	// Must not panic on nil instance.
+	mgr.CloseInstance(context.Background(), nil)
 }
 
 // ExportHostFunctions
@@ -126,40 +165,9 @@ func TestExportHostFunctions_Idempotent(t *testing.T) {
 	mgr.ExportHostFunctions()
 }
 
-// Manager
+// Instance helpers
 
-func TestManager_ConcurrentRequests_NoCollision(t *testing.T) {
-	wasmPath := writeTempWasm(t)
-	cfg := enabledWasmCfg(wasmPath, "headers")
-
-	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	defer mgr.Close(context.Background())
-
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	h := mgr.Handler(next)
-
-	const goroutines = 20
-	var wg sync.WaitGroup
-	wg.Add(goroutines)
-	for range goroutines {
-		go func() {
-			defer wg.Done()
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-		}()
-	}
-	wg.Wait()
-}
-
-// Handler
-
-func TestHandler_Passthrough_CallsNext(t *testing.T) {
+func TestGetInstance_ReturnsValidInstance(t *testing.T) {
 	wasmPath := writeTempWasm(t)
 	cfg := enabledWasmCfg(wasmPath)
 
@@ -169,21 +177,14 @@ func TestHandler_Passthrough_CallsNext(t *testing.T) {
 	}
 	defer mgr.Close(context.Background())
 
-	nextCalled := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		nextCalled = true
-		w.WriteHeader(http.StatusOK)
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	mgr.Handler(next).ServeHTTP(rec, req)
-
-	// The minimal wasm module calls agbero_done(0) → rc.Next = true,
-	// so next must be reached.
-	if !nextCalled {
-		t.Error("expected next handler to be called")
+	inst, err := mgr.GetInstance(context.Background())
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
 	}
+	if inst == nil {
+		t.Fatal("GetInstance returned nil instance")
+	}
+	mgr.CloseInstance(context.Background(), inst)
 }
 
 func TestHandler_Block401_DoesNotCallNext(t *testing.T) {
@@ -253,11 +254,11 @@ func TestHandler_Disabled_PassesThrough(t *testing.T) {
 	_ = cfg
 }
 
-// SecretGate
+// Handler
 
-func TestHandler_SecretGate_Authorized(t *testing.T) {
+func TestHandler_Passthrough_CallsNext(t *testing.T) {
 	wasmPath := writeTempWasm(t)
-	cfg := enabledWasmCfg(wasmPath, "headers")
+	cfg := enabledWasmCfg(wasmPath)
 
 	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
 	if err != nil {
@@ -272,41 +273,14 @@ func TestHandler_SecretGate_Authorized(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Secret", "valid-token")
 	rec := httptest.NewRecorder()
 	mgr.Handler(next).ServeHTTP(rec, req)
 
-	// The no-op wasm module never blocks, so next must be called.
+	// The minimal wasm module calls agbero_done(0) → rc.Next = true,
+	// so next must be reached.
 	if !nextCalled {
-		t.Error("expected next to be called for authorized request")
+		t.Error("expected next handler to be called")
 	}
-}
-
-func TestHandler_SecretGate_Unauthorized(t *testing.T) {
-	wasmPath := writeTempWasm(t)
-	cfg := enabledWasmCfg(wasmPath, "headers")
-
-	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	defer mgr.Close(context.Background())
-
-	nextCalled := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		nextCalled = true
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	// No X-Secret header — real plugin logic would block here.
-	// The no-op wasm falls through (rc.Next=true); we verify the handler
-	// chain wires up without error.
-	rec := httptest.NewRecorder()
-	mgr.Handler(next).ServeHTTP(rec, req)
-
-	// With the no-op wasm next is called; the real secret-gate plugin would
-	// set rc.Next=false and return 401. This test validates the plumbing.
-	_ = nextCalled
 }
 
 // Permissions
@@ -363,11 +337,11 @@ func TestHandler_Permissions_Granted(t *testing.T) {
 	}
 }
 
-// Instance helpers
+// SecretGate
 
-func TestGetInstance_ReturnsValidInstance(t *testing.T) {
+func TestHandler_SecretGate_Authorized(t *testing.T) {
 	wasmPath := writeTempWasm(t)
-	cfg := enabledWasmCfg(wasmPath)
+	cfg := enabledWasmCfg(wasmPath, "headers")
 
 	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
 	if err != nil {
@@ -375,19 +349,26 @@ func TestGetInstance_ReturnsValidInstance(t *testing.T) {
 	}
 	defer mgr.Close(context.Background())
 
-	inst, err := mgr.GetInstance(context.Background())
-	if err != nil {
-		t.Fatalf("GetInstance: %v", err)
+	nextCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Secret", "valid-token")
+	rec := httptest.NewRecorder()
+	mgr.Handler(next).ServeHTTP(rec, req)
+
+	// The no-op wasm module never blocks, so next must be called.
+	if !nextCalled {
+		t.Error("expected next to be called for authorized request")
 	}
-	if inst == nil {
-		t.Fatal("GetInstance returned nil instance")
-	}
-	mgr.CloseInstance(context.Background(), inst)
 }
 
-func TestCloseInstance_NilSafe(t *testing.T) {
+func TestHandler_SecretGate_Unauthorized(t *testing.T) {
 	wasmPath := writeTempWasm(t)
-	cfg := enabledWasmCfg(wasmPath)
+	cfg := enabledWasmCfg(wasmPath, "headers")
 
 	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
 	if err != nil {
@@ -395,8 +376,52 @@ func TestCloseInstance_NilSafe(t *testing.T) {
 	}
 	defer mgr.Close(context.Background())
 
-	// Must not panic on nil instance.
-	mgr.CloseInstance(context.Background(), nil)
+	nextCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	// No X-Secret header — real plugin logic would block here.
+	// The no-op wasm falls through (rc.Next=true); we verify the handler
+	// chain wires up without error.
+	rec := httptest.NewRecorder()
+	mgr.Handler(next).ServeHTTP(rec, req)
+
+	// With the no-op wasm next is called; the real secret-gate plugin would
+	// set rc.Next=false and return 401. This test validates the plumbing.
+	_ = nextCalled
+}
+
+// Manager
+
+func TestManager_ConcurrentRequests_NoCollision(t *testing.T) {
+	wasmPath := writeTempWasm(t)
+	cfg := enabledWasmCfg(wasmPath, "headers")
+
+	mgr, err := wasm.NewManager(context.Background(), newLogger(), cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close(context.Background())
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := mgr.Handler(next)
+
+	const goroutines = 20
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+		}()
+	}
+	wg.Wait()
 }
 
 // TinyGo end-to-end (integration, skipped without tinygo)
@@ -478,27 +503,3 @@ func TestWasmMiddleware_TinyGo_Permissions(t *testing.T) {
 		t.Error("handler must not 500 when access is denied — it should degrade gracefully")
 	}
 }
-
-// tinyGoPassthroughSrc is a minimal TinyGo WASI plugin that always passes
-// through (calls agbero_done(0)).
-var tinyGoPassthroughSrc = []byte(`package main
-
-//export agbero_done
-func agberoDone(status uint32)
-
-//export agbero_get_header
-func agberoGetHeader(keyPtr, keyLen, bufPtr, bufLen uint32) uint32
-
-//export agbero_set_header
-func agberoSetHeader(keyPtr, keyLen, valPtr, valLen uint32)
-
-//export agbero_get_config
-func agberoGetConfig(bufPtr, bufLen uint32) uint32
-
-//export handle_request
-func handleRequest() {
-	agberoDone(0)
-}
-
-func main() {}
-`)

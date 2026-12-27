@@ -10,21 +10,13 @@ import (
 )
 
 const (
+	defaultBanLifetime = expect.Lifetime(24 * time.Hour)
+	modeMonitor        = "monitor"
+
 	modeVerbose = "verbose"
-	modeMonitor = "monitor"
 
 	ruleTypeStatic = "static"
-
-	defaultBanLifetime = expect.Lifetime(24 * time.Hour)
 )
-
-// defaults returns the configured defaults for the rule's type.
-func (e *Engine) defaults(rule alaye.Rule) alaye.FirewallDefaultAction {
-	if rule.Type == ruleTypeStatic {
-		return e.cfg.Defaults.Static
-	}
-	return e.cfg.Defaults.Dynamic
-}
 
 // banLifetime is the rule's own duration, else the default for its type, else a day.
 func (e *Engine) banLifetime(rule alaye.Rule) expect.Lifetime {
@@ -37,6 +29,34 @@ func (e *Engine) banLifetime(rule alaye.Rule) expect.Lifetime {
 	return defaultBanLifetime
 }
 
+// defaults returns the configured defaults for the rule's type.
+func (e *Engine) defaults(rule alaye.Rule) alaye.FirewallDefaultAction {
+	if rule.Type == ruleTypeStatic {
+		return e.cfg.Defaults.Static
+	}
+	return e.cfg.Defaults.Dynamic
+}
+
+func (e *Engine) handleAction(w http.ResponseWriter, r *http.Request, rule alaye.Rule, ruleName, reason string) {
+	actionDef := e.resolveAction(rule)
+
+	if actionDef.Mitigation == "add" || actionDef.Mitigation == "ban" {
+		now := time.Now()
+		ip := e.ipMgr.ClientIP(r)
+		banRule := Rule{
+			IP:        ip,
+			Type:      BlockTypeSingle,
+			Reason:    fmt.Sprintf("%s: %s", ruleName, reason),
+			CreatedAt: now,
+			ExpiresAt: e.banLifetime(rule).ExpiresAt(now),
+		}
+		_ = e.store.Add(banRule)
+		e.logger.Fields("ip", ip, "rule", ruleName).Warn("ban added")
+	}
+
+	e.sendResponse(w, actionDef.Response, ruleName)
+}
+
 // observeOnly reports whether the engine must let a matching request through,
 // logging what it would have done. The caller must then serve the request.
 func (e *Engine) observeOnly(r *http.Request, ruleName string) bool {
@@ -45,6 +65,14 @@ func (e *Engine) observeOnly(r *http.Request, ruleName string) bool {
 	}
 	e.logger.Fields("mode", e.cfg.Mode, "rule", ruleName, "ip", e.ipMgr.ClientIP(r)).Warn("simulated block")
 	return true
+}
+
+// rejectBanned answers a client that is already banned. It must not touch the
+// store: re-adding the ban would replace its reason and extend its expiry on
+// every request.
+func (e *Engine) rejectBanned(w http.ResponseWriter, ban *Rule) {
+	e.logger.Fields("ip", ban.IP, "reason", ban.Reason).Debug("banned client rejected")
+	e.sendResponse(w, e.resolveAction(alaye.Rule{}).Response, "banned_ip")
 }
 
 // resolveAction finds the configured action for a rule, falling back to the
@@ -74,34 +102,6 @@ func (e *Engine) resolveAction(rule alaye.Rule) alaye.FirewallAction {
 		}
 	}
 	return actionDef
-}
-
-func (e *Engine) handleAction(w http.ResponseWriter, r *http.Request, rule alaye.Rule, ruleName, reason string) {
-	actionDef := e.resolveAction(rule)
-
-	if actionDef.Mitigation == "add" || actionDef.Mitigation == "ban" {
-		now := time.Now()
-		ip := e.ipMgr.ClientIP(r)
-		banRule := Rule{
-			IP:        ip,
-			Type:      BlockTypeSingle,
-			Reason:    fmt.Sprintf("%s: %s", ruleName, reason),
-			CreatedAt: now,
-			ExpiresAt: e.banLifetime(rule).ExpiresAt(now),
-		}
-		_ = e.store.Add(banRule)
-		e.logger.Fields("ip", ip, "rule", ruleName).Warn("ban added")
-	}
-
-	e.sendResponse(w, actionDef.Response, ruleName)
-}
-
-// rejectBanned answers a client that is already banned. It must not touch the
-// store: re-adding the ban would replace its reason and extend its expiry on
-// every request.
-func (e *Engine) rejectBanned(w http.ResponseWriter, ban *Rule) {
-	e.logger.Fields("ip", ban.IP, "reason", ban.Reason).Debug("banned client rejected")
-	e.sendResponse(w, e.resolveAction(alaye.Rule{}).Response, "banned_ip")
 }
 
 func (e *Engine) sendResponse(w http.ResponseWriter, resp alaye.Response, ruleName string) {

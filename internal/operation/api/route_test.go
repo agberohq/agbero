@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	"github.com/go-chi/chi/v5"
-	"github.com/olekukonko/ll"
 )
 
 // mockHandler records cluster changes so tests can assert on gossip state
@@ -23,14 +24,6 @@ type mockHandler struct {
 	kv         map[string][]byte
 	certs      map[string]bool
 	challenges map[string]string
-}
-
-func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	if deleted {
-		delete(m.kv, key)
-	} else {
-		m.kv[key] = value
-	}
 }
 
 func (m *mockHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
@@ -49,6 +42,14 @@ func (m *mockHandler) OnClusterChallenge(token, keyAuth string, deleted bool) {
 		delete(m.challenges, token)
 	} else {
 		m.challenges[token] = keyAuth
+	}
+}
+
+func (m *mockHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	if deleted {
+		delete(m.kv, key)
+	} else {
+		m.kv[key] = value
 	}
 }
 

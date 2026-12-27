@@ -182,93 +182,26 @@ func (h *Replay) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Replay) serveFixed(w http.ResponseWriter, r *http.Request) {
-	targetURL, err := url.Parse(h.cfg.URL)
-	if err != nil {
-		h.res.Logger.Fields("url", h.cfg.URL, "err", err).Error("serverless: invalid rest url")
-		http.Error(w, "Invalid Target URL", http.StatusInternalServerError)
-		return
-	}
+func (h *Replay) domainAllowed(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	for _, pattern := range h.cfg.AllowedDomains {
+		pattern = strings.ToLower(strings.TrimSpace(pattern))
 
-	h.prepareURL(targetURL, r.URL.Query())
-
-	method := h.cfg.UpstreamMethod(r.Method)
-	proxyReq, err := http.NewRequestWithContext(r.Context(), method, targetURL.String(), r.Body)
-	if err != nil {
-		h.res.Logger.Fields("err", err).Error("serverless: failed to create rest request")
-		http.Error(w, "Request Initialization Failed", http.StatusInternalServerError)
-		return
-	}
-
-	h.prepareHeaders(proxyReq.Header)
-	h.doProxyWithCache(w, r, proxyReq, h.client, false, time.Now())
-}
-
-func (h *Replay) serveReplay(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
-	rawURL := r.Header.Get(def.HeaderXAgberoReplayURL)
-	if rawURL == "" {
-		rawURL = r.URL.Query().Get("url")
-	}
-	if rawURL == "" {
-		h.res.Logger.Fields("replay", h.cfg.Name, "remote", r.RemoteAddr).Warn("serverless: replay missing target url")
-		http.Error(w, "replay: missing target url — set X-Agbero-Replay-Url header or ?url= param", http.StatusBadRequest)
-		return
-	}
-
-	h.res.Logger.Fields("replay", h.cfg.Name, "method", r.Method, "target", rawURL, "remote", r.RemoteAddr).Info("serverless: replay request")
-
-	targetURL, err := url.Parse(rawURL)
-	if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") {
-		http.Error(w, "replay: invalid target url", http.StatusBadRequest)
-		return
-	}
-
-	if err := h.validateTargetHost(targetURL.Hostname()); err != nil {
-		h.res.Logger.Fields("host", targetURL.Hostname(), "err", err).Warn("serverless: target host validation failed")
-		http.Error(w, "replay: target host validation failed", http.StatusForbidden)
-		return
-	}
-
-	h.prepareURL(targetURL, r.URL.Query())
-
-	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
-	if err != nil {
-		h.res.Logger.Fields("err", err).Error("serverless: failed to create replay request")
-		http.Error(w, "Request Initialization Failed", http.StatusInternalServerError)
-		return
-	}
-
-	forwardSafeHeaders(proxyReq.Header, r.Header)
-	h.prepareHeaders(proxyReq.Header)
-
-	h.setReferer(proxyReq, targetURL, r.Header.Get("Referer"))
-
-	strip := h.cfg.StripHeaders.Active()
-	h.doProxyWithCache(w, r, proxyReq, h.replayClient, strip, start)
-}
-
-func (h *Replay) setReferer(proxyReq *http.Request, targetURL *url.URL, incomingReferer string) {
-	mode := strings.ToLower(strings.TrimSpace(h.cfg.RefererMode))
-	if mode == "" {
-		mode = "auto"
-	}
-
-	switch mode {
-	case "auto":
-		proxyReq.Header.Set("Referer", targetURL.Scheme+"://"+targetURL.Host+"/")
-	case "fixed":
-		if h.cfg.RefererValue != "" {
-			proxyReq.Header.Set("Referer", h.cfg.RefererValue)
+		if pattern == "*" {
+			return true
 		}
-	case "forward":
-		if incomingReferer != "" {
-			proxyReq.Header.Set("Referer", incomingReferer)
+
+		if pattern == host {
+			return true
 		}
-	case "none":
-		proxyReq.Header.Del("Referer")
+		if strings.HasPrefix(pattern, "*.") {
+			base := pattern[2:]
+			if host != base && strings.HasSuffix(host, "."+base) {
+				return true
+			}
+		}
 	}
+	return false
 }
 
 func (h *Replay) doProxyWithCache(w http.ResponseWriter, r *http.Request, proxyReq *http.Request, httpClient *http.Client, strip bool, start time.Time) {
@@ -388,6 +321,184 @@ func (h *Replay) doProxyWithCache(w http.ResponseWriter, r *http.Request, proxyR
 	}
 }
 
+func (h *Replay) getResolver() func(string) string {
+	merged := make(map[string]string)
+
+	for k, v := range h.globalEnv {
+		merged[k] = v.String()
+	}
+	for k, v := range h.routeEnv {
+		merged[k] = v.String()
+	}
+	for k, v := range h.cfg.Env {
+		merged[k] = v.String()
+	}
+
+	return func(key string) string {
+		if value, ok := merged[key]; ok {
+			return value
+		}
+		return os.Getenv(key)
+	}
+}
+
+func (h *Replay) getTTLForResponse(contentType string) time.Duration {
+	policy := h.cfg.Cache.TTLPolicy
+	defaultTTL := h.cfg.Cache.TTL.StdDuration()
+
+	if policy.Enabled.Active() {
+		return policy.GetTTL(defaultTTL, contentType)
+	}
+	return defaultTTL
+}
+
+func (h *Replay) methodAllowed(method string) bool {
+	if len(h.methods) == 0 {
+		return true
+	}
+	upper := strings.ToUpper(method)
+	for _, m := range h.methods {
+		if m == upper {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Replay) prepareHeaders(hdt http.Header) {
+	resolver := h.getResolver()
+	for k, v := range h.cfg.Headers {
+		hdt.Set(k, h.resolveHeader(k, v, resolver))
+	}
+}
+
+func (h *Replay) prepareURL(u *url.URL, incoming url.Values) {
+	query := u.Query()
+
+	if h.cfg.ForwardQuery.Active() {
+		for k, vv := range incoming {
+			for _, v := range vv {
+				query.Add(k, v)
+			}
+		}
+	}
+
+	resolver := h.getResolver()
+	for k, v := range h.cfg.Query {
+		query.Set(k, v.Resolve(resolver))
+	}
+
+	u.RawQuery = query.Encode()
+}
+
+// resolveHeader replaces each env. or secret store reference in a header value,
+// as in "Bearer env.API_KEY". Other text, including "$", stays as written.
+func (h *Replay) resolveHeader(name, value string, resolver func(string) string) string {
+	words := strings.Split(value, " ")
+	for i, word := range words {
+		ref := expect.Value(word)
+		isRef := strings.HasPrefix(word, "env.") || (ref.IsSecretStoreRef() && strings.Contains(word, "://"))
+		if !isRef {
+			continue
+		}
+		resolved, err := ref.ResolveErr(resolver)
+		if err != nil || resolved == "" {
+			h.res.Logger.Fields("replay", h.cfg.Name, "header", name, "err", err).Warn("serverless: header reference has no value")
+		}
+		words[i] = resolved
+	}
+	return strings.Join(words, " ")
+}
+
+func (h *Replay) serveFixed(w http.ResponseWriter, r *http.Request) {
+	targetURL, err := url.Parse(h.cfg.URL)
+	if err != nil {
+		h.res.Logger.Fields("url", h.cfg.URL, "err", err).Error("serverless: invalid rest url")
+		http.Error(w, "Invalid Target URL", http.StatusInternalServerError)
+		return
+	}
+
+	h.prepareURL(targetURL, r.URL.Query())
+
+	method := h.cfg.UpstreamMethod(r.Method)
+	proxyReq, err := http.NewRequestWithContext(r.Context(), method, targetURL.String(), r.Body)
+	if err != nil {
+		h.res.Logger.Fields("err", err).Error("serverless: failed to create rest request")
+		http.Error(w, "Request Initialization Failed", http.StatusInternalServerError)
+		return
+	}
+
+	h.prepareHeaders(proxyReq.Header)
+	h.doProxyWithCache(w, r, proxyReq, h.client, false, time.Now())
+}
+
+func (h *Replay) serveReplay(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	rawURL := r.Header.Get(def.HeaderXAgberoReplayURL)
+	if rawURL == "" {
+		rawURL = r.URL.Query().Get("url")
+	}
+	if rawURL == "" {
+		h.res.Logger.Fields("replay", h.cfg.Name, "remote", r.RemoteAddr).Warn("serverless: replay missing target url")
+		http.Error(w, "replay: missing target url — set X-Agbero-Replay-Url header or ?url= param", http.StatusBadRequest)
+		return
+	}
+
+	h.res.Logger.Fields("replay", h.cfg.Name, "method", r.Method, "target", rawURL, "remote", r.RemoteAddr).Info("serverless: replay request")
+
+	targetURL, err := url.Parse(rawURL)
+	if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") {
+		http.Error(w, "replay: invalid target url", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.validateTargetHost(targetURL.Hostname()); err != nil {
+		h.res.Logger.Fields("host", targetURL.Hostname(), "err", err).Warn("serverless: target host validation failed")
+		http.Error(w, "replay: target host validation failed", http.StatusForbidden)
+		return
+	}
+
+	h.prepareURL(targetURL, r.URL.Query())
+
+	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
+	if err != nil {
+		h.res.Logger.Fields("err", err).Error("serverless: failed to create replay request")
+		http.Error(w, "Request Initialization Failed", http.StatusInternalServerError)
+		return
+	}
+
+	forwardSafeHeaders(proxyReq.Header, r.Header)
+	h.prepareHeaders(proxyReq.Header)
+
+	h.setReferer(proxyReq, targetURL, r.Header.Get("Referer"))
+
+	strip := h.cfg.StripHeaders.Active()
+	h.doProxyWithCache(w, r, proxyReq, h.replayClient, strip, start)
+}
+
+func (h *Replay) setReferer(proxyReq *http.Request, targetURL *url.URL, incomingReferer string) {
+	mode := strings.ToLower(strings.TrimSpace(h.cfg.RefererMode))
+	if mode == "" {
+		mode = "auto"
+	}
+
+	switch mode {
+	case "auto":
+		proxyReq.Header.Set("Referer", targetURL.Scheme+"://"+targetURL.Host+"/")
+	case "fixed":
+		if h.cfg.RefererValue != "" {
+			proxyReq.Header.Set("Referer", h.cfg.RefererValue)
+		}
+	case "forward":
+		if incomingReferer != "" {
+			proxyReq.Header.Set("Referer", incomingReferer)
+		}
+	case "none":
+		proxyReq.Header.Del("Referer")
+	}
+}
+
 func (h *Replay) shouldCacheRequest(r *http.Request) bool {
 	if h.cacheStore == nil || !h.cfg.Cache.Enabled.Active() {
 		return false
@@ -416,117 +527,6 @@ func (h *Replay) shouldCacheRequest(r *http.Request) bool {
 	}
 
 	return true
-}
-
-func (h *Replay) getTTLForResponse(contentType string) time.Duration {
-	policy := h.cfg.Cache.TTLPolicy
-	defaultTTL := h.cfg.Cache.TTL.StdDuration()
-
-	if policy.Enabled.Active() {
-		return policy.GetTTL(defaultTTL, contentType)
-	}
-	return defaultTTL
-}
-
-func (h *Replay) methodAllowed(method string) bool {
-	if len(h.methods) == 0 {
-		return true
-	}
-	upper := strings.ToUpper(method)
-	for _, m := range h.methods {
-		if m == upper {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *Replay) domainAllowed(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	for _, pattern := range h.cfg.AllowedDomains {
-		pattern = strings.ToLower(strings.TrimSpace(pattern))
-
-		if pattern == "*" {
-			return true
-		}
-
-		if pattern == host {
-			return true
-		}
-		if strings.HasPrefix(pattern, "*.") {
-			base := pattern[2:]
-			if host != base && strings.HasSuffix(host, "."+base) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (h *Replay) prepareURL(u *url.URL, incoming url.Values) {
-	query := u.Query()
-
-	if h.cfg.ForwardQuery.Active() {
-		for k, vv := range incoming {
-			for _, v := range vv {
-				query.Add(k, v)
-			}
-		}
-	}
-
-	resolver := h.getResolver()
-	for k, v := range h.cfg.Query {
-		query.Set(k, v.Resolve(resolver))
-	}
-
-	u.RawQuery = query.Encode()
-}
-
-func (h *Replay) prepareHeaders(hdt http.Header) {
-	resolver := h.getResolver()
-	for k, v := range h.cfg.Headers {
-		hdt.Set(k, h.resolveHeader(k, v, resolver))
-	}
-}
-
-// resolveHeader replaces each env. or secret store reference in a header value,
-// as in "Bearer env.API_KEY". Other text, including "$", stays as written.
-func (h *Replay) resolveHeader(name, value string, resolver func(string) string) string {
-	words := strings.Split(value, " ")
-	for i, word := range words {
-		ref := expect.Value(word)
-		isRef := strings.HasPrefix(word, "env.") || (ref.IsSecretStoreRef() && strings.Contains(word, "://"))
-		if !isRef {
-			continue
-		}
-		resolved, err := ref.ResolveErr(resolver)
-		if err != nil || resolved == "" {
-			h.res.Logger.Fields("replay", h.cfg.Name, "header", name, "err", err).Warn("serverless: header reference has no value")
-		}
-		words[i] = resolved
-	}
-	return strings.Join(words, " ")
-}
-
-func (h *Replay) getResolver() func(string) string {
-	merged := make(map[string]string)
-
-	for k, v := range h.globalEnv {
-		merged[k] = v.String()
-	}
-	for k, v := range h.routeEnv {
-		merged[k] = v.String()
-	}
-	for k, v := range h.cfg.Env {
-		merged[k] = v.String()
-	}
-
-	return func(key string) string {
-		if value, ok := merged[key]; ok {
-			return value
-		}
-		return os.Getenv(key)
-	}
 }
 
 func (h *Replay) validateTargetHost(host string) error {

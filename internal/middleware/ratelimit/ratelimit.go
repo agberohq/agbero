@@ -7,13 +7,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/woos"
-	"github.com/agberohq/agbero/internal/core/zulu"
-	"github.com/agberohq/agbero/internal/pkg/wellknown"
 	"github.com/olekukonko/jack"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/mappo"
 	"golang.org/x/time/rate"
+
+	"github.com/agberohq/agbero/internal/core/woos"
+	"github.com/agberohq/agbero/internal/core/zulu"
+	"github.com/agberohq/agbero/internal/pkg/wellknown"
 )
 
 const (
@@ -24,6 +25,23 @@ const (
 )
 
 var packedBits = []uint8{16, 48}
+
+type Config struct {
+	TTL             time.Duration
+	MaxEntries      int
+	Policy          func(r *http.Request) (bucket string, pol RatePolicy, ok bool)
+	IPManager       *zulu.IPManager
+	CleanupInterval time.Duration
+	SharedState     woos.SharedState
+	// Logger is optional; it is used once to report a degraded (per-node) mode
+	// when the shared state becomes unreachable.
+	Logger *ll.Logger
+}
+
+type atomicEntry struct {
+	state zulu.AtomicPacked
+	lim   *rate.Limiter
+}
 
 type RatePolicy struct {
 	Requests int
@@ -46,23 +64,6 @@ func (p RatePolicy) limiter() *rate.Limiter {
 	}
 	limit := rate.Limit(float64(p.Requests) / p.Window.Seconds())
 	return rate.NewLimiter(limit, p.Burst)
-}
-
-type Config struct {
-	TTL             time.Duration
-	MaxEntries      int
-	Policy          func(r *http.Request) (bucket string, pol RatePolicy, ok bool)
-	IPManager       *zulu.IPManager
-	CleanupInterval time.Duration
-	SharedState     woos.SharedState
-	// Logger is optional; it is used once to report a degraded (per-node) mode
-	// when the shared state becomes unreachable.
-	Logger *ll.Logger
-}
-
-type atomicEntry struct {
-	state zulu.AtomicPacked
-	lim   *rate.Limiter
 }
 
 type RateLimiter struct {
@@ -114,6 +115,33 @@ func (rl *RateLimiter) Close() {
 		_ = rl.scheduler.Terminate(true) // with its worker pool
 	}
 	rl.data.Clear()
+}
+
+// Handler enforces endpoint request ceilings across incoming connections.
+// Responds with 429 Too Many Requests instantly upon limit saturation.
+func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
+	if rl == nil || rl.policy == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := path.Clean(r.URL.Path)
+		if wellknown.IsACMEChallengePrefix(cleanPath) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		bucketName, pol, ok := rl.policy(r)
+		if !ok || pol.Requests <= emptyRequestsAllowed {
+			next.ServeHTTP(w, r)
+			return
+		}
+		key := rl.extractKey(r, pol.KeySpec)
+		fullKey := bucketName + ":" + key
+		if !rl.allowInternal(r, fullKey, pol) {
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // allowInternal evaluates the request against the shared or local token bucket.
@@ -181,33 +209,6 @@ func (rl *RateLimiter) allowLocal(key string, pol RatePolicy) bool {
 		return newEntry, true
 	})
 	return allowed
-}
-
-// Handler enforces endpoint request ceilings across incoming connections.
-// Responds with 429 Too Many Requests instantly upon limit saturation.
-func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
-	if rl == nil || rl.policy == nil {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cleanPath := path.Clean(r.URL.Path)
-		if wellknown.IsACMEChallengePrefix(cleanPath) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		bucketName, pol, ok := rl.policy(r)
-		if !ok || pol.Requests <= emptyRequestsAllowed {
-			next.ServeHTTP(w, r)
-			return
-		}
-		key := rl.extractKey(r, pol.KeySpec)
-		fullKey := bucketName + ":" + key
-		if !rl.allowInternal(r, fullKey, pol) {
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // extractKey identifies the unique client signature for the bucket.

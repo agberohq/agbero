@@ -1,8 +1,9 @@
 package alaye
 
 import (
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/olekukonko/errors"
+
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 // WAF lives inside Security (global), mirroring the Firewall field.
@@ -12,6 +13,14 @@ type WAF struct {
 	Mode       string        `hcl:"mode,attr"       json:"mode"`
 	RulesDir   string        `hcl:"rules_dir,attr"  json:"rules_dir,omitempty"`
 	Directives []string      `hcl:"directives,attr" json:"directives,omitempty"`
+}
+
+func (w WAF) IsZero() bool {
+	return w.Status.IsZero() &&
+		w.Driver == "" &&
+		w.Mode == "" &&
+		w.RulesDir == "" &&
+		len(w.Directives) == 0
 }
 
 func (w *WAF) Validate() error {
@@ -32,27 +41,12 @@ func (w *WAF) Validate() error {
 	return nil
 }
 
-func (w WAF) IsZero() bool {
-	return w.Status.IsZero() &&
-		w.Driver == "" &&
-		w.Mode == "" &&
-		w.RulesDir == "" &&
-		len(w.Directives) == 0
-}
-
 // WAFRoute is placed on Route, mirroring FirewallRoute.
 type WAFRoute struct {
 	Status       expect.Toggle `hcl:"enabled,attr"       json:"enabled"`
 	IgnoreGlobal bool          `hcl:"ignore_global,attr" json:"ignore_global"`
 	Mode         string        `hcl:"mode,attr"          json:"mode,omitempty"`
 	Directives   []string      `hcl:"directives,attr"    json:"directives,omitempty"`
-}
-
-func (r WAFRoute) IsZero() bool {
-	return r.Status.IsZero() &&
-		!r.IgnoreGlobal &&
-		r.Mode == "" &&
-		len(r.Directives) == 0
 }
 
 // EffectiveMode resolves the mode: route overrides global when explicitly set.
@@ -64,4 +58,11 @@ func (r *WAFRoute) EffectiveMode(global *WAF) string {
 		return global.Mode
 	}
 	return "monitor"
+}
+
+func (r WAFRoute) IsZero() bool {
+	return r.Status.IsZero() &&
+		!r.IgnoreGlobal &&
+		r.Mode == "" &&
+		len(r.Directives) == 0
 }

@@ -10,7 +10,7 @@ import (
 // consistently whether backed by Redis or any other distributed store.
 // The zero value (nil) is valid — callers must check before use.
 type SharedState interface {
-	Increment(ctx context.Context, key string, window time.Duration) (int64, error)
 	AllowRateLimit(ctx context.Context, key string, limit int, window time.Duration, burst int) (bool, error)
 	Close() error
+	Increment(ctx context.Context, key string, window time.Duration) (int64, error)
 }

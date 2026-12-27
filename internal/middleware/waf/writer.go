@@ -20,8 +20,11 @@ type headerWriter struct {
 	sent   bool
 }
 
-func newHeaderWriter(w http.ResponseWriter) *headerWriter {
-	return &headerWriter{ResponseWriter: w, header: w.Header().Clone()}
+func (w *headerWriter) Flush() {
+	w.WriteHeader(http.StatusOK)
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (w *headerWriter) Header() http.Header {
@@ -29,6 +32,21 @@ func (w *headerWriter) Header() http.Header {
 		w.header = make(http.Header)
 	}
 	return w.header
+}
+
+func (w *headerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("hijack not supported by underlying writer")
+}
+
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (w *headerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *headerWriter) Write(b []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.ResponseWriter.Write(b)
 }
 
 func (w *headerWriter) WriteHeader(status int) {
@@ -43,11 +61,6 @@ func (w *headerWriter) WriteHeader(status int) {
 		outer[k] = slices.Clone(v)
 	}
 	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *headerWriter) Write(b []byte) (int, error) {
-	w.WriteHeader(http.StatusOK)
-	return w.ResponseWriter.Write(b)
 }
 
 // finish passes on the trailers, which are set after the body.
@@ -67,6 +80,10 @@ func (w *headerWriter) finish() {
 	maps.Copy(outer, trailersWithPrefix(w.header))
 }
 
+func newHeaderWriter(w http.ResponseWriter) *headerWriter {
+	return &headerWriter{ResponseWriter: w, header: w.Header().Clone()}
+}
+
 func trailersWithPrefix(h http.Header) http.Header {
 	out := make(http.Header)
 	for k, v := range h {
@@ -76,20 +93,3 @@ func trailersWithPrefix(h http.Header) http.Header {
 	}
 	return out
 }
-
-func (w *headerWriter) Flush() {
-	w.WriteHeader(http.StatusOK)
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *headerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, fmt.Errorf("hijack not supported by underlying writer")
-}
-
-// Unwrap exposes the wrapped writer to http.ResponseController.
-func (w *headerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

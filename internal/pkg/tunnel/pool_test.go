@@ -58,13 +58,19 @@ func (m *mockConn) Close() error {
 	return nil
 }
 
-func (m *mockConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (m *mockConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-func (m *mockConn) SetDeadline(t time.Time) error      { return nil }
-func (m *mockConn) SetReadDeadline(t time.Time) error  { return nil }
+func (m *mockConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
+
+func (m *mockConn) Read(b []byte) (int, error) { return 0, nil }
+
+func (m *mockConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
+func (m *mockConn) SetDeadline(t time.Time) error { return nil }
+
+func (m *mockConn) SetReadDeadline(t time.Time) error { return nil }
+
 func (m *mockConn) SetWriteDeadline(t time.Time) error { return nil }
-func (m *mockConn) Read(b []byte) (int, error)         { return 0, nil }
-func (m *mockConn) Write(b []byte) (int, error)        { return len(b), nil }
+
+func (m *mockConn) Write(b []byte) (int, error) { return len(b), nil }
 
 func TestNew(t *testing.T) {
 	t.Run("valid server address format", func(t *testing.T) {
@@ -227,89 +233,80 @@ func TestNewFromURL(t *testing.T) {
 	})
 }
 
-func TestPool_Pick_Strategies(t *testing.T) {
-	// Create a pool with mock dialers for testing strategies
+func TestPool_Concurrency(t *testing.T) {
+	pool := &Pool{
+		dialers: []proxy.Dialer{
+			&mockDialer{
+				dialFunc: func(network, addr string) (net.Conn, error) {
+					return &mockConn{}, nil
+				},
+			},
+			&mockDialer{
+				dialFunc: func(network, addr string) (net.Conn, error) {
+					return &mockConn{}, nil
+				},
+			},
+		},
+		strategy: "round_robin",
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 100)
+
+	// Launch 100 concurrent dials
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := pool.DialContext(context.Background(), "tcp", "example.com:80")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			conn.Close()
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent dial error: %v", err)
+	}
+}
+
+func TestPool_CounterOverflow(t *testing.T) {
+	// Test that uint64 counter overflow wraps correctly in round-robin
 	pool := &Pool{
 		dialers: []proxy.Dialer{
 			&mockDialer{},
 			&mockDialer{},
-			&mockDialer{},
 		},
-		addrs:    []string{"addr1", "addr2", "addr3"},
 		strategy: "round_robin",
-		name:     "test",
 	}
 
-	t.Run("round robin cycles through servers", func(t *testing.T) {
-		pool.strategy = "round_robin"
-		pool.counter.Store(0)
+	// Set counter close to max uint64
+	pool.counter.Store(^uint64(0) - 1) // Set to max-1
 
-		// First pick should be index 0
-		d1 := pool.pick()
-		// Second pick should be index 1
-		d2 := pool.pick()
-		// Third pick should be index 2
-		d3 := pool.pick()
-		// Fourth pick should wrap to index 0
-		d4 := pool.pick()
+	// First pick should be at index (max-1) % 2
+	d1 := pool.pick()
+	// Second pick should be at index max % 2
+	d2 := pool.pick()
+	// Third pick should wrap to index (max+1) % 2 = (0) % 2 = 0
+	d3 := pool.pick()
 
-		if d1 != pool.dialers[0] || d2 != pool.dialers[1] ||
-			d3 != pool.dialers[2] || d4 != pool.dialers[0] {
-			t.Error("round robin not cycling correctly")
-		}
-	})
+	// Verify we got valid dialers (no panic/overflow)
+	if d1 == nil || d2 == nil || d3 == nil {
+		t.Error("counter overflow should not cause nil dialers")
+	}
 
-	t.Run("random picks from available servers", func(t *testing.T) {
-		pool.strategy = "random"
-
-		// Run multiple times and verify at least one different server is picked
-		picks := make(map[proxy.Dialer]int)
-		for i := 0; i < 100; i++ {
-			picks[pool.pick()]++
-		}
-
-		if len(picks) < 2 {
-			t.Error("random strategy should pick at least 2 different servers")
-		}
-
-		for dialer := range picks {
-			found := false
-			for _, d := range pool.dialers {
-				if d == dialer {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Error("random picked a dialer not in the pool")
-			}
-		}
-	})
-
-	t.Run("single server always picked", func(t *testing.T) {
-		singlePool := &Pool{
-			dialers:  []proxy.Dialer{&mockDialer{}},
-			strategy: "round_robin",
-		}
-
-		for i := 0; i < 10; i++ {
-			if singlePool.pick() != singlePool.dialers[0] {
-				t.Error("single server pool should always return the same dialer")
-			}
-		}
-	})
-
-	t.Run("unknown strategy defaults to round robin", func(t *testing.T) {
-		pool.strategy = "unknown_strategy"
-		pool.counter.Store(0)
-
-		d1 := pool.pick()
-		d2 := pool.pick()
-
-		if d1 != pool.dialers[0] || d2 != pool.dialers[1] {
-			t.Error("unknown strategy should default to round robin")
-		}
-	})
+	validDialers := map[proxy.Dialer]bool{
+		pool.dialers[0]: true,
+		pool.dialers[1]: true,
+	}
+	if !validDialers[d1] || !validDialers[d2] || !validDialers[d3] {
+		t.Error("counter overflow returned unexpected dialers")
+	}
 }
 
 func TestPool_DialContext(t *testing.T) {
@@ -463,6 +460,151 @@ func TestPool_DialContext(t *testing.T) {
 	})
 }
 
+func TestPool_EmptyName(t *testing.T) {
+	// Test that empty name works correctly
+	cfg := Config{
+		Servers:  []string{"127.0.0.1:1080"},
+		Strategy: "random",
+	}
+	pool, err := New(cfg)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if pool.Name() != "" {
+		t.Errorf("expected empty name, got %q", pool.Name())
+	}
+}
+
+func TestPool_Methods(t *testing.T) {
+	pool := &Pool{
+		dialers:  []proxy.Dialer{&mockDialer{}, &mockDialer{}, &mockDialer{}},
+		addrs:    []string{"addr1", "addr2", "addr3"},
+		strategy: "random",
+		name:     "test-pool",
+	}
+
+	t.Run("Addrs returns copy of addresses", func(t *testing.T) {
+		addrs := pool.Addrs()
+		if len(addrs) != 3 {
+			t.Errorf("expected 3 addrs, got %d", len(addrs))
+		}
+		if addrs[0] != "addr1" || addrs[1] != "addr2" || addrs[2] != "addr3" {
+			t.Error("Addrs returned unexpected values")
+		}
+	})
+
+	t.Run("Name returns pool name", func(t *testing.T) {
+		if pool.Name() != "test-pool" {
+			t.Errorf("expected 'test-pool', got %q", pool.Name())
+		}
+	})
+
+	t.Run("Name returns empty for unnamed pool", func(t *testing.T) {
+		unnamedPool := &Pool{
+			dialers: []proxy.Dialer{&mockDialer{}},
+		}
+		if unnamedPool.Name() != "" {
+			t.Errorf("expected empty name, got %q", unnamedPool.Name())
+		}
+	})
+
+	t.Run("Len returns correct count", func(t *testing.T) {
+		if pool.Len() != 3 {
+			t.Errorf("expected 3, got %d", pool.Len())
+		}
+
+		emptyPool := &Pool{}
+		if emptyPool.Len() != 0 {
+			t.Errorf("expected 0 for empty pool, got %d", emptyPool.Len())
+		}
+	})
+}
+
+func TestPool_Pick_Strategies(t *testing.T) {
+	// Create a pool with mock dialers for testing strategies
+	pool := &Pool{
+		dialers: []proxy.Dialer{
+			&mockDialer{},
+			&mockDialer{},
+			&mockDialer{},
+		},
+		addrs:    []string{"addr1", "addr2", "addr3"},
+		strategy: "round_robin",
+		name:     "test",
+	}
+
+	t.Run("round robin cycles through servers", func(t *testing.T) {
+		pool.strategy = "round_robin"
+		pool.counter.Store(0)
+
+		// First pick should be index 0
+		d1 := pool.pick()
+		// Second pick should be index 1
+		d2 := pool.pick()
+		// Third pick should be index 2
+		d3 := pool.pick()
+		// Fourth pick should wrap to index 0
+		d4 := pool.pick()
+
+		if d1 != pool.dialers[0] || d2 != pool.dialers[1] ||
+			d3 != pool.dialers[2] || d4 != pool.dialers[0] {
+			t.Error("round robin not cycling correctly")
+		}
+	})
+
+	t.Run("random picks from available servers", func(t *testing.T) {
+		pool.strategy = "random"
+
+		// Run multiple times and verify at least one different server is picked
+		picks := make(map[proxy.Dialer]int)
+		for i := 0; i < 100; i++ {
+			picks[pool.pick()]++
+		}
+
+		if len(picks) < 2 {
+			t.Error("random strategy should pick at least 2 different servers")
+		}
+
+		for dialer := range picks {
+			found := false
+			for _, d := range pool.dialers {
+				if d == dialer {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Error("random picked a dialer not in the pool")
+			}
+		}
+	})
+
+	t.Run("single server always picked", func(t *testing.T) {
+		singlePool := &Pool{
+			dialers:  []proxy.Dialer{&mockDialer{}},
+			strategy: "round_robin",
+		}
+
+		for i := 0; i < 10; i++ {
+			if singlePool.pick() != singlePool.dialers[0] {
+				t.Error("single server pool should always return the same dialer")
+			}
+		}
+	})
+
+	t.Run("unknown strategy defaults to round robin", func(t *testing.T) {
+		pool.strategy = "unknown_strategy"
+		pool.counter.Store(0)
+
+		d1 := pool.pick()
+		d2 := pool.pick()
+
+		if d1 != pool.dialers[0] || d2 != pool.dialers[1] {
+			t.Error("unknown strategy should default to round robin")
+		}
+	})
+}
+
 func TestPool_WrapTransport(t *testing.T) {
 	pool := &Pool{
 		dialers: []proxy.Dialer{&mockDialer{}},
@@ -513,48 +655,6 @@ func TestPool_WrapTransport(t *testing.T) {
 	})
 }
 
-func TestPool_Concurrency(t *testing.T) {
-	pool := &Pool{
-		dialers: []proxy.Dialer{
-			&mockDialer{
-				dialFunc: func(network, addr string) (net.Conn, error) {
-					return &mockConn{}, nil
-				},
-			},
-			&mockDialer{
-				dialFunc: func(network, addr string) (net.Conn, error) {
-					return &mockConn{}, nil
-				},
-			},
-		},
-		strategy: "round_robin",
-	}
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, 100)
-
-	// Launch 100 concurrent dials
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			conn, err := pool.DialContext(context.Background(), "tcp", "example.com:80")
-			if err != nil {
-				errCh <- err
-				return
-			}
-			conn.Close()
-		}()
-	}
-
-	wg.Wait()
-	close(errCh)
-
-	for err := range errCh {
-		t.Errorf("concurrent dial error: %v", err)
-	}
-}
-
 func TestSanitiseAddr(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -595,99 +695,5 @@ func TestSanitiseAddr(t *testing.T) {
 				t.Errorf("expected %q, got %q", tt.expected, result)
 			}
 		})
-	}
-}
-
-func TestPool_Methods(t *testing.T) {
-	pool := &Pool{
-		dialers:  []proxy.Dialer{&mockDialer{}, &mockDialer{}, &mockDialer{}},
-		addrs:    []string{"addr1", "addr2", "addr3"},
-		strategy: "random",
-		name:     "test-pool",
-	}
-
-	t.Run("Addrs returns copy of addresses", func(t *testing.T) {
-		addrs := pool.Addrs()
-		if len(addrs) != 3 {
-			t.Errorf("expected 3 addrs, got %d", len(addrs))
-		}
-		if addrs[0] != "addr1" || addrs[1] != "addr2" || addrs[2] != "addr3" {
-			t.Error("Addrs returned unexpected values")
-		}
-	})
-
-	t.Run("Name returns pool name", func(t *testing.T) {
-		if pool.Name() != "test-pool" {
-			t.Errorf("expected 'test-pool', got %q", pool.Name())
-		}
-	})
-
-	t.Run("Name returns empty for unnamed pool", func(t *testing.T) {
-		unnamedPool := &Pool{
-			dialers: []proxy.Dialer{&mockDialer{}},
-		}
-		if unnamedPool.Name() != "" {
-			t.Errorf("expected empty name, got %q", unnamedPool.Name())
-		}
-	})
-
-	t.Run("Len returns correct count", func(t *testing.T) {
-		if pool.Len() != 3 {
-			t.Errorf("expected 3, got %d", pool.Len())
-		}
-
-		emptyPool := &Pool{}
-		if emptyPool.Len() != 0 {
-			t.Errorf("expected 0 for empty pool, got %d", emptyPool.Len())
-		}
-	})
-}
-
-func TestPool_CounterOverflow(t *testing.T) {
-	// Test that uint64 counter overflow wraps correctly in round-robin
-	pool := &Pool{
-		dialers: []proxy.Dialer{
-			&mockDialer{},
-			&mockDialer{},
-		},
-		strategy: "round_robin",
-	}
-
-	// Set counter close to max uint64
-	pool.counter.Store(^uint64(0) - 1) // Set to max-1
-
-	// First pick should be at index (max-1) % 2
-	d1 := pool.pick()
-	// Second pick should be at index max % 2
-	d2 := pool.pick()
-	// Third pick should wrap to index (max+1) % 2 = (0) % 2 = 0
-	d3 := pool.pick()
-
-	// Verify we got valid dialers (no panic/overflow)
-	if d1 == nil || d2 == nil || d3 == nil {
-		t.Error("counter overflow should not cause nil dialers")
-	}
-
-	validDialers := map[proxy.Dialer]bool{
-		pool.dialers[0]: true,
-		pool.dialers[1]: true,
-	}
-	if !validDialers[d1] || !validDialers[d2] || !validDialers[d3] {
-		t.Error("counter overflow returned unexpected dialers")
-	}
-}
-
-func TestPool_EmptyName(t *testing.T) {
-	// Test that empty name works correctly
-	cfg := Config{
-		Servers:  []string{"127.0.0.1:1080"},
-		Strategy: "random",
-	}
-	pool, err := New(cfg)
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if pool.Name() != "" {
-		t.Errorf("expected empty name, got %q", pool.Name())
 	}
 }

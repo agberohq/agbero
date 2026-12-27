@@ -5,6 +5,130 @@ import (
 	"testing"
 )
 
+func TestCompareVersions(t *testing.T) {
+	tests := []struct {
+		v1       string
+		v2       string
+		expected int
+	}{
+		{"1.2.3", "1.2.3", 0},
+		{"2.0.0", "1.0.0", 1},
+		{"1.0.0", "2.0.0", -1},
+		{"invalid", "1.0.0", -2},
+		{"1.0.0", "invalid", -2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.v1+" vs "+tt.v2, func(t *testing.T) {
+			result := CompareVersions(tt.v1, tt.v2)
+			if result != tt.expected {
+				t.Errorf("CompareVersions() = %d, want %d", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestIsUpdateAvailable(t *testing.T) {
+	// Alias for ShouldUpdate
+	tests := []struct {
+		current  string
+		latest   string
+		expected bool
+	}{
+		{"1.0.0", "1.0.1", true},
+		{"1.0.1", "1.0.0", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.current+" -> "+tt.latest, func(t *testing.T) {
+			result := IsUpdateAvailable(tt.current, tt.latest)
+			if result != tt.expected {
+				t.Errorf("IsUpdateAvailable() = %v, want %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestLatestStable(t *testing.T) {
+	tests := []struct {
+		name     string
+		versions []string
+		expected string
+	}{
+		{
+			name: "mixed versions",
+			versions: []string{
+				"v1.0.0-alpha",
+				"v1.0.0-beta",
+				"v1.0.0-rc.1",
+				"v1.0.0",
+				"v1.1.0-beta",
+				"v1.1.0",
+				"v2.0.0-alpha",
+			},
+			expected: "v1.1.0",
+		},
+		{
+			name: "only pre-release",
+			versions: []string{
+				"v1.0.0-alpha",
+				"v1.0.0-beta",
+				"v1.0.0-rc.1",
+			},
+			expected: "",
+		},
+		{
+			name:     "empty list",
+			versions: []string{},
+			expected: "",
+		},
+		{
+			name: "only stable",
+			versions: []string{
+				"v1.0.0",
+				"v1.1.0",
+				"v2.0.0",
+			},
+			expected: "v2.0.0",
+		},
+		{
+			name: "with invalid",
+			versions: []string{
+				"invalid",
+				"v1.0.0",
+				"dev",
+			},
+			expected: "v1.0.0",
+		},
+		{
+			name: "with git describe",
+			versions: []string{
+				"1.0.0-5-gabcdef",
+				"1.1.0-3-g1234567",
+				"2.0.0",
+			},
+			expected: "2.0.0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := LatestStable(tt.versions)
+			if tt.expected == "" {
+				if result != nil {
+					t.Errorf("LatestStable() = %v, want nil", result)
+				}
+			} else {
+				if result == nil {
+					t.Errorf("LatestStable() = nil, want version")
+				} else if result.Raw() != tt.expected && result.Clean() != tt.expected {
+					t.Errorf("LatestStable() = %s, want %s", result.Raw(), tt.expected)
+				}
+			}
+		})
+	}
+}
+
 func TestNewVersion(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -233,6 +357,78 @@ func TestNewVersion(t *testing.T) {
 	}
 }
 
+func TestShouldUpdate(t *testing.T) {
+	tests := []struct {
+		current  string
+		latest   string
+		expected bool
+	}{
+		// Normal updates
+		{"1.2.3", "1.2.4", true},
+		{"1.2.4", "1.2.3", false},
+		{"1.2.3", "1.2.3", false},
+		{"1.2.3", "2.0.0", true},
+		{"2.0.0", "1.2.3", false},
+
+		// With v prefixes
+		{"v1.2.3", "v1.2.4", true},
+		{"v1.2.4", "v1.2.3", false},
+
+		// With git describe
+		{"1.2.3-5-gabcdef", "1.2.4", true},
+		{"1.2.4-5-gabcdef", "1.2.3", false},
+
+		// Pre-release updates
+		{"1.2.3-alpha", "1.2.3-beta", true},
+		{"1.2.3-beta", "1.2.3", true},
+		{"1.2.3", "1.2.3-beta", false},
+		{"1.2.3-alpha", "1.2.3", true},
+
+		// Dev versions
+		{"dev", "1.0.0", true},
+		{"", "1.0.0", true},
+		{"1.0.0", "dev", false},
+		{"dev", "dev", false},
+
+		// Invalid
+		{"invalid", "1.0.0", true},
+		{"1.0.0", "invalid", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.current+" -> "+tt.latest, func(t *testing.T) {
+			result := ShouldUpdate(tt.current, tt.latest)
+			if result != tt.expected {
+				t.Errorf("ShouldUpdate() = %v, want %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVersion_Clean(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"v1.2.3", "1.2.3"},
+		{"v.1.2.3", "1.2.3"},
+		{"1.2.3-5-gabcdef", "1.2.3"},
+		{"1.2.3-alpha", "1.2.3-alpha"},
+		{"1.2.3-beta+20230101", "1.2.3-beta+20230101"},
+		{"invalid", "invalid"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			v := NewVersion(tt.input)
+			result := v.Clean()
+			if result != tt.expected {
+				t.Errorf("Clean() = %s, want %s", result, tt.expected)
+			}
+		})
+	}
+}
+
 func TestVersion_Compare(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -288,6 +484,80 @@ func TestVersion_Compare(t *testing.T) {
 				t.Errorf("Compare(%s, %s) = %d, want %d", tt.v1, tt.v2, result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestVersion_Equals(t *testing.T) {
+	tests := []struct {
+		v1       string
+		v2       string
+		expected bool
+	}{
+		{"1.2.3", "1.2.3", true},
+		{"v1.2.3", "1.2.3", true},
+		{"1.2.3-5-gabcdef", "1.2.3", true},
+		{"1.2.3-alpha", "1.2.3-alpha", true},
+		{"1.2.3-alpha", "1.2.3-beta", false},
+		{"1.2.3", "1.2.4", false},
+		{"invalid", "invalid", false},
+		{"", "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.v1+" == "+tt.v2, func(t *testing.T) {
+			v1 := NewVersion(tt.v1)
+			v2 := NewVersion(tt.v2)
+			result := v1.Equals(v2)
+			if result != tt.expected {
+				t.Errorf("Equals() = %v, want %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVersion_FullString(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"v1.2.3", "1.2.3"},
+		{"1.2.3-alpha", "1.2.3-alpha"},
+		{"1.2.3-beta+20230101", "1.2.3-beta+20230101"},
+		{"v1.2.3-5-gabcdef", "1.2.3"},
+		{"invalid", "invalid"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			v := NewVersion(tt.input)
+			result := v.FullString()
+			if result != tt.expected {
+				t.Errorf("FullString() = %s, want %s", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVersion_Getters(t *testing.T) {
+	v := NewVersion("v1.2.3-beta+20230101")
+
+	if v.Major() != 1 {
+		t.Errorf("Major() = %d, want 1", v.Major())
+	}
+	if v.Minor() != 2 {
+		t.Errorf("Minor() = %d, want 2", v.Minor())
+	}
+	if v.Patch() != 3 {
+		t.Errorf("Patch() = %d, want 3", v.Patch())
+	}
+	if v.PreRelease() != "beta" {
+		t.Errorf("PreRelease() = %s, want beta", v.PreRelease())
+	}
+	if v.Build() != "20230101" {
+		t.Errorf("Build() = %s, want 20230101", v.Build())
+	}
+	if v.Raw() != "v1.2.3-beta+20230101" {
+		t.Errorf("Raw() = %s, want v1.2.3-beta+20230101", v.Raw())
 	}
 }
 
@@ -353,29 +623,28 @@ func TestVersion_IsOlderThan(t *testing.T) {
 	}
 }
 
-func TestVersion_Equals(t *testing.T) {
+func TestVersion_IsPreRelease(t *testing.T) {
 	tests := []struct {
-		v1       string
-		v2       string
+		version  string
 		expected bool
 	}{
-		{"1.2.3", "1.2.3", true},
-		{"v1.2.3", "1.2.3", true},
-		{"1.2.3-5-gabcdef", "1.2.3", true},
-		{"1.2.3-alpha", "1.2.3-alpha", true},
-		{"1.2.3-alpha", "1.2.3-beta", false},
-		{"1.2.3", "1.2.4", false},
-		{"invalid", "invalid", false},
-		{"", "", false},
+		{"1.2.3", false},
+		{"v1.2.3", false},
+		{"1.2.3-5-gabcdef", false},
+		{"1.2.3-alpha", true},
+		{"1.2.3-beta", true},
+		{"1.2.3-rc.1", true},
+		{"1.2.3-dev", true},
+		{"invalid", false},
+		{"dev", false},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.v1+" == "+tt.v2, func(t *testing.T) {
-			v1 := NewVersion(tt.v1)
-			v2 := NewVersion(tt.v2)
-			result := v1.Equals(v2)
+		t.Run(tt.version, func(t *testing.T) {
+			v := NewVersion(tt.version)
+			result := v.IsPreRelease()
 			if result != tt.expected {
-				t.Errorf("Equals() = %v, want %v", result, tt.expected)
+				t.Errorf("IsPreRelease() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -408,28 +677,56 @@ func TestVersion_IsStable(t *testing.T) {
 	}
 }
 
-func TestVersion_IsPreRelease(t *testing.T) {
+func TestVersion_IsValid(t *testing.T) {
 	tests := []struct {
-		version  string
+		input    string
 		expected bool
 	}{
-		{"1.2.3", false},
-		{"v1.2.3", false},
-		{"1.2.3-5-gabcdef", false},
+		{"1.2.3", true},
+		{"v1.2.3", true},
 		{"1.2.3-alpha", true},
-		{"1.2.3-beta", true},
-		{"1.2.3-rc.1", true},
-		{"1.2.3-dev", true},
-		{"invalid", false},
+		{"1.2.3-5-gabcdef", true},
 		{"dev", false},
+		{"", false},
+		{"invalid", false},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.version, func(t *testing.T) {
-			v := NewVersion(tt.version)
-			result := v.IsPreRelease()
+		t.Run(tt.input, func(t *testing.T) {
+			v := NewVersion(tt.input)
+			result := v.IsValid()
 			if result != tt.expected {
-				t.Errorf("IsPreRelease() = %v, want %v", result, tt.expected)
+				t.Errorf("IsValid() = %v, want %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVersion_preReleaseWeight(t *testing.T) {
+	tests := []struct {
+		preRelease string
+		expected   int
+	}{
+		{"", 100},
+		{"rc", 80},
+		{"rc.1", 80},
+		{"rc.2", 80},
+		{"beta", 60},
+		{"beta.1", 60},
+		{"beta.2", 60},
+		{"alpha", 40},
+		{"alpha.1", 40},
+		{"alpha.2", 40},
+		{"custom", 0},
+		{"dev", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.preRelease, func(t *testing.T) {
+			v := &Version{preRelease: tt.preRelease, valid: true}
+			result := v.preReleaseWeight()
+			if result != tt.expected {
+				t.Errorf("preReleaseWeight(%s) = %d, want %d", tt.preRelease, result, tt.expected)
 			}
 		})
 	}
@@ -489,231 +786,6 @@ func TestVersion_Satisfies(t *testing.T) {
 	}
 }
 
-func TestShouldUpdate(t *testing.T) {
-	tests := []struct {
-		current  string
-		latest   string
-		expected bool
-	}{
-		// Normal updates
-		{"1.2.3", "1.2.4", true},
-		{"1.2.4", "1.2.3", false},
-		{"1.2.3", "1.2.3", false},
-		{"1.2.3", "2.0.0", true},
-		{"2.0.0", "1.2.3", false},
-
-		// With v prefixes
-		{"v1.2.3", "v1.2.4", true},
-		{"v1.2.4", "v1.2.3", false},
-
-		// With git describe
-		{"1.2.3-5-gabcdef", "1.2.4", true},
-		{"1.2.4-5-gabcdef", "1.2.3", false},
-
-		// Pre-release updates
-		{"1.2.3-alpha", "1.2.3-beta", true},
-		{"1.2.3-beta", "1.2.3", true},
-		{"1.2.3", "1.2.3-beta", false},
-		{"1.2.3-alpha", "1.2.3", true},
-
-		// Dev versions
-		{"dev", "1.0.0", true},
-		{"", "1.0.0", true},
-		{"1.0.0", "dev", false},
-		{"dev", "dev", false},
-
-		// Invalid
-		{"invalid", "1.0.0", true},
-		{"1.0.0", "invalid", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.current+" -> "+tt.latest, func(t *testing.T) {
-			result := ShouldUpdate(tt.current, tt.latest)
-			if result != tt.expected {
-				t.Errorf("ShouldUpdate() = %v, want %v", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestIsUpdateAvailable(t *testing.T) {
-	// Alias for ShouldUpdate
-	tests := []struct {
-		current  string
-		latest   string
-		expected bool
-	}{
-		{"1.0.0", "1.0.1", true},
-		{"1.0.1", "1.0.0", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.current+" -> "+tt.latest, func(t *testing.T) {
-			result := IsUpdateAvailable(tt.current, tt.latest)
-			if result != tt.expected {
-				t.Errorf("IsUpdateAvailable() = %v, want %v", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestCompareVersions(t *testing.T) {
-	tests := []struct {
-		v1       string
-		v2       string
-		expected int
-	}{
-		{"1.2.3", "1.2.3", 0},
-		{"2.0.0", "1.0.0", 1},
-		{"1.0.0", "2.0.0", -1},
-		{"invalid", "1.0.0", -2},
-		{"1.0.0", "invalid", -2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.v1+" vs "+tt.v2, func(t *testing.T) {
-			result := CompareVersions(tt.v1, tt.v2)
-			if result != tt.expected {
-				t.Errorf("CompareVersions() = %d, want %d", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestLatestStable(t *testing.T) {
-	tests := []struct {
-		name     string
-		versions []string
-		expected string
-	}{
-		{
-			name: "mixed versions",
-			versions: []string{
-				"v1.0.0-alpha",
-				"v1.0.0-beta",
-				"v1.0.0-rc.1",
-				"v1.0.0",
-				"v1.1.0-beta",
-				"v1.1.0",
-				"v2.0.0-alpha",
-			},
-			expected: "v1.1.0",
-		},
-		{
-			name: "only pre-release",
-			versions: []string{
-				"v1.0.0-alpha",
-				"v1.0.0-beta",
-				"v1.0.0-rc.1",
-			},
-			expected: "",
-		},
-		{
-			name:     "empty list",
-			versions: []string{},
-			expected: "",
-		},
-		{
-			name: "only stable",
-			versions: []string{
-				"v1.0.0",
-				"v1.1.0",
-				"v2.0.0",
-			},
-			expected: "v2.0.0",
-		},
-		{
-			name: "with invalid",
-			versions: []string{
-				"invalid",
-				"v1.0.0",
-				"dev",
-			},
-			expected: "v1.0.0",
-		},
-		{
-			name: "with git describe",
-			versions: []string{
-				"1.0.0-5-gabcdef",
-				"1.1.0-3-g1234567",
-				"2.0.0",
-			},
-			expected: "2.0.0",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := LatestStable(tt.versions)
-			if tt.expected == "" {
-				if result != nil {
-					t.Errorf("LatestStable() = %v, want nil", result)
-				}
-			} else {
-				if result == nil {
-					t.Errorf("LatestStable() = nil, want version")
-				} else if result.Raw() != tt.expected && result.Clean() != tt.expected {
-					t.Errorf("LatestStable() = %s, want %s", result.Raw(), tt.expected)
-				}
-			}
-		})
-	}
-}
-
-func TestVersion_preReleaseWeight(t *testing.T) {
-	tests := []struct {
-		preRelease string
-		expected   int
-	}{
-		{"", 100},
-		{"rc", 80},
-		{"rc.1", 80},
-		{"rc.2", 80},
-		{"beta", 60},
-		{"beta.1", 60},
-		{"beta.2", 60},
-		{"alpha", 40},
-		{"alpha.1", 40},
-		{"alpha.2", 40},
-		{"custom", 0},
-		{"dev", 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.preRelease, func(t *testing.T) {
-			v := &Version{preRelease: tt.preRelease, valid: true}
-			result := v.preReleaseWeight()
-			if result != tt.expected {
-				t.Errorf("preReleaseWeight(%s) = %d, want %d", tt.preRelease, result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestVersion_Getters(t *testing.T) {
-	v := NewVersion("v1.2.3-beta+20230101")
-
-	if v.Major() != 1 {
-		t.Errorf("Major() = %d, want 1", v.Major())
-	}
-	if v.Minor() != 2 {
-		t.Errorf("Minor() = %d, want 2", v.Minor())
-	}
-	if v.Patch() != 3 {
-		t.Errorf("Patch() = %d, want 3", v.Patch())
-	}
-	if v.PreRelease() != "beta" {
-		t.Errorf("PreRelease() = %s, want beta", v.PreRelease())
-	}
-	if v.Build() != "20230101" {
-		t.Errorf("Build() = %s, want 20230101", v.Build())
-	}
-	if v.Raw() != "v1.2.3-beta+20230101" {
-		t.Errorf("Raw() = %s, want v1.2.3-beta+20230101", v.Raw())
-	}
-}
-
 func TestVersion_String(t *testing.T) {
 	tests := []struct {
 		input    string
@@ -733,78 +805,6 @@ func TestVersion_String(t *testing.T) {
 			result := v.String()
 			if result != tt.expected {
 				t.Errorf("String() = %s, want %s", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestVersion_Clean(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"v1.2.3", "1.2.3"},
-		{"v.1.2.3", "1.2.3"},
-		{"1.2.3-5-gabcdef", "1.2.3"},
-		{"1.2.3-alpha", "1.2.3-alpha"},
-		{"1.2.3-beta+20230101", "1.2.3-beta+20230101"},
-		{"invalid", "invalid"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			v := NewVersion(tt.input)
-			result := v.Clean()
-			if result != tt.expected {
-				t.Errorf("Clean() = %s, want %s", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestVersion_FullString(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"v1.2.3", "1.2.3"},
-		{"1.2.3-alpha", "1.2.3-alpha"},
-		{"1.2.3-beta+20230101", "1.2.3-beta+20230101"},
-		{"v1.2.3-5-gabcdef", "1.2.3"},
-		{"invalid", "invalid"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			v := NewVersion(tt.input)
-			result := v.FullString()
-			if result != tt.expected {
-				t.Errorf("FullString() = %s, want %s", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestVersion_IsValid(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"1.2.3", true},
-		{"v1.2.3", true},
-		{"1.2.3-alpha", true},
-		{"1.2.3-5-gabcdef", true},
-		{"dev", false},
-		{"", false},
-		{"invalid", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			v := NewVersion(tt.input)
-			result := v.IsValid()
-			if result != tt.expected {
-				t.Errorf("IsValid() = %v, want %v", result, tt.expected)
 			}
 		})
 	}

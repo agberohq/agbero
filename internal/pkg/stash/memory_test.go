@@ -40,7 +40,7 @@ func TestMemoryStoreBasic(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreExpiration(t *testing.T) {
+func TestMemoryStoreClear(t *testing.T) {
 	cfg := &Config{
 		Driver:     "memory",
 		DefaultTTL: 5 * time.Minute,
@@ -53,24 +53,22 @@ func TestMemoryStoreExpiration(t *testing.T) {
 	}
 	defer store.Close()
 
-	entry := &Entry{
-		Body:      []byte("test body"),
-		Headers:   http.Header{},
-		Status:    http.StatusOK,
-		CreatedAt: time.Now(),
+	for i := 0; i < 10; i++ {
+		entry := &Entry{
+			Body:      []byte("test body"),
+			Headers:   http.Header{},
+			Status:    http.StatusOK,
+			CreatedAt: time.Now(),
+		}
+		store.Set(string(rune(i+48)), entry, time.Minute)
 	}
 
-	key := "expire-key"
-	store.Set(key, entry, 100*time.Millisecond)
+	store.Clear()
 
-	if _, ok := store.Get(key); !ok {
-		t.Error("entry should exist immediately")
-	}
-
-	time.Sleep(200 * time.Millisecond)
-
-	if _, ok := store.Get(key); ok {
-		t.Error("entry should have expired")
+	for i := 0; i < 10; i++ {
+		if _, ok := store.Get(string(rune(i + 48))); ok {
+			t.Errorf("key %d should be cleared", i)
+		}
 	}
 }
 
@@ -108,7 +106,7 @@ func TestMemoryStoreDelete(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreClear(t *testing.T) {
+func TestMemoryStoreExpiration(t *testing.T) {
 	cfg := &Config{
 		Driver:     "memory",
 		DefaultTTL: 5 * time.Minute,
@@ -121,22 +119,24 @@ func TestMemoryStoreClear(t *testing.T) {
 	}
 	defer store.Close()
 
-	for i := 0; i < 10; i++ {
-		entry := &Entry{
-			Body:      []byte("test body"),
-			Headers:   http.Header{},
-			Status:    http.StatusOK,
-			CreatedAt: time.Now(),
-		}
-		store.Set(string(rune(i+48)), entry, time.Minute)
+	entry := &Entry{
+		Body:      []byte("test body"),
+		Headers:   http.Header{},
+		Status:    http.StatusOK,
+		CreatedAt: time.Now(),
 	}
 
-	store.Clear()
+	key := "expire-key"
+	store.Set(key, entry, 100*time.Millisecond)
 
-	for i := 0; i < 10; i++ {
-		if _, ok := store.Get(string(rune(i + 48))); ok {
-			t.Errorf("key %d should be cleared", i)
-		}
+	if _, ok := store.Get(key); !ok {
+		t.Error("entry should exist immediately")
+	}
+
+	time.Sleep(200 * time.Millisecond)
+
+	if _, ok := store.Get(key); ok {
+		t.Error("entry should have expired")
 	}
 }
 

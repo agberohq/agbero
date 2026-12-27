@@ -14,24 +14,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/hub/authority"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/load"
 	"github.com/shirou/gopsutil/v3/mem"
 	"github.com/shirou/gopsutil/v3/process"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/hub/authority"
+)
+
+const (
+	Fail Status = "FAIL"
+	Info Status = "INFO"
+	Pass Status = "PASS"
+	Warn Status = "WARN"
 )
 
 // Status is the outcome of one diagnostic check.
 type Status string
-
-const (
-	Pass Status = "PASS"
-	Warn Status = "WARN"
-	Fail Status = "FAIL"
-	Info Status = "INFO"
-)
 
 // Check is one row in the doctor table.
 type Check struct {
@@ -40,13 +41,6 @@ type Check struct {
 	Name   string `json:"name"`
 	Detail string `json:"detail,omitempty"`
 	Fix    string `json:"fix,omitempty"`
-}
-
-// Report is the complete diagnostic result.
-type Report struct {
-	GeneratedAt time.Time `json:"generated_at"`
-	ConfigPath  string    `json:"config_path"`
-	Checks      []Check   `json:"checks"`
 }
 
 // Paths are the resolved filesystem locations the doctor inspects.
@@ -74,14 +68,11 @@ type Options struct {
 	HostError error
 }
 
-// Failed reports whether any check failed.
-func (r *Report) Failed() bool {
-	for _, c := range r.Checks {
-		if c.Status == Fail {
-			return true
-		}
-	}
-	return false
+// Report is the complete diagnostic result.
+type Report struct {
+	GeneratedAt time.Time `json:"generated_at"`
+	ConfigPath  string    `json:"config_path"`
+	Checks      []Check   `json:"checks"`
 }
 
 // Counts returns the number of checks by status.
@@ -101,43 +92,18 @@ func (r *Report) Counts() (pass, warn, fail, info int) {
 	return
 }
 
-func (r *Report) add(area, name string, status Status, detail, fix string) {
-	r.Checks = append(r.Checks, Check{Status: status, Area: area, Name: name, Detail: detail, Fix: fix})
+// Failed reports whether any check failed.
+func (r *Report) Failed() bool {
+	for _, c := range r.Checks {
+		if c.Status == Fail {
+			return true
+		}
+	}
+	return false
 }
 
-// Run executes the doctor checks. Either g or opts.LoadError may be nil; the
-// report records whichever parts could not be inspected.
-func Run(g *alaye.Global, hosts map[string]*alaye.Host, p Paths, opts Options) Report {
-	if opts.LogLines <= 0 {
-		opts.LogLines = 200
-	}
-	if opts.LogLines > 2000 {
-		opts.LogLines = 2000
-	}
-	if opts.Timeout <= 0 {
-		opts.Timeout = 2 * time.Second
-	}
-
-	r := Report{GeneratedAt: time.Now().UTC(), ConfigPath: p.ConfigFile}
-	r.checkConfig(g, hosts, p, opts)
-	if g == nil {
-		return r
-	}
-
-	r.checkStorage(g, p)
-	r.checkProcess(g, p)
-
-	if opts.NoLive {
-		r.add("Live", "Live probes", Info, "skipped (--offline)", "")
-	} else {
-		r.checkPorts(g, hosts, opts)
-		r.checkConnections(g, hosts, opts)
-	}
-
-	r.checkLogs(g, p, opts)
-	r.checkTLS(g, hosts, p)
-	r.checkSystem()
-	return r
+func (r *Report) add(area, name string, status Status, detail, fix string) {
+	r.Checks = append(r.Checks, Check{Status: status, Area: area, Name: name, Detail: detail, Fix: fix})
 }
 
 func (r *Report) checkConfig(g *alaye.Global, hosts map[string]*alaye.Host, p Paths, opts Options) {
@@ -217,74 +183,6 @@ func (r *Report) checkConfig(g *alaye.Global, hosts map[string]*alaye.Host, p Pa
 		fmt.Sprintf("%d host(s), %d route(s), %d backend(s), %d expose(s)", len(hosts), routes, backends, exposes), "")
 }
 
-func (r *Report) checkStorage(g *alaye.Global, p Paths) {
-	r.checkPath("Data directory", p.DataDir, true, true, true)
-	r.checkPath("Hosts directory", p.HostsDir, true, true, true)
-	r.checkPath("Certs directory", p.CertsDir, true, false, true)
-	r.checkPath("Work directory", p.WorkDir, true, false, true)
-	if g.Security.Keeper.Enabled.Active() {
-		r.checkPath("Keeper database", p.KeeperDB, false, false, false)
-	}
-	r.checkDisk(p)
-	r.checkKeeper(g, p)
-}
-
-func (r *Report) checkPath(label, path string, dir, required, writable bool) {
-	area := "Storage"
-	if strings.TrimSpace(path) == "" {
-		if required {
-			r.add(area, label, Fail, "path is empty", "set the path in the storage block")
-		} else {
-			r.add(area, label, Info, "not configured", "")
-		}
-		return
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			if required {
-				r.add(area, label, Fail, path+": missing", "create the directory or fix the storage block")
-			} else {
-				r.add(area, label, Warn, path+": missing", "create it if the feature is enabled")
-			}
-			return
-		}
-		r.add(area, label, Fail, path+": "+err.Error(), "check permissions and the path")
-		return
-	}
-	if dir && !fi.IsDir() {
-		r.add(area, label, Fail, path+": not a directory", "point the setting at a directory")
-		return
-	}
-	detail := fmt.Sprintf("%s (%04o)", path, fi.Mode().Perm())
-	status := Pass
-	fix := ""
-	if fi.Mode().Perm()&0o002 != 0 {
-		status = Warn
-		fix = "remove world-write permission"
-	}
-	if dir && writable {
-		if err := writeProbe(path); err != nil {
-			status = Warn
-			fix = "make the directory writable by the service user"
-			detail += "; not writable: " + err.Error()
-		} else {
-			detail += "; writable"
-		}
-	}
-	r.add(area, label, status, detail, fix)
-}
-
-func writeProbe(dir string) error {
-	name := filepath.Join(dir, fmt.Sprintf(".agbero-doctor-%d", os.Getpid()))
-	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_ = f.Close()
-	return os.Remove(name)
-}
-
 func (r *Report) checkDisk(p Paths) {
 	path := p.DataDir
 	if path == "" {
@@ -333,6 +231,52 @@ func (r *Report) checkKeeper(g *alaye.Global, p Paths) {
 		status, fix = Warn, "move the passphrase out of the data directory (systemd credential, Vault, or manual unlock)"
 	}
 	r.add("Storage", "Keeper", status, detail, fix)
+}
+
+func (r *Report) checkPath(label, path string, dir, required, writable bool) {
+	area := "Storage"
+	if strings.TrimSpace(path) == "" {
+		if required {
+			r.add(area, label, Fail, "path is empty", "set the path in the storage block")
+		} else {
+			r.add(area, label, Info, "not configured", "")
+		}
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if required {
+				r.add(area, label, Fail, path+": missing", "create the directory or fix the storage block")
+			} else {
+				r.add(area, label, Warn, path+": missing", "create it if the feature is enabled")
+			}
+			return
+		}
+		r.add(area, label, Fail, path+": "+err.Error(), "check permissions and the path")
+		return
+	}
+	if dir && !fi.IsDir() {
+		r.add(area, label, Fail, path+": not a directory", "point the setting at a directory")
+		return
+	}
+	detail := fmt.Sprintf("%s (%04o)", path, fi.Mode().Perm())
+	status := Pass
+	fix := ""
+	if fi.Mode().Perm()&0o002 != 0 {
+		status = Warn
+		fix = "remove world-write permission"
+	}
+	if dir && writable {
+		if err := writeProbe(path); err != nil {
+			status = Warn
+			fix = "make the directory writable by the service user"
+			detail += "; not writable: " + err.Error()
+		} else {
+			detail += "; writable"
+		}
+	}
+	r.add(area, label, status, detail, fix)
 }
 
 func (r *Report) checkProcess(g *alaye.Global, p Paths) {
@@ -386,6 +330,18 @@ func (r *Report) checkProcess(g *alaye.Global, p Paths) {
 	}
 }
 
+func (r *Report) checkStorage(g *alaye.Global, p Paths) {
+	r.checkPath("Data directory", p.DataDir, true, true, true)
+	r.checkPath("Hosts directory", p.HostsDir, true, true, true)
+	r.checkPath("Certs directory", p.CertsDir, true, false, true)
+	r.checkPath("Work directory", p.WorkDir, true, false, true)
+	if g.Security.Keeper.Enabled.Active() {
+		r.checkPath("Keeper database", p.KeeperDB, false, false, false)
+	}
+	r.checkDisk(p)
+	r.checkKeeper(g, p)
+}
+
 func (r *Report) checkSystem() {
 	if vm, err := mem.VirtualMemory(); err == nil {
 		status := Pass
@@ -414,13 +370,49 @@ func (r *Report) checkSystem() {
 	r.add("System", "Runtime", Info, fmt.Sprintf("%s on %s/%s; %d CPU(s)", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU()), "")
 }
 
-func sortedHostKeys(hosts map[string]*alaye.Host) []string {
-	keys := make([]string, 0, len(hosts))
-	for key := range hosts {
-		keys = append(keys, key)
+// Run executes the doctor checks. Either g or opts.LoadError may be nil; the
+// report records whichever parts could not be inspected.
+func Run(g *alaye.Global, hosts map[string]*alaye.Host, p Paths, opts Options) Report {
+	if opts.LogLines <= 0 {
+		opts.LogLines = 200
 	}
-	sort.Strings(keys)
-	return keys
+	if opts.LogLines > 2000 {
+		opts.LogLines = 2000
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 2 * time.Second
+	}
+
+	r := Report{GeneratedAt: time.Now().UTC(), ConfigPath: p.ConfigFile}
+	r.checkConfig(g, hosts, p, opts)
+	if g == nil {
+		return r
+	}
+
+	r.checkStorage(g, p)
+	r.checkProcess(g, p)
+
+	if opts.NoLive {
+		r.add("Live", "Live probes", Info, "skipped (--offline)", "")
+	} else {
+		r.checkPorts(g, hosts, opts)
+		r.checkConnections(g, hosts, opts)
+	}
+
+	r.checkLogs(g, p, opts)
+	r.checkTLS(g, hosts, p)
+	r.checkSystem()
+	return r
+}
+
+// certModeNeedsFiles reports whether a TLS mode depends on the certs directory.
+func certModeNeedsFiles(mode def.TlsMode) bool {
+	switch mode {
+	case def.ModeLocalNone, "":
+		return false
+	default:
+		return true
+	}
 }
 
 func hostLabel(key string, h *alaye.Host) string {
@@ -428,23 +420,6 @@ func hostLabel(key string, h *alaye.Host) string {
 		return h.Domains[0]
 	}
 	return key
-}
-
-func truncate(s string, n int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if len(s) <= n || n <= 0 {
-		return s
-	}
-	return s[:n-1] + "…"
-}
-
-func limitStrings(in []string, n int) []string {
-	if len(in) <= n {
-		return in
-	}
-	out := append([]string{}, in[:n]...)
-	out = append(out, fmt.Sprintf("(+%d more)", len(in)-n))
-	return out
 }
 
 func humanBytes(n uint64) string {
@@ -460,12 +435,38 @@ func humanBytes(n uint64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// certModeNeedsFiles reports whether a TLS mode depends on the certs directory.
-func certModeNeedsFiles(mode def.TlsMode) bool {
-	switch mode {
-	case def.ModeLocalNone, "":
-		return false
-	default:
-		return true
+func limitStrings(in []string, n int) []string {
+	if len(in) <= n {
+		return in
 	}
+	out := append([]string{}, in[:n]...)
+	out = append(out, fmt.Sprintf("(+%d more)", len(in)-n))
+	return out
+}
+
+func sortedHostKeys(hosts map[string]*alaye.Host) []string {
+	keys := make([]string, 0, len(hosts))
+	for key := range hosts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func truncate(s string, n int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if len(s) <= n || n <= 0 {
+		return s
+	}
+	return s[:n-1] + "…"
+}
+
+func writeProbe(dir string) error {
+	name := filepath.Join(dir, fmt.Sprintf(".agbero-doctor-%d", os.Getpid()))
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return os.Remove(name)
 }

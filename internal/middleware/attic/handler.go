@@ -8,15 +8,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/pkg/stash"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/ll"
 )
 
 const headerXCache = "X-Cache"
+
 const headerXCacheStatus = "X-Cache-Status"
+
+// Option configures optional fields on CacheMiddleware.
+type Option func(*CacheMiddleware)
 
 type CacheMiddleware struct {
 	store            stash.Store
@@ -39,61 +44,11 @@ type CacheMiddleware struct {
 	inFlight sync.Map
 }
 
-// Option configures optional fields on CacheMiddleware.
-type Option func(*CacheMiddleware)
-
-// WithPool provides an accountable jack.Pool for stale-while-revalidate.
-// Pass resource.Background so the pool is properly drained on shutdown.
-func WithPool(pool *jack.Pool) Option {
-	return func(m *CacheMiddleware) { m.pool = pool }
-}
-
-// New builds the cache middleware.
-func New(cfg *alaye.Cache, logger *ll.Logger, opts ...Option) func(http.Handler) http.Handler {
-	if !cfg.Enabled.Active() {
-		return func(next http.Handler) http.Handler { return next }
+func (m *CacheMiddleware) Close() error {
+	if m.store != nil {
+		return m.store.Close()
 	}
-
-	maxCacheable := cfg.MaxCacheableSize
-	if maxCacheable == 0 {
-		maxCacheable = def.CacheMaxBodySize
-	}
-
-	storeCfg := &stash.Config{
-		Driver:           cfg.Driver,
-		DefaultTTL:       cfg.TTL.StdDuration(),
-		MaxItems:         def.DefaultCacheMaxItems,
-		MaxCacheableSize: maxCacheable,
-		Redis:            cfg.Redis,
-		Policy:           &cfg.TTLPolicy,
-	}
-
-	store, err := stash.NewStore(storeCfg)
-	if err != nil {
-		if logger != nil {
-			logger.Error("failed to create cache store", "error", err)
-		}
-		return func(next http.Handler) http.Handler { return next }
-	}
-
-	mw := &CacheMiddleware{
-		store:            store,
-		logger:           logger,
-		flight:           jack.NewFlight(),
-		allowedMethods:   make(map[string]bool, len(cfg.Methods)),
-		enabled:          true,
-		defaultTTL:       cfg.TTL.StdDuration(),
-		keyScope:         cfg.TTLPolicy.KeyScope,
-		maxCacheableSize: maxCacheable,
-		policy:           &cfg.TTLPolicy,
-	}
-	for _, o := range opts {
-		o(mw)
-	}
-	for _, m := range cfg.Methods {
-		mw.allowedMethods[strings.ToUpper(m)] = true
-	}
-	return mw.Handler
+	return nil
 }
 
 func (m *CacheMiddleware) Handler(next http.Handler) http.Handler {
@@ -271,60 +226,77 @@ func (m *CacheMiddleware) revalidate(key string, r *http.Request, next http.Hand
 	}))
 }
 
-func (m *CacheMiddleware) Close() error {
-	if m.store != nil {
-		return m.store.Close()
+type noopResponseWriter struct{}
+
+func (noopResponseWriter) Header() http.Header { return http.Header{} }
+
+func (noopResponseWriter) Write(b []byte) (int, error) { return len(b), nil }
+
+func (noopResponseWriter) WriteHeader(int) {}
+
+// New builds the cache middleware.
+func New(cfg *alaye.Cache, logger *ll.Logger, opts ...Option) func(http.Handler) http.Handler {
+	if !cfg.Enabled.Active() {
+		return func(next http.Handler) http.Handler { return next }
 	}
-	return nil
-}
 
-func setCacheHeaders(w http.ResponseWriter, status string) {
-	w.Header().Set(headerXCache, status)
-	w.Header().Set(headerXCacheStatus, status)
-}
+	maxCacheable := cfg.MaxCacheableSize
+	if maxCacheable == 0 {
+		maxCacheable = def.CacheMaxBodySize
+	}
 
-func parseSurrogateTags(hdr http.Header) []string {
-	var tags []string
-	for _, h := range []string{"Surrogate-Key", "Cache-Tag"} {
-		if v := hdr.Get(h); v != "" {
-			for _, t := range strings.Fields(v) {
-				if t != "" {
-					tags = append(tags, t)
-				}
-			}
+	storeCfg := &stash.Config{
+		Driver:           cfg.Driver,
+		DefaultTTL:       cfg.TTL.StdDuration(),
+		MaxItems:         def.DefaultCacheMaxItems,
+		MaxCacheableSize: maxCacheable,
+		Redis:            cfg.Redis,
+		Policy:           &cfg.TTLPolicy,
+	}
+
+	store, err := stash.NewStore(storeCfg)
+	if err != nil {
+		if logger != nil {
+			logger.Error("failed to create cache store", "error", err)
 		}
+		return func(next http.Handler) http.Handler { return next }
 	}
-	return tags
+
+	mw := &CacheMiddleware{
+		store:            store,
+		logger:           logger,
+		flight:           jack.NewFlight(),
+		allowedMethods:   make(map[string]bool, len(cfg.Methods)),
+		enabled:          true,
+		defaultTTL:       cfg.TTL.StdDuration(),
+		keyScope:         cfg.TTLPolicy.KeyScope,
+		maxCacheableSize: maxCacheable,
+		policy:           &cfg.TTLPolicy,
+	}
+	for _, o := range opts {
+		o(mw)
+	}
+	for _, m := range cfg.Methods {
+		mw.allowedMethods[strings.ToUpper(m)] = true
+	}
+	return mw.Handler
 }
 
-func serveCachedResponse(w http.ResponseWriter, r *http.Request, e *stash.Entry, log *ll.Logger) bool {
-	if !isResponseValidForRequest(e, r) {
-		return false
-	}
-	serveEntry(w, r, e, "HIT", log)
-	return true
+// WithPool provides an accountable jack.Pool for stale-while-revalidate.
+// Pass resource.Background so the pool is properly drained on shutdown.
+func WithPool(pool *jack.Pool) Option {
+	return func(m *CacheMiddleware) { m.pool = pool }
 }
 
-func serveEntry(w http.ResponseWriter, r *http.Request, e *stash.Entry, status string, log *ll.Logger) {
-	setCacheHeaders(w, status)
-	if age := int(time.Since(e.CreatedAt).Seconds()); age >= 0 {
-		w.Header().Set("Age", strconv.Itoa(age))
+func effectiveTTL(hdr http.Header, defaultTTL time.Duration) time.Duration {
+	cc := hdr.Get("Cache-Control")
+	if strings.Contains(cc, "no-store") {
+		return 0
 	}
-	for k, vv := range e.Headers {
-		for _, v := range vv {
-			if k != "Age" && k != headerXCache && k != headerXCacheStatus {
-				w.Header().Add(k, v)
-			}
-		}
+	if maxAge := parseMaxAge(cc); maxAge > 0 {
+		return maxAge
 	}
-	if matchConditionalRequest(r, e) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.WriteHeader(e.Status)
-	if _, err := w.Write(e.Body); err != nil && log != nil {
-		log.Error("failed writing cached response", "error", err)
-	}
+	return defaultTTL
 }
 
 func isRequestCacheable(r *http.Request) bool {
@@ -398,17 +370,6 @@ func matchConditionalRequest(r *http.Request, e *stash.Entry) bool {
 	return false
 }
 
-func effectiveTTL(hdr http.Header, defaultTTL time.Duration) time.Duration {
-	cc := hdr.Get("Cache-Control")
-	if strings.Contains(cc, "no-store") {
-		return 0
-	}
-	if maxAge := parseMaxAge(cc); maxAge > 0 {
-		return maxAge
-	}
-	return defaultTTL
-}
-
 func parseMaxAge(cc string) time.Duration {
 	for _, part := range strings.Split(cc, ",") {
 		part = strings.TrimSpace(part)
@@ -419,6 +380,20 @@ func parseMaxAge(cc string) time.Duration {
 		}
 	}
 	return 0
+}
+
+func parseSurrogateTags(hdr http.Header) []string {
+	var tags []string
+	for _, h := range []string{"Surrogate-Key", "Cache-Tag"} {
+		if v := hdr.Get(h); v != "" {
+			for _, t := range strings.Fields(v) {
+				if t != "" {
+					tags = append(tags, t)
+				}
+			}
+		}
+	}
+	return tags
 }
 
 func removeHopByHopHeaders(hdr http.Header) {
@@ -436,8 +411,37 @@ func removeHopByHopHeaders(hdr http.Header) {
 	hdr.Del("Set-Cookie")
 }
 
-type noopResponseWriter struct{}
+func serveCachedResponse(w http.ResponseWriter, r *http.Request, e *stash.Entry, log *ll.Logger) bool {
+	if !isResponseValidForRequest(e, r) {
+		return false
+	}
+	serveEntry(w, r, e, "HIT", log)
+	return true
+}
 
-func (noopResponseWriter) Header() http.Header         { return http.Header{} }
-func (noopResponseWriter) Write(b []byte) (int, error) { return len(b), nil }
-func (noopResponseWriter) WriteHeader(int)             {}
+func serveEntry(w http.ResponseWriter, r *http.Request, e *stash.Entry, status string, log *ll.Logger) {
+	setCacheHeaders(w, status)
+	if age := int(time.Since(e.CreatedAt).Seconds()); age >= 0 {
+		w.Header().Set("Age", strconv.Itoa(age))
+	}
+	for k, vv := range e.Headers {
+		for _, v := range vv {
+			if k != "Age" && k != headerXCache && k != headerXCacheStatus {
+				w.Header().Add(k, v)
+			}
+		}
+	}
+	if matchConditionalRequest(r, e) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(e.Status)
+	if _, err := w.Write(e.Body); err != nil && log != nil {
+		log.Error("failed writing cached response", "error", err)
+	}
+}
+
+func setCacheHeaders(w http.ResponseWriter, status string) {
+	w.Header().Set(headerXCache, status)
+	w.Header().Set(headerXCacheStatus, status)
+}

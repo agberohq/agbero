@@ -21,14 +21,12 @@ import (
 
 const sipMaxScan = 4096
 
-// sipMatcher implements Matcher for SIP/VoIP traffic.
-type sipMatcher struct{}
-
 func init() {
 	registerMatcher(&sipMatcher{})
 }
 
-func (s *sipMatcher) Name() string { return "sip" }
+// sipMatcher implements Matcher for SIP/VoIP traffic.
+type sipMatcher struct{}
 
 // Match extracts the Call-ID header value from a SIP datagram.
 // Returns ("", false) for non-SIP datagrams or missing Call-ID.
@@ -50,25 +48,13 @@ func (s *sipMatcher) Match(data []byte) (string, bool) {
 	return extractCallID(data[:limit])
 }
 
-// looksLikeSIP does a fast first-byte check to filter non-SIP traffic.
-func looksLikeSIP(data []byte) bool {
-	// SIP methods start with uppercase ASCII letters
-	// SIP responses start with "SIP/"
-	if len(data) < 4 {
-		return false
-	}
-	d := data[:4]
-	// Responses
-	if bytes.HasPrefix(d, []byte("SIP/")) {
-		return true
-	}
-	// Common request methods
-	for _, method := range []string{"INVI", "REG", "BYE", "ACK", "OPT", "CANC", "INFO", "SUBS", "NOTI", "REFE", "MESS", "UPDA", "PUBI"} {
-		if strings.HasPrefix(string(data), method) {
-			return true
-		}
-	}
-	return false
+func (s *sipMatcher) Name() string { return "sip" }
+
+// IsSIP returns true if data looks like a SIP datagram.
+// Exported for tests and health executor.
+func IsSIP(data []byte) bool {
+	_, ok := (&sipMatcher{}).Match(data)
+	return ok
 }
 
 // extractCallID scans the SIP headers for the Call-ID header and
@@ -100,9 +86,23 @@ func extractCallID(data []byte) (string, bool) {
 	return "", false
 }
 
-// IsSIP returns true if data looks like a SIP datagram.
-// Exported for tests and health executor.
-func IsSIP(data []byte) bool {
-	_, ok := (&sipMatcher{}).Match(data)
-	return ok
+// looksLikeSIP does a fast first-byte check to filter non-SIP traffic.
+func looksLikeSIP(data []byte) bool {
+	// SIP methods start with uppercase ASCII letters
+	// SIP responses start with "SIP/"
+	if len(data) < 4 {
+		return false
+	}
+	d := data[:4]
+	// Responses
+	if bytes.HasPrefix(d, []byte("SIP/")) {
+		return true
+	}
+	// Common request methods
+	for _, method := range []string{"INVI", "REG", "BYE", "ACK", "OPT", "CANC", "INFO", "SUBS", "NOTI", "REFE", "MESS", "UPDA", "PUBI"} {
+		if strings.HasPrefix(string(data), method) {
+			return true
+		}
+	}
+	return false
 }

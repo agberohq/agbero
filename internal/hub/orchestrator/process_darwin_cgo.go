@@ -19,9 +19,27 @@ static int call_sandbox_init(const char *profile, uint32_t flags, char **errorbu
 }
 #pragma GCC diagnostic pop
 */
-import "C"
-
 import (
+	/*
+	   #include <sandbox.h>
+	   #include <stdlib.h>
+
+	   #ifndef SANDBOX_NAMED_BUILTIN
+	   #define SANDBOX_NAMED_BUILTIN 2
+	   #endif
+
+	   // Suppress the macOS 10.8 deprecation warning for sandbox_init.
+	   // The API still works; Apple simply never provided a replacement.
+	   #pragma GCC diagnostic push
+	   #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
+	   	static int call_sandbox_init(const char *profile, uint32_t flags, char **errorbuf) {
+	   	    return sandbox_init(profile, flags, errorbuf);
+	   	}
+
+	   #pragma GCC diagnostic pop
+	*/
+	"C"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -31,42 +49,12 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 type jobLimits struct{}
-
-func assignToJob(_ *jobLimits, _ int) error { return nil }
-func cleanupJob(_ *jobLimits)               {}
-
-func setupProcessGroup(cmd *exec.Cmd, dropPrivileges bool) (*jobLimits, error) {
-	attr := &syscall.SysProcAttr{Setpgid: true}
-	if dropPrivileges {
-		attr.Credential = &syscall.Credential{
-			Uid: uint32(65534),
-			Gid: uint32(65534),
-		}
-	}
-	cmd.SysProcAttr = attr
-	return nil, nil
-}
-
-func killProcessGroup(pid int, done <-chan struct{}) error {
-	syscall.Kill(-pid, syscall.SIGTERM)
-	go func() {
-		select {
-		case <-time.After(def.DefaultWorkerPoolSize * time.Second):
-			// Graceful shutdown window elapsed — force-kill the process group.
-			syscall.Kill(-pid, syscall.SIGKILL)
-		case <-done:
-			// cmd.Wait() returned: the process was fully reaped and its PID
-			// returned to the OS pool. Do NOT send SIGKILL — it could hit a
-			// completely unrelated process that inherited this PID.
-		}
-	}()
-	return nil
-}
 
 func applyCgroups(_ int, _ string, _ *ll.Logger) error { return nil }
 
@@ -113,4 +101,36 @@ func applySandbox(workDir string, logger *ll.Logger) error {
 
 	logger.Fields("workDir", workDir).Debug("seatbelt sandbox applied")
 	return nil
+}
+
+func assignToJob(_ *jobLimits, _ int) error { return nil }
+
+func cleanupJob(_ *jobLimits) {}
+
+func killProcessGroup(pid int, done <-chan struct{}) error {
+	syscall.Kill(-pid, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-time.After(def.DefaultWorkerPoolSize * time.Second):
+			// Graceful shutdown window elapsed — force-kill the process group.
+			syscall.Kill(-pid, syscall.SIGKILL)
+		case <-done:
+			// cmd.Wait() returned: the process was fully reaped and its PID
+			// returned to the OS pool. Do NOT send SIGKILL — it could hit a
+			// completely unrelated process that inherited this PID.
+		}
+	}()
+	return nil
+}
+
+func setupProcessGroup(cmd *exec.Cmd, dropPrivileges bool) (*jobLimits, error) {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if dropPrivileges {
+		attr.Credential = &syscall.Credential{
+			Uid: uint32(65534),
+			Gid: uint32(65534),
+		}
+	}
+	cmd.SysProcAttr = attr
+	return nil, nil
 }

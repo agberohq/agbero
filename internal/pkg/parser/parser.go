@@ -11,15 +11,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 // Public API
@@ -31,6 +32,11 @@ type Parser struct {
 
 func NewParser(path string) *Parser {
 	return &Parser{path: path}
+}
+
+// Marshal encodes input as HCL and writes it atomically to p.path.
+func (p *Parser) Marshal(input any) error {
+	return MarshalFile(p.path, input)
 }
 
 // Unmarshal decodes the HCL file at p.path into output.
@@ -49,214 +55,31 @@ func (p *Parser) Unmarshal(output any) error {
 	return newDecoder().decodeHCL(data, filepath.Base(abs), output)
 }
 
-// Marshal encodes input as HCL and writes it atomically to p.path.
-func (p *Parser) Marshal(input any) error {
-	return MarshalFile(p.path, input)
-}
-
-// MarshalBytes encodes input as HCL for display: secrets are hidden. The result
-// must never be stored as a config.
-func MarshalBytes(input any) ([]byte, error) {
-	return newEncoder().encode(input)
-}
-
-// MarshalPrivate encodes input as HCL with its secrets, for writing to disk.
-func MarshalPrivate(input any) ([]byte, error) {
-	return (&encoder{secrets: true}).encode(input)
-}
-
-// Marshal encodes input as HCL, secrets included, and writes it to writer.
-func Marshal(writer io.Writer, input any) error {
-	data, err := MarshalPrivate(input)
-	if err != nil {
-		return fmt.Errorf("encode HCL: %w", err)
-	}
-	_, err = writer.Write(data)
-	return err
-}
-
-// MarshalFile encodes input as HCL, secrets included, and writes it atomically to path.
-func MarshalFile(path string, input any) error {
-	if path == "" {
-		return def.ErrEmptyConfigPath
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolve config path: %w", err)
-	}
-	data, err := MarshalPrivate(input)
-	if err != nil {
-		return fmt.Errorf("encode HCL: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), expect.DirPerm); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-	tmp := abs + ".tmp"
-	if err := os.WriteFile(tmp, data, expect.FilePerm); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := os.Rename(tmp, abs); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename temp config: %w", err)
-	}
-	return nil
-}
-
-// LoadGlobal parses a global config file and validates its version.
-func LoadGlobal(path string) (*alaye.Global, error) {
-	if path == "" {
-		return nil, fmt.Errorf("config path cannot be empty")
-	}
-	var global alaye.Global
-	if err := NewParser(path).Unmarshal(&global); err != nil {
-		return nil, fmt.Errorf("failed to load config from %s: %w", path, err)
-	}
-	if global.Version != def.ConfigFormatVersion {
-		if global.Version < def.ConfigFormatVersion {
-			return nil, fmt.Errorf(
-				"config version mismatch: file v%d, expected v%d. "+
-					"Please update %s to version = %d and restructure 'rate_limits'",
-				global.Version, def.ConfigFormatVersion,
-				filepath.Base(path), def.ConfigFormatVersion,
-			)
-		}
-		return nil, fmt.Errorf(
-			"config version mismatch: file v%d, binary expects v%d. "+
-				"Please update your configuration",
-			global.Version, def.ConfigFormatVersion,
-		)
-	}
-	return &global, nil
-}
-
-// ParseHostConfig parses a host config file.
-func ParseHostConfig(path string) (*alaye.Host, error) {
-	var host alaye.Host
-	if err := NewParser(path).Unmarshal(&host); err != nil {
-		return nil, err
-	}
-	return &host, nil
-}
-
-// ValidateHCL reports whether data is syntactically valid HCL.
-func ValidateHCL(data []byte) error {
-	_, diags := hclsyntax.ParseConfig(data, "<input>", hcl.Pos{Line: 1, Column: 1})
-	if diags.HasErrors() {
-		return fmt.Errorf("HCL syntax error: %s", formatDiagnostics(diags))
-	}
-	return nil
-}
-
 // Decoder
 
 type decoder struct {
 	ctx *hcl.EvalContext
 }
 
-func newDecoder() *decoder {
-	return &decoder{ctx: buildEvalContext()}
-}
-
-func (d *decoder) decodeHCL(data []byte, filename string, output any) error {
-	file, diags := hclsyntax.ParseConfig(data, filename, hcl.Pos{Line: 1, Column: 1})
-	if diags.HasErrors() {
-		return fmt.Errorf("%s: %s", filename, formatDiagnostics(diags))
-	}
-	body, ok := file.Body.(*hclsyntax.Body)
-	if !ok {
-		return fmt.Errorf("%s: unexpected body type", filename)
-	}
-	return d.decodeBody(body, reflect.ValueOf(output))
-}
-
-// validateBodyStructure rejects HCL keys the target struct does not know.
-// Without this, a typo such as username/password placed directly under git is
-// silently discarded, which turns a configuration mistake into a runtime
-// authentication failure. It also catches duplicated single-instance blocks.
-func validateBodyStructure(body *hclsyntax.Body, t reflect.Type) error {
-	attrs := make(map[string]bool)
-	blocks := make(map[string]reflect.Type)
-	for i := range t.NumField() {
-		name, kind := parseTag(t.Field(i).Tag.Get("hcl"))
-		if name == "" || name == "-" {
-			continue
-		}
-		switch kind {
-		case "attr", "optional":
-			attrs[name] = true
-		case "block":
-			blocks[name] = derefType(t.Field(i).Type)
-		}
-	}
-
-	var unknownName string
-	var unknownLine int
-	for name, attr := range body.Attributes {
-		if attrs[name] {
-			continue
-		}
-		line := attr.SrcRange.Start.Line
-		if unknownName == "" || line < unknownLine {
-			unknownName, unknownLine = name, line
-		}
-	}
-	if unknownName != "" {
-		return fmt.Errorf("unknown attribute %q at line %d", unknownName, unknownLine)
-	}
-
-	counts := make(map[string]int)
-	for _, block := range body.Blocks {
-		fieldType, ok := blocks[block.Type]
-		if !ok {
-			return fmt.Errorf("unknown block %q at line %d", block.Type, block.TypeRange.Start.Line)
-		}
-		counts[block.Type]++
-		if counts[block.Type] > 1 && fieldType.Kind() != reflect.Slice {
-			return fmt.Errorf("duplicate block %q at line %d: only one is allowed", block.Type, block.TypeRange.Start.Line)
-		}
-	}
-	return nil
-}
-
-func derefType(t reflect.Type) reflect.Type {
-	for t.Kind() == reflect.Ptr {
-		t = t.Elem()
-	}
-	return t
-}
-
-func (d *decoder) decodeBody(body *hclsyntax.Body, v reflect.Value) error {
+func (d *decoder) applyLabels(labels []string, v reflect.Value) error {
 	v = deref(v)
 	if !v.IsValid() || v.Kind() != reflect.Struct {
 		return nil
 	}
 	t := v.Type()
-	if err := validateBodyStructure(body, t); err != nil {
-		return err
-	}
+	li := 0
 	for i := range t.NumField() {
-		field := v.Field(i)
-		if !field.CanSet() {
+		_, kind := parseTag(t.Field(i).Tag.Get("hcl"))
+		if kind != "label" {
 			continue
 		}
-		ft := t.Field(i)
-		name, kind := parseTag(ft.Tag.Get("hcl"))
-		if name == "" || name == "-" {
-			continue
+		if li >= len(labels) {
+			break
 		}
-		switch kind {
-		case "attr", "optional":
-			if err := d.decodeAttr(body, name, field); err != nil {
-				return fmt.Errorf("attribute %q: %w", name, err)
-			}
-		case "block":
-			if err := d.decodeBlock(body, name, field); err != nil {
-				return fmt.Errorf("block %q: %w", name, err)
-			}
-		case "label":
-			// labels are applied by decodeBlock, not here
+		if f := v.Field(i); f.CanSet() && f.Kind() == reflect.String {
+			f.SetString(labels[li])
 		}
+		li++
 	}
 	return nil
 }
@@ -345,27 +168,51 @@ func (d *decoder) decodeBlockSlice(body *hclsyntax.Body, blockType string, field
 	return nil
 }
 
-func (d *decoder) applyLabels(labels []string, v reflect.Value) error {
+func (d *decoder) decodeBody(body *hclsyntax.Body, v reflect.Value) error {
 	v = deref(v)
 	if !v.IsValid() || v.Kind() != reflect.Struct {
 		return nil
 	}
 	t := v.Type()
-	li := 0
+	if err := validateBodyStructure(body, t); err != nil {
+		return err
+	}
 	for i := range t.NumField() {
-		_, kind := parseTag(t.Field(i).Tag.Get("hcl"))
-		if kind != "label" {
+		field := v.Field(i)
+		if !field.CanSet() {
 			continue
 		}
-		if li >= len(labels) {
-			break
+		ft := t.Field(i)
+		name, kind := parseTag(ft.Tag.Get("hcl"))
+		if name == "" || name == "-" {
+			continue
 		}
-		if f := v.Field(i); f.CanSet() && f.Kind() == reflect.String {
-			f.SetString(labels[li])
+		switch kind {
+		case "attr", "optional":
+			if err := d.decodeAttr(body, name, field); err != nil {
+				return fmt.Errorf("attribute %q: %w", name, err)
+			}
+		case "block":
+			if err := d.decodeBlock(body, name, field); err != nil {
+				return fmt.Errorf("block %q: %w", name, err)
+			}
+		case "label":
+			// labels are applied by decodeBlock, not here
 		}
-		li++
 	}
 	return nil
+}
+
+func (d *decoder) decodeHCL(data []byte, filename string, output any) error {
+	file, diags := hclsyntax.ParseConfig(data, filename, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return fmt.Errorf("%s: %s", filename, formatDiagnostics(diags))
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return fmt.Errorf("%s: unexpected body type", filename)
+	}
+	return d.decodeBody(body, reflect.ValueOf(output))
 }
 
 func (d *decoder) setField(field reflect.Value, val cty.Value) error {
@@ -438,44 +285,6 @@ func (d *decoder) setField(field reflect.Value, val cty.Value) error {
 	return nil
 }
 
-func (d *decoder) setSlice(field reflect.Value, val cty.Value) error {
-	if val.Type() == cty.String {
-		if field.Type().Elem().Kind() == reflect.String {
-			field.Set(reflect.Append(field, reflect.ValueOf(val.AsString())))
-		}
-		return nil
-	}
-	if !val.CanIterateElements() {
-		return fmt.Errorf("cannot iterate %s as slice", val.Type().FriendlyName())
-	}
-	elemKind := field.Type().Elem().Kind()
-	it := val.ElementIterator()
-	for it.Next() {
-		_, v := it.Element()
-		switch elemKind {
-		case reflect.String:
-			s, err := ctyToString(v)
-			if err != nil {
-				return err
-			}
-			elem, err := stringValue(field.Type().Elem(), s)
-			if err != nil {
-				return err
-			}
-			field.Set(reflect.Append(field, elem))
-		case reflect.Int:
-			n, err := ctyToInt64(v)
-			if err != nil {
-				return err
-			}
-			field.Set(reflect.Append(field, reflect.ValueOf(int(n))))
-		default:
-			return fmt.Errorf("unsupported slice element kind %s", elemKind)
-		}
-	}
-	return nil
-}
-
 func (d *decoder) setMap(field reflect.Value, val cty.Value) error {
 	if field.Kind() != reflect.Map {
 		return fmt.Errorf("cannot decode %s into a map", field.Kind())
@@ -514,30 +323,42 @@ func (d *decoder) setMap(field reflect.Value, val cty.Value) error {
 	return nil
 }
 
-// stringValue converts s into a value of type t for map keys/values and slice
-// elements. It must be used instead of reflect.ValueOf(s): Go strings are not
-// assignable to named string types (expect.Value, expect.Address, ...), and
-// SetMapIndex/Append panic on a type mismatch rather than returning an error.
-// Durations arrive as HCL strings ("1h") and land in int64-backed expect.Duration.
-func stringValue(t reflect.Type, s string) (reflect.Value, error) {
-	v := reflect.New(t).Elem()
-	switch t.Kind() {
-	case reflect.String:
-		v.SetString(s)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if d, err := time.ParseDuration(strings.TrimSpace(s)); err == nil {
-			v.SetInt(int64(d))
-			return v, nil
+func (d *decoder) setSlice(field reflect.Value, val cty.Value) error {
+	if val.Type() == cty.String {
+		if field.Type().Elem().Kind() == reflect.String {
+			field.Set(reflect.Append(field, reflect.ValueOf(val.AsString())))
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		v.SetInt(n)
-	default:
-		return reflect.Value{}, fmt.Errorf("unsupported %s element type", t.Kind())
+		return nil
 	}
-	return v, nil
+	if !val.CanIterateElements() {
+		return fmt.Errorf("cannot iterate %s as slice", val.Type().FriendlyName())
+	}
+	elemKind := field.Type().Elem().Kind()
+	it := val.ElementIterator()
+	for it.Next() {
+		_, v := it.Element()
+		switch elemKind {
+		case reflect.String:
+			s, err := ctyToString(v)
+			if err != nil {
+				return err
+			}
+			elem, err := stringValue(field.Type().Elem(), s)
+			if err != nil {
+				return err
+			}
+			field.Set(reflect.Append(field, elem))
+		case reflect.Int:
+			n, err := ctyToInt64(v)
+			if err != nil {
+				return err
+			}
+			field.Set(reflect.Append(field, reflect.ValueOf(int(n))))
+		default:
+			return fmt.Errorf("unsupported slice element kind %s", elemKind)
+		}
+	}
+	return nil
 }
 
 // Encoder
@@ -546,7 +367,21 @@ type encoder struct {
 	secrets bool // write the text of an expect.Value instead of hiding it
 }
 
-func newEncoder() *encoder { return &encoder{} }
+func (e *encoder) blockLabels(v reflect.Value) []string {
+	v = deref(v)
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return nil
+	}
+	var labels []string
+	t := v.Type()
+	for i := range t.NumField() {
+		_, kind := parseTag(t.Field(i).Tag.Get("hcl"))
+		if kind == "label" {
+			labels = append(labels, fmt.Sprintf("%v", v.Field(i).Interface()))
+		}
+	}
+	return labels
+}
 
 func (e *encoder) encode(input any) ([]byte, error) {
 	f := hclwrite.NewEmptyFile()
@@ -554,60 +389,6 @@ func (e *encoder) encode(input any) ([]byte, error) {
 		return nil, err
 	}
 	return f.Bytes(), nil
-}
-
-func (e *encoder) writeStruct(body *hclwrite.Body, v reflect.Value) error {
-	v = deref(v)
-	if !v.IsValid() || v.Kind() != reflect.Struct {
-		return nil
-	}
-	t := v.Type()
-	for i := range t.NumField() {
-		field := v.Field(i)
-		ft := t.Field(i)
-		name, kind := parseTag(ft.Tag.Get("hcl"))
-		if name == "" || name == "-" {
-			continue
-		}
-		switch kind {
-		case "block":
-			omitempty := tagHasOption(ft.Tag.Get("hcl"), "omitempty")
-			if err := e.writeBlock(body, name, field, omitempty); err != nil {
-				return err
-			}
-		case "label":
-			// labels are emitted by writeBlock, not here
-		default: // attr / optional
-			if tok := e.scalarTokens(field); tok != nil {
-				body.SetAttributeRaw(name, tok)
-			}
-		}
-	}
-	return nil
-}
-
-func (e *encoder) writeBlock(body *hclwrite.Body, blockType string, field reflect.Value, omitempty bool) error {
-	fv := deref(field)
-	if !fv.IsValid() {
-		return nil
-	}
-	// Slice of blocks — always write each element (omitempty does not apply to slices)
-	if fv.Kind() == reflect.Slice {
-		for j := range fv.Len() {
-			elem := fv.Index(j)
-			block := body.AppendNewBlock(blockType, e.blockLabels(elem))
-			if err := e.writeStruct(block.Body(), elem); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	// Single block: skip if omitempty and the struct would produce no output
-	if omitempty && e.isEmpty(fv) {
-		return nil
-	}
-	block := body.AppendNewBlock(blockType, e.blockLabels(fv))
-	return e.writeStruct(block.Body(), fv)
 }
 
 // isEmpty reports whether a struct would produce no HCL output.
@@ -652,22 +433,6 @@ func (e *encoder) isEmpty(v reflect.Value) bool {
 		}
 	}
 	return true
-}
-
-func (e *encoder) blockLabels(v reflect.Value) []string {
-	v = deref(v)
-	if !v.IsValid() || v.Kind() != reflect.Struct {
-		return nil
-	}
-	var labels []string
-	t := v.Type()
-	for i := range t.NumField() {
-		_, kind := parseTag(t.Field(i).Tag.Get("hcl"))
-		if kind == "label" {
-			labels = append(labels, fmt.Sprintf("%v", v.Field(i).Interface()))
-		}
-	}
-	return labels
 }
 
 // scalarTokens converts a scalar field to HCL tokens for writing.
@@ -747,26 +512,283 @@ func (e *encoder) scalarTokens(v reflect.Value) hclwrite.Tokens {
 	return nil
 }
 
-// mapElemString renders a map value for HCL output. String-valued maps (env,
-// query, claim maps) are written verbatim: expect.Value.MarshalText redacts
-// everything but secret-store refs, which would corrupt a round-trip. Numeric
-// values go through TextMarshaler so expect.Duration prints as "1h".
-func mapElemString(v reflect.Value) string {
-	if v.Kind() == reflect.String {
-		return v.String()
+func (e *encoder) writeBlock(body *hclwrite.Body, blockType string, field reflect.Value, omitempty bool) error {
+	fv := deref(field)
+	if !fv.IsValid() {
+		return nil
 	}
-	if tm, ok := v.Interface().(interface{ MarshalText() ([]byte, error) }); ok {
-		if text, err := tm.MarshalText(); err == nil {
-			return string(text)
+	// Slice of blocks — always write each element (omitempty does not apply to slices)
+	if fv.Kind() == reflect.Slice {
+		for j := range fv.Len() {
+			elem := fv.Index(j)
+			block := body.AppendNewBlock(blockType, e.blockLabels(elem))
+			if err := e.writeStruct(block.Body(), elem); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Single block: skip if omitempty and the struct would produce no output
+	if omitempty && e.isEmpty(fv) {
+		return nil
+	}
+	block := body.AppendNewBlock(blockType, e.blockLabels(fv))
+	return e.writeStruct(block.Body(), fv)
+}
+
+func (e *encoder) writeStruct(body *hclwrite.Body, v reflect.Value) error {
+	v = deref(v)
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return nil
+	}
+	t := v.Type()
+	for i := range t.NumField() {
+		field := v.Field(i)
+		ft := t.Field(i)
+		name, kind := parseTag(ft.Tag.Get("hcl"))
+		if name == "" || name == "-" {
+			continue
+		}
+		switch kind {
+		case "block":
+			omitempty := tagHasOption(ft.Tag.Get("hcl"), "omitempty")
+			if err := e.writeBlock(body, name, field, omitempty); err != nil {
+				return err
+			}
+		case "label":
+			// labels are emitted by writeBlock, not here
+		default: // attr / optional
+			if tok := e.scalarTokens(field); tok != nil {
+				body.SetAttributeRaw(name, tok)
+			}
 		}
 	}
-	switch v.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(v.Int(), 10)
-	case reflect.Bool:
-		return strconv.FormatBool(v.Bool())
+	return nil
+}
+
+// LoadGlobal parses a global config file and validates its version.
+func LoadGlobal(path string) (*alaye.Global, error) {
+	if path == "" {
+		return nil, fmt.Errorf("config path cannot be empty")
 	}
-	return fmt.Sprintf("%v", v.Interface())
+	var global alaye.Global
+	if err := NewParser(path).Unmarshal(&global); err != nil {
+		return nil, fmt.Errorf("failed to load config from %s: %w", path, err)
+	}
+	if global.Version != def.ConfigFormatVersion {
+		if global.Version < def.ConfigFormatVersion {
+			return nil, fmt.Errorf(
+				"config version mismatch: file v%d, expected v%d. "+
+					"Please update %s to version = %d and restructure 'rate_limits'",
+				global.Version, def.ConfigFormatVersion,
+				filepath.Base(path), def.ConfigFormatVersion,
+			)
+		}
+		return nil, fmt.Errorf(
+			"config version mismatch: file v%d, binary expects v%d. "+
+				"Please update your configuration",
+			global.Version, def.ConfigFormatVersion,
+		)
+	}
+	return &global, nil
+}
+
+// Marshal encodes input as HCL, secrets included, and writes it to writer.
+func Marshal(writer io.Writer, input any) error {
+	data, err := MarshalPrivate(input)
+	if err != nil {
+		return fmt.Errorf("encode HCL: %w", err)
+	}
+	_, err = writer.Write(data)
+	return err
+}
+
+// MarshalBytes encodes input as HCL for display: secrets are hidden. The result
+// must never be stored as a config.
+func MarshalBytes(input any) ([]byte, error) {
+	return newEncoder().encode(input)
+}
+
+// MarshalFile encodes input as HCL, secrets included, and writes it atomically to path.
+func MarshalFile(path string, input any) error {
+	if path == "" {
+		return def.ErrEmptyConfigPath
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve config path: %w", err)
+	}
+	data, err := MarshalPrivate(input)
+	if err != nil {
+		return fmt.Errorf("encode HCL: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), expect.DirPerm); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	tmp := abs + ".tmp"
+	if err := os.WriteFile(tmp, data, expect.FilePerm); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename temp config: %w", err)
+	}
+	return nil
+}
+
+// MarshalPrivate encodes input as HCL with its secrets, for writing to disk.
+func MarshalPrivate(input any) ([]byte, error) {
+	return (&encoder{secrets: true}).encode(input)
+}
+
+// ParseHostConfig parses a host config file.
+func ParseHostConfig(path string) (*alaye.Host, error) {
+	var host alaye.Host
+	if err := NewParser(path).Unmarshal(&host); err != nil {
+		return nil, err
+	}
+	return &host, nil
+}
+
+// ValidateHCL reports whether data is syntactically valid HCL.
+func ValidateHCL(data []byte) error {
+	_, diags := hclsyntax.ParseConfig(data, "<input>", hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return fmt.Errorf("HCL syntax error: %s", formatDiagnostics(diags))
+	}
+	return nil
+}
+
+// buildEvalContext constructs the HCL evaluation context with env vars and
+// standard string functions available inside config files.
+func buildEvalContext() *hcl.EvalContext {
+	envMap := make(map[string]cty.Value)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = cty.StringVal(v)
+		}
+	}
+	var envVal cty.Value
+	if len(envMap) == 0 {
+		envVal = cty.EmptyObjectVal
+	} else {
+		envVal = cty.MapVal(envMap)
+	}
+	return &hcl.EvalContext{
+		Variables: map[string]cty.Value{"env": envVal},
+		Functions: map[string]function.Function{
+			"lower":     stdlib.LowerFunc,
+			"upper":     stdlib.UpperFunc,
+			"trimspace": stdlib.TrimSpaceFunc,
+			"concat":    stdlib.ConcatFunc,
+			"join":      stdlib.JoinFunc,
+			"format":    stdlib.FormatFunc,
+		},
+	}
+}
+
+// ctyToFloat64 converts a cty.Value to float64.
+func ctyToFloat64(val cty.Value) (float64, error) {
+	if val.Type() != cty.Number {
+		return 0, fmt.Errorf("cannot convert %s to float64", val.Type().FriendlyName())
+	}
+	f, _ := val.AsBigFloat().Float64()
+	return f, nil
+}
+
+// ctyToInt64 converts a cty.Value to int64.
+func ctyToInt64(val cty.Value) (int64, error) {
+	if val.Type() != cty.Number {
+		s, err := ctyToString(val)
+		if err != nil {
+			return 0, err
+		}
+		var n int64
+		if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
+			return 0, fmt.Errorf("cannot convert %q to int", s)
+		}
+		return n, nil
+	}
+	n, _ := val.AsBigFloat().Int64()
+	return n, nil
+}
+
+// ctyToString converts a cty.Value to a Go string.
+func ctyToString(val cty.Value) (string, error) {
+	if !val.IsKnown() {
+		return "", nil
+	}
+	switch val.Type() {
+	case cty.String:
+		return val.AsString(), nil
+	case cty.Bool:
+		if val.True() {
+			return "true", nil
+		}
+		return "false", nil
+	case cty.Number:
+		bf := val.AsBigFloat()
+		if bf.IsInt() {
+			n, _ := bf.Int64()
+			return fmt.Sprintf("%d", n), nil
+		}
+		f, _ := bf.Float64()
+		return fmt.Sprintf("%g", f), nil
+	default:
+		return "", fmt.Errorf("cannot convert %s to string", val.Type().FriendlyName())
+	}
+}
+
+// deref follows pointer indirection, returning the zero Value for nil pointers.
+func deref(v reflect.Value) reflect.Value {
+	for v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return reflect.Value{}
+		}
+		v = v.Elem()
+	}
+	return v
+}
+
+func derefType(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t
+}
+
+// formatDiagnostics formats HCL diagnostics into a single error string.
+func formatDiagnostics(diags hcl.Diagnostics) string {
+	var sb strings.Builder
+	for _, d := range diags {
+		if d.Subject != nil {
+			sb.WriteString(fmt.Sprintf("%s:%d,%d: %s; %s\n",
+				d.Subject.Filename,
+				d.Subject.Start.Line,
+				d.Subject.Start.Column,
+				d.Summary,
+				d.Detail,
+			))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s; %s\n", d.Summary, d.Detail))
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// isUnknownAttrDiag reports whether all diagnostics are "unknown attribute"
+// errors, which we silently skip rather than fail on.
+func isUnknownAttrDiag(diags hcl.Diagnostics) bool {
+	for _, d := range diags {
+		if d.Severity == hcl.DiagError &&
+			(strings.Contains(d.Summary, "Unsupported attribute") ||
+				strings.Contains(d.Summary, "Unsuitable value")) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // Shared helpers
@@ -798,15 +820,48 @@ func isZero(v reflect.Value) bool {
 	return false
 }
 
-// deref follows pointer indirection, returning the zero Value for nil pointers.
-func deref(v reflect.Value) reflect.Value {
-	for v.Kind() == reflect.Ptr {
-		if v.IsNil() {
-			return reflect.Value{}
-		}
-		v = v.Elem()
+// mapElemString renders a map value for HCL output. String-valued maps (env,
+// query, claim maps) are written verbatim: expect.Value.MarshalText redacts
+// everything but secret-store refs, which would corrupt a round-trip. Numeric
+// values go through TextMarshaler so expect.Duration prints as "1h".
+func mapElemString(v reflect.Value) string {
+	if v.Kind() == reflect.String {
+		return v.String()
 	}
-	return v
+	if tm, ok := v.Interface().(interface{ MarshalText() ([]byte, error) }); ok {
+		if text, err := tm.MarshalText(); err == nil {
+			return string(text)
+		}
+	}
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(v.Int(), 10)
+	case reflect.Bool:
+		return strconv.FormatBool(v.Bool())
+	}
+	return fmt.Sprintf("%v", v.Interface())
+}
+
+func newDecoder() *decoder {
+	return &decoder{ctx: buildEvalContext()}
+}
+
+func newEncoder() *encoder { return &encoder{} }
+
+// parseDuration accepts Go duration strings ("30s") and bare integers (seconds).
+func parseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return d, nil
+	}
+	var n int64
+	if _, err := fmt.Sscanf(s, "%d", &n); err == nil {
+		return time.Duration(n) * time.Second, nil
+	}
+	return 0, fmt.Errorf("invalid duration %q", s)
 }
 
 // parseTag splits an hcl struct tag into its name and kind.
@@ -821,6 +876,32 @@ func parseTag(tag string) (name, kind string) {
 		kind = parts[1]
 	}
 	return name, kind
+}
+
+// stringValue converts s into a value of type t for map keys/values and slice
+// elements. It must be used instead of reflect.ValueOf(s): Go strings are not
+// assignable to named string types (expect.Value, expect.Address, ...), and
+// SetMapIndex/Append panic on a type mismatch rather than returning an error.
+// Durations arrive as HCL strings ("1h") and land in int64-backed expect.Duration.
+func stringValue(t reflect.Type, s string) (reflect.Value, error) {
+	v := reflect.New(t).Elem()
+	switch t.Kind() {
+	case reflect.String:
+		v.SetString(s)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if d, err := time.ParseDuration(strings.TrimSpace(s)); err == nil {
+			v.SetInt(int64(d))
+			return v, nil
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		v.SetInt(n)
+	default:
+		return reflect.Value{}, fmt.Errorf("unsupported %s element type", t.Kind())
+	}
+	return v, nil
 }
 
 // tagHasOption reports whether an hcl tag contains the given option.
@@ -848,131 +929,51 @@ func textUnmarshaler(field reflect.Value) (encoding.TextUnmarshaler, bool) {
 	return nil, false
 }
 
-// buildEvalContext constructs the HCL evaluation context with env vars and
-// standard string functions available inside config files.
-func buildEvalContext() *hcl.EvalContext {
-	envMap := make(map[string]cty.Value)
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			envMap[k] = cty.StringVal(v)
-		}
-	}
-	var envVal cty.Value
-	if len(envMap) == 0 {
-		envVal = cty.EmptyObjectVal
-	} else {
-		envVal = cty.MapVal(envMap)
-	}
-	return &hcl.EvalContext{
-		Variables: map[string]cty.Value{"env": envVal},
-		Functions: map[string]function.Function{
-			"lower":     stdlib.LowerFunc,
-			"upper":     stdlib.UpperFunc,
-			"trimspace": stdlib.TrimSpaceFunc,
-			"concat":    stdlib.ConcatFunc,
-			"join":      stdlib.JoinFunc,
-			"format":    stdlib.FormatFunc,
-		},
-	}
-}
-
-// parseDuration accepts Go duration strings ("30s") and bare integers (seconds).
-func parseDuration(s string) (time.Duration, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, nil
-	}
-	if d, err := time.ParseDuration(s); err == nil {
-		return d, nil
-	}
-	var n int64
-	if _, err := fmt.Sscanf(s, "%d", &n); err == nil {
-		return time.Duration(n) * time.Second, nil
-	}
-	return 0, fmt.Errorf("invalid duration %q", s)
-}
-
-// isUnknownAttrDiag reports whether all diagnostics are "unknown attribute"
-// errors, which we silently skip rather than fail on.
-func isUnknownAttrDiag(diags hcl.Diagnostics) bool {
-	for _, d := range diags {
-		if d.Severity == hcl.DiagError &&
-			(strings.Contains(d.Summary, "Unsupported attribute") ||
-				strings.Contains(d.Summary, "Unsuitable value")) {
+// validateBodyStructure rejects HCL keys the target struct does not know.
+// Without this, a typo such as username/password placed directly under git is
+// silently discarded, which turns a configuration mistake into a runtime
+// authentication failure. It also catches duplicated single-instance blocks.
+func validateBodyStructure(body *hclsyntax.Body, t reflect.Type) error {
+	attrs := make(map[string]bool)
+	blocks := make(map[string]reflect.Type)
+	for i := range t.NumField() {
+		name, kind := parseTag(t.Field(i).Tag.Get("hcl"))
+		if name == "" || name == "-" {
 			continue
 		}
-		return false
+		switch kind {
+		case "attr", "optional":
+			attrs[name] = true
+		case "block":
+			blocks[name] = derefType(t.Field(i).Type)
+		}
 	}
-	return true
-}
 
-// formatDiagnostics formats HCL diagnostics into a single error string.
-func formatDiagnostics(diags hcl.Diagnostics) string {
-	var sb strings.Builder
-	for _, d := range diags {
-		if d.Subject != nil {
-			sb.WriteString(fmt.Sprintf("%s:%d,%d: %s; %s\n",
-				d.Subject.Filename,
-				d.Subject.Start.Line,
-				d.Subject.Start.Column,
-				d.Summary,
-				d.Detail,
-			))
-		} else {
-			sb.WriteString(fmt.Sprintf("%s; %s\n", d.Summary, d.Detail))
+	var unknownName string
+	var unknownLine int
+	for name, attr := range body.Attributes {
+		if attrs[name] {
+			continue
+		}
+		line := attr.SrcRange.Start.Line
+		if unknownName == "" || line < unknownLine {
+			unknownName, unknownLine = name, line
 		}
 	}
-	return strings.TrimSpace(sb.String())
-}
+	if unknownName != "" {
+		return fmt.Errorf("unknown attribute %q at line %d", unknownName, unknownLine)
+	}
 
-// ctyToString converts a cty.Value to a Go string.
-func ctyToString(val cty.Value) (string, error) {
-	if !val.IsKnown() {
-		return "", nil
-	}
-	switch val.Type() {
-	case cty.String:
-		return val.AsString(), nil
-	case cty.Bool:
-		if val.True() {
-			return "true", nil
+	counts := make(map[string]int)
+	for _, block := range body.Blocks {
+		fieldType, ok := blocks[block.Type]
+		if !ok {
+			return fmt.Errorf("unknown block %q at line %d", block.Type, block.TypeRange.Start.Line)
 		}
-		return "false", nil
-	case cty.Number:
-		bf := val.AsBigFloat()
-		if bf.IsInt() {
-			n, _ := bf.Int64()
-			return fmt.Sprintf("%d", n), nil
+		counts[block.Type]++
+		if counts[block.Type] > 1 && fieldType.Kind() != reflect.Slice {
+			return fmt.Errorf("duplicate block %q at line %d: only one is allowed", block.Type, block.TypeRange.Start.Line)
 		}
-		f, _ := bf.Float64()
-		return fmt.Sprintf("%g", f), nil
-	default:
-		return "", fmt.Errorf("cannot convert %s to string", val.Type().FriendlyName())
 	}
-}
-
-// ctyToInt64 converts a cty.Value to int64.
-func ctyToInt64(val cty.Value) (int64, error) {
-	if val.Type() != cty.Number {
-		s, err := ctyToString(val)
-		if err != nil {
-			return 0, err
-		}
-		var n int64
-		if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
-			return 0, fmt.Errorf("cannot convert %q to int", s)
-		}
-		return n, nil
-	}
-	n, _ := val.AsBigFloat().Int64()
-	return n, nil
-}
-
-// ctyToFloat64 converts a cty.Value to float64.
-func ctyToFloat64(val cty.Value) (float64, error) {
-	if val.Type() != cty.Number {
-		return 0, fmt.Errorf("cannot convert %s to float64", val.Type().FriendlyName())
-	}
-	f, _ := val.AsBigFloat().Float64()
-	return f, nil
+	return nil
 }

@@ -5,11 +5,12 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/pkg/tunnel"
-	"github.com/olekukonko/errors"
 )
 
 var hopHeaders = []string{
@@ -21,6 +22,11 @@ var hopHeaders = []string{
 	def.HeaderTrailers,
 	def.HeaderTransferEncoding,
 	def.HeaderKeyUpgrade,
+}
+
+type ipRule struct {
+	ip   net.IP
+	cidr *net.IPNet
 }
 
 type ConfigProxy struct {
@@ -77,9 +83,4 @@ func (c ConfigBackend) Validate() error {
 		return errors.New("health registry required")
 	}
 	return nil
-}
-
-type ipRule struct {
-	ip   net.IP
-	cidr *net.IPNet
 }

@@ -4,8 +4,9 @@ import (
 	"net/http"
 	"regexp"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
 // stripRule holds pre-computed prefix stripping data
@@ -25,44 +26,6 @@ type Middleware struct {
 	stripRules   []stripRule
 	rewriteRules []rewriteRule
 	logger       *ll.Logger
-}
-
-// New returns a middleware that rewrites request paths.
-// Optimized for hot path: all work done at construction time.
-func New(logger *ll.Logger, stripPrefixes []string, rewrites []alaye.Rewrite) func(http.Handler) http.Handler {
-	// Fast path: no work needed
-	if len(stripPrefixes) == 0 && len(rewrites) == 0 {
-		return func(next http.Handler) http.Handler { return next }
-	}
-
-	m := &Middleware{
-		logger: logger,
-	}
-
-	// Pre-compile strip rules
-	if len(stripPrefixes) > 0 {
-		m.stripRules = make([]stripRule, len(stripPrefixes))
-		for i, p := range stripPrefixes {
-			m.stripRules[i] = stripRule{prefix: p, length: len(p)}
-		}
-	}
-
-	// Pre-compile and validate rewrite rules
-	if len(rewrites) > 0 {
-		m.rewriteRules = make([]rewriteRule, 0, len(rewrites))
-		for _, r := range rewrites {
-			if r.Regex == nil {
-				logger.Warn("rewrite rule skipped: missing compiled regex", "pattern", r.Pattern)
-				continue
-			}
-			m.rewriteRules = append(m.rewriteRules, rewriteRule{
-				pattern: r.Regex,
-				target:  r.Target,
-			})
-		}
-	}
-
-	return m.handle
 }
 
 func (m *Middleware) handle(next http.Handler) http.Handler {
@@ -109,4 +72,42 @@ func (m *Middleware) handle(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// New returns a middleware that rewrites request paths.
+// Optimized for hot path: all work done at construction time.
+func New(logger *ll.Logger, stripPrefixes []string, rewrites []alaye.Rewrite) func(http.Handler) http.Handler {
+	// Fast path: no work needed
+	if len(stripPrefixes) == 0 && len(rewrites) == 0 {
+		return func(next http.Handler) http.Handler { return next }
+	}
+
+	m := &Middleware{
+		logger: logger,
+	}
+
+	// Pre-compile strip rules
+	if len(stripPrefixes) > 0 {
+		m.stripRules = make([]stripRule, len(stripPrefixes))
+		for i, p := range stripPrefixes {
+			m.stripRules[i] = stripRule{prefix: p, length: len(p)}
+		}
+	}
+
+	// Pre-compile and validate rewrite rules
+	if len(rewrites) > 0 {
+		m.rewriteRules = make([]rewriteRule, 0, len(rewrites))
+		for _, r := range rewrites {
+			if r.Regex == nil {
+				logger.Warn("rewrite rule skipped: missing compiled regex", "pattern", r.Pattern)
+				continue
+			}
+			m.rewriteRules = append(m.rewriteRules, rewriteRule{
+				pattern: r.Regex,
+				target:  r.Target,
+			})
+		}
+	}
+
+	return m.handle
 }

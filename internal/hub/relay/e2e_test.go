@@ -19,6 +19,17 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 )
 
+// burst asserts a run of sequential requests all succeed; a route left bound to
+// a dead session shows up here as a 502 after recovery.
+func burst(t *testing.T, srv *Server, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if code, body := getThrough(t, srv, "/show"); code != http.StatusOK {
+			t.Fatalf("burst request %d: %d %q", i, code, body)
+		}
+	}
+}
+
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -30,17 +41,13 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-func startRelay(t *testing.T, addr string) *Server {
+func getThrough(t *testing.T, srv *Server, path string) (int, string) {
 	t.Helper()
-	srv := NewServer(ServerConfig{
-		Name: "agents", BaseDomain: "relay.test", Listen: addr,
-		TLSConfig: testTLS(t), EnrollToken: "enroll-secret",
-		Policy: alaye.RelayPolicy{AllowHTTP: true},
-	})
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	return srv
+	req := httptest.NewRequest(http.MethodGet, "http://relay.test"+path, nil)
+	req.Host = "relay.test"
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	return rr.Code, strings.TrimSpace(rr.Body.String())
 }
 
 func startAgent(t *testing.T, relayAddr, local, agent string, pool int) (context.CancelFunc, *Client) {
@@ -55,13 +62,17 @@ func startAgent(t *testing.T, relayAddr, local, agent string, pool int) (context
 	return cancel, client
 }
 
-func getThrough(t *testing.T, srv *Server, path string) (int, string) {
+func startRelay(t *testing.T, addr string) *Server {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "http://relay.test"+path, nil)
-	req.Host = "relay.test"
-	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, req)
-	return rr.Code, strings.TrimSpace(rr.Body.String())
+	srv := NewServer(ServerConfig{
+		Name: "agents", BaseDomain: "relay.test", Listen: addr,
+		TLSConfig: testTLS(t), EnrollToken: "enroll-secret",
+		Policy: alaye.RelayPolicy{AllowHTTP: true},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return srv
 }
 
 func waitServed(t *testing.T, srv *Server, path, want string) {
@@ -79,14 +90,77 @@ func waitServed(t *testing.T, srv *Server, path, want string) {
 	}
 }
 
-// burst asserts a run of sequential requests all succeed; a route left bound to
-// a dead session shows up here as a 502 after recovery.
-func burst(t *testing.T, srv *Server, n int) {
-	t.Helper()
+// TestAgentHandlesConcurrentRequests drives more parallel requests than pooled
+// tunnel connections, which is where a single-use pool starves.
+func TestAgentHandlesConcurrentRequests(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	defer local.Close()
+
+	addr := freeAddr(t)
+	srv := startRelay(t, addr)
+	defer func() { _ = srv.Close() }()
+	cancel, _ := startAgent(t, addr, local.URL, "alice", 4)
+	defer cancel()
+	waitServed(t, srv, "/show", "ok")
+
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan string, n)
 	for i := 0; i < n; i++ {
-		if code, body := getThrough(t, srv, "/show"); code != http.StatusOK {
-			t.Fatalf("burst request %d: %d %q", i, code, body)
-		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "http://relay.test/show", nil)
+			req.Host = "relay.test"
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "ok" {
+				errs <- fmt.Sprintf("request %d: %d %q", i, rr.Code, rr.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+}
+
+// TestAgentSessionStaysIdleWithAgberoTarget models the production idle case:
+// the local agbero closes idle local connections after its read-header timeout,
+// and a large pool of tunnel connections sits idle. No session may be replaced
+// and every request after the idle period must still be served.
+func TestAgentSessionStaysIdleWithAgberoTarget(t *testing.T) {
+	local := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	local.Config.ReadHeaderTimeout = time.Second
+	local.StartTLS()
+	defer local.Close()
+
+	addr := freeAddr(t)
+	srv := startRelay(t, addr)
+	defer func() { _ = srv.Close() }()
+	cancel, _ := startAgent(t, addr, local.URL, "alice", 8)
+	defer cancel()
+	waitServed(t, srv, "/show", "ok")
+
+	// Idle for several multiples of the local read-header timeout.
+	time.Sleep(12 * time.Second)
+	waitServed(t, srv, "/show", "ok")
+
+	snap := srv.Snapshot()
+	if len(snap.Agents) != 1 {
+		t.Fatalf("agents = %d, want 1", len(snap.Agents))
+	}
+	if snap.Agents[0].Reconnects != 0 {
+		t.Fatalf("reconnects = %d after idle, want 0 (the session was replaced)", snap.Agents[0].Reconnects)
+	}
+	if snap.Agents[0].LastError != "" {
+		t.Fatalf("last error after idle: %s", snap.Agents[0].LastError)
 	}
 }
 
@@ -153,42 +227,82 @@ func TestAgentSurvivesRepeatedRelayRestarts(t *testing.T) {
 	}
 }
 
-// TestAgentHandlesConcurrentRequests drives more parallel requests than pooled
-// tunnel connections, which is where a single-use pool starves.
-func TestAgentHandlesConcurrentRequests(t *testing.T) {
-	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(20 * time.Millisecond)
-		_, _ = fmt.Fprint(w, "ok")
-	}))
-	defer local.Close()
+// TestHeartbeatPingDoesNotDropRoutes drives a ping through a control session and
+// asserts the registered routes survive; treating a ping as a registration
+// would silently remove every exposure.
+func TestHeartbeatPingDoesNotDropRoutes(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		Name: "agents", BaseDomain: "relay.test",
+		Policy: alaye.RelayPolicy{AllowHTTP: true},
+	})
+	srv.agents = newAgentStore(nil)
 
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+
+	reg := registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}
+	done := make(chan struct{})
+	go func() {
+		srv.handleControl(context.Background(), serverConn, nil, "test", "alice", reg)
+		close(done)
+	}()
+
+	// Consume the registration ack.
+	var ackFrame ack
+	if err := readFrame(clientConn, &ackFrame); err != nil {
+		t.Fatal(err)
+	}
+	if !ackFrame.OK {
+		t.Fatalf("registration rejected: %s", ackFrame.Error)
+	}
+
+	if err := writeFrame(clientConn, registration{Kind: framePing}); err != nil {
+		t.Fatal(err)
+	}
+	var pingAck ack
+	if err := readFrame(clientConn, &pingAck); err != nil {
+		t.Fatal(err)
+	}
+	if !pingAck.OK {
+		t.Fatalf("ping rejected: %s", pingAck.Error)
+	}
+
+	srv.mu.RLock()
+	rt := srv.routes["/show"]
+	srv.mu.RUnlock()
+	if rt == nil {
+		t.Fatal("ping removed the registered route")
+	}
+
+	_ = clientConn.Close()
+	<-done
+}
+
+// TestLegacyAgentGetsUpgradeError documents the wire break: an agent that
+// speaks the old data-connection protocol is told to rebuild instead of
+// silently hanging or being half-served.
+func TestLegacyAgentGetsUpgradeError(t *testing.T) {
 	addr := freeAddr(t)
 	srv := startRelay(t, addr)
 	defer func() { _ = srv.Close() }()
-	cancel, _ := startAgent(t, addr, local.URL, "alice", 4)
-	defer cancel()
-	waitServed(t, srv, "/show", "ok")
 
-	const n = 12
-	var wg sync.WaitGroup
-	errs := make(chan string, n)
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			req := httptest.NewRequest(http.MethodGet, "http://relay.test/show", nil)
-			req.Host = "relay.test"
-			rr := httptest.NewRecorder()
-			srv.ServeHTTP(rr, req)
-			if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "ok" {
-				errs <- fmt.Sprintf("request %d: %d %q", i, rr.Code, rr.Body.String())
-			}
-		}(i)
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	close(errs)
-	for e := range errs {
-		t.Error(e)
+	defer func() { _ = conn.Close() }()
+	if err := writeFrame(conn, hello{Kind: frameControl, Agent: "alice", EnrollToken: "enroll-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	var a ack
+	if err := readFrame(conn, &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.OK {
+		t.Fatal("legacy control connection was accepted")
+	}
+	if !strings.Contains(a.Error, "mux") {
+		t.Fatalf("error = %q, want the mux upgrade message", a.Error)
 	}
 }
 
@@ -267,119 +381,5 @@ func TestRelayStreamsResponseChunks(t *testing.T) {
 	}
 	if got := rr.Body.String(); got != want.String() {
 		t.Fatalf("body = %q, want %q", got, want.String())
-	}
-}
-
-// TestHeartbeatPingDoesNotDropRoutes drives a ping through a control session and
-// asserts the registered routes survive; treating a ping as a registration
-// would silently remove every exposure.
-func TestHeartbeatPingDoesNotDropRoutes(t *testing.T) {
-	srv := NewServer(ServerConfig{
-		Name: "agents", BaseDomain: "relay.test",
-		Policy: alaye.RelayPolicy{AllowHTTP: true},
-	})
-	srv.agents = newAgentStore(nil)
-
-	serverConn, clientConn := net.Pipe()
-	defer func() { _ = clientConn.Close() }()
-
-	reg := registration{Exposes: []registeredExpose{{ID: "show", Path: true}}}
-	done := make(chan struct{})
-	go func() {
-		srv.handleControl(context.Background(), serverConn, nil, "test", "alice", reg)
-		close(done)
-	}()
-
-	// Consume the registration ack.
-	var ackFrame ack
-	if err := readFrame(clientConn, &ackFrame); err != nil {
-		t.Fatal(err)
-	}
-	if !ackFrame.OK {
-		t.Fatalf("registration rejected: %s", ackFrame.Error)
-	}
-
-	if err := writeFrame(clientConn, registration{Kind: framePing}); err != nil {
-		t.Fatal(err)
-	}
-	var pingAck ack
-	if err := readFrame(clientConn, &pingAck); err != nil {
-		t.Fatal(err)
-	}
-	if !pingAck.OK {
-		t.Fatalf("ping rejected: %s", pingAck.Error)
-	}
-
-	srv.mu.RLock()
-	rt := srv.routes["/show"]
-	srv.mu.RUnlock()
-	if rt == nil {
-		t.Fatal("ping removed the registered route")
-	}
-
-	_ = clientConn.Close()
-	<-done
-}
-
-// TestAgentSessionStaysIdleWithAgberoTarget models the production idle case:
-// the local agbero closes idle local connections after its read-header timeout,
-// and a large pool of tunnel connections sits idle. No session may be replaced
-// and every request after the idle period must still be served.
-func TestAgentSessionStaysIdleWithAgberoTarget(t *testing.T) {
-	local := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, "ok")
-	}))
-	local.Config.ReadHeaderTimeout = time.Second
-	local.StartTLS()
-	defer local.Close()
-
-	addr := freeAddr(t)
-	srv := startRelay(t, addr)
-	defer func() { _ = srv.Close() }()
-	cancel, _ := startAgent(t, addr, local.URL, "alice", 8)
-	defer cancel()
-	waitServed(t, srv, "/show", "ok")
-
-	// Idle for several multiples of the local read-header timeout.
-	time.Sleep(12 * time.Second)
-	waitServed(t, srv, "/show", "ok")
-
-	snap := srv.Snapshot()
-	if len(snap.Agents) != 1 {
-		t.Fatalf("agents = %d, want 1", len(snap.Agents))
-	}
-	if snap.Agents[0].Reconnects != 0 {
-		t.Fatalf("reconnects = %d after idle, want 0 (the session was replaced)", snap.Agents[0].Reconnects)
-	}
-	if snap.Agents[0].LastError != "" {
-		t.Fatalf("last error after idle: %s", snap.Agents[0].LastError)
-	}
-}
-
-// TestLegacyAgentGetsUpgradeError documents the wire break: an agent that
-// speaks the old data-connection protocol is told to rebuild instead of
-// silently hanging or being half-served.
-func TestLegacyAgentGetsUpgradeError(t *testing.T) {
-	addr := freeAddr(t)
-	srv := startRelay(t, addr)
-	defer func() { _ = srv.Close() }()
-
-	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := writeFrame(conn, hello{Kind: frameControl, Agent: "alice", EnrollToken: "enroll-secret"}); err != nil {
-		t.Fatal(err)
-	}
-	var a ack
-	if err := readFrame(conn, &a); err != nil {
-		t.Fatal(err)
-	}
-	if a.OK {
-		t.Fatal("legacy control connection was accepted")
-	}
-	if !strings.Contains(a.Error, "mux") {
-		t.Fatalf("error = %q, want the mux upgrade message", a.Error)
 	}
 }

@@ -11,6 +11,58 @@ import (
 	"github.com/agberohq/agbero/internal/pkg/parser"
 )
 
+// The backend drawer must render the sparkline as SVG, not as an inline
+// <script> attached through innerHTML (which never executes).
+func TestBackendSparklineIsInlineSVG(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(adminRoot, "js", "drawer-listeners.js"))
+	if err != nil {
+		t.Skipf("drawer-listeners.js not readable: %v", err)
+	}
+	s := string(src)
+
+	start := strings.Index(s, "function buildBackendHTML")
+	if start < 0 {
+		t.Fatal("buildBackendHTML not found")
+	}
+	end := strings.Index(s[start:], "\nfunction ")
+	if end < 0 {
+		end = len(s) - start
+	}
+	body := s[start : start+end]
+
+	if strings.Contains(body, "<script>") || strings.Contains(body, "innerHTML = buildBackendHTML") {
+		t.Fatal("buildBackendHTML still ships an inline script")
+	}
+	if !strings.Contains(body, "<svg") || !strings.Contains(body, "<polyline") {
+		t.Fatal("buildBackendHTML does not render the sparkline as inline SVG")
+	}
+}
+
+// Host and route health must be derived from the worst child, not hardcoded.
+func TestGraphDerivesHostAndRouteHealth(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(adminRoot, "js", "graph.js"))
+	if err != nil {
+		t.Skipf("graph.js not readable: %v", err)
+	}
+	s := string(src)
+
+	for _, want := range []string{
+		"function worstStatus(",
+		"n.type !== 'route'",
+		"n.type !== 'host'",
+		"n.status = status;",
+		"worstStatus(status, child.status)",
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("graph.js does not derive parent health (missing %q)", want)
+		}
+	}
+	if strings.Contains(s, "addNode(hostname, hostname, 'host', 'ok'") ||
+		strings.Contains(s, "addNode(routeId, path, 'route', 'ok'") {
+		t.Fatal("graph.js still hardcodes host/route health on creation")
+	}
+}
+
 // Fixed guards for the admin UI findings. These are static assertions on the
 // shipped JS: cheap, but they still fail on the obvious regression.
 
@@ -59,31 +111,6 @@ func TestHCLEditorTemplateProducesBackend(t *testing.T) {
 	}
 }
 
-// Host and route health must be derived from the worst child, not hardcoded.
-func TestGraphDerivesHostAndRouteHealth(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join(adminRoot, "js", "graph.js"))
-	if err != nil {
-		t.Skipf("graph.js not readable: %v", err)
-	}
-	s := string(src)
-
-	for _, want := range []string{
-		"function worstStatus(",
-		"n.type !== 'route'",
-		"n.type !== 'host'",
-		"n.status = status;",
-		"worstStatus(status, child.status)",
-	} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("graph.js does not derive parent health (missing %q)", want)
-		}
-	}
-	if strings.Contains(s, "addNode(hostname, hostname, 'host', 'ok'") ||
-		strings.Contains(s, "addNode(routeId, path, 'route', 'ok'") {
-		t.Fatal("graph.js still hardcodes host/route health on creation")
-	}
-}
-
 // The map filter must understand topology cards (`gnode--*`) as well as dots,
 // and the legend must map proxy/proxy-udp/replay to emitted node types.
 func TestMapFiltersUnderstandTopologyAndLegend(t *testing.T) {
@@ -105,63 +132,6 @@ func TestMapFiltersUnderstandTopologyAndLegend(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("map.js filter does not handle %q", want)
 		}
-	}
-}
-
-// The backend drawer must render the sparkline as SVG, not as an inline
-// <script> attached through innerHTML (which never executes).
-func TestBackendSparklineIsInlineSVG(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join(adminRoot, "js", "drawer-listeners.js"))
-	if err != nil {
-		t.Skipf("drawer-listeners.js not readable: %v", err)
-	}
-	s := string(src)
-
-	start := strings.Index(s, "function buildBackendHTML")
-	if start < 0 {
-		t.Fatal("buildBackendHTML not found")
-	}
-	end := strings.Index(s[start:], "\nfunction ")
-	if end < 0 {
-		end = len(s) - start
-	}
-	body := s[start : start+end]
-
-	if strings.Contains(body, "<script>") || strings.Contains(body, "innerHTML = buildBackendHTML") {
-		t.Fatal("buildBackendHTML still ships an inline script")
-	}
-	if !strings.Contains(body, "<svg") || !strings.Contains(body, "<polyline") {
-		t.Fatal("buildBackendHTML does not render the sparkline as inline SVG")
-	}
-}
-
-// Renew and Reload must have listeners; a bare emit is a dead button.
-func TestRenewAndReloadHaveListeners(t *testing.T) {
-	var renewEmits, renewListens, reloadEmits, reloadListens int
-	walk := func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".js") {
-			return nil
-		}
-		data, rerr := os.ReadFile(path)
-		if rerr != nil {
-			return nil
-		}
-		s := string(data)
-		renewEmits += strings.Count(s, "emit('auth:renew:request'")
-		renewListens += strings.Count(s, "listen('auth:renew:request'")
-		reloadEmits += strings.Count(s, "emit('host:reload'")
-		reloadListens += strings.Count(s, "listen('host:reload'")
-		return nil
-	}
-	if werr := filepath.WalkDir(adminRoot, walk); werr != nil {
-		t.Skipf("admin JS not walkable: %v", werr)
-	}
-
-	if renewEmits == 0 || renewListens == 0 {
-		t.Fatalf("auth:renew:request emits=%d listens=%d; want both > 0", renewEmits, renewListens)
-	}
-	if reloadEmits == 0 || reloadListens == 0 {
-		t.Fatalf("host:reload emits=%d listens=%d; want both > 0", reloadEmits, reloadListens)
 	}
 }
 
@@ -194,5 +164,35 @@ func TestMapInfoPanelEscapesConfigValues(t *testing.T) {
 	}
 	if strings.Contains(s, `data-hostname="${node.meta.hostname}"`) {
 		t.Fatal("buildNodeActions still interpolates the raw hostname into an attribute")
+	}
+}
+
+// Renew and Reload must have listeners; a bare emit is a dead button.
+func TestRenewAndReloadHaveListeners(t *testing.T) {
+	var renewEmits, renewListens, reloadEmits, reloadListens int
+	walk := func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".js") {
+			return nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil
+		}
+		s := string(data)
+		renewEmits += strings.Count(s, "emit('auth:renew:request'")
+		renewListens += strings.Count(s, "listen('auth:renew:request'")
+		reloadEmits += strings.Count(s, "emit('host:reload'")
+		reloadListens += strings.Count(s, "listen('host:reload'")
+		return nil
+	}
+	if werr := filepath.WalkDir(adminRoot, walk); werr != nil {
+		t.Skipf("admin JS not walkable: %v", werr)
+	}
+
+	if renewEmits == 0 || renewListens == 0 {
+		t.Fatalf("auth:renew:request emits=%d listens=%d; want both > 0", renewEmits, renewListens)
+	}
+	if reloadEmits == 0 || reloadListens == 0 {
+		t.Fatalf("host:reload emits=%d listens=%d; want both > 0", reloadEmits, reloadListens)
 	}
 }

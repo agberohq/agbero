@@ -5,37 +5,13 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 var (
-	httpRequestsTotal = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "agbero_http_requests_total",
-			Help: "Total number of HTTP requests made.",
-		},
-		[]string{"host", "method", "code"},
-	)
-
-	httpRequestDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "agbero_http_request_duration_seconds",
-			Help:    "HTTP request latency distribution.",
-			Buckets: prometheus.DefBuckets,
-		},
-		[]string{"host", "method"},
-	)
-
-	lastRequestTimestamp = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "agbero_last_request_timestamp_seconds",
-			Help: "Unix timestamp of the last request served per host.",
-		},
-		[]string{"host"},
-	)
-
 	activeConnections = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "agbero_active_connections",
@@ -50,6 +26,31 @@ var (
 			Help: "Total circuit breaker trips per backend",
 		},
 		[]string{"backend", "host"},
+	)
+
+	httpRequestDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "agbero_http_request_duration_seconds",
+			Help:    "HTTP request latency distribution.",
+			Buckets: prometheus.DefBuckets,
+		},
+		[]string{"host", "method"},
+	)
+
+	httpRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agbero_http_requests_total",
+			Help: "Total number of HTTP requests made.",
+		},
+		[]string{"host", "method", "code"},
+	)
+
+	lastRequestTimestamp = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "agbero_last_request_timestamp_seconds",
+			Help: "Unix timestamp of the last request served per host.",
+		},
+		[]string{"host"},
 	)
 )
 

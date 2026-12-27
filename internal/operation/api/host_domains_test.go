@@ -10,9 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/go-chi/chi/v5"
 )
 
 const shopHCL = `# do not remove www
@@ -23,6 +24,32 @@ route "/" {
   }
 }
 `
+
+// assertShopIntact checks both what is served now and what a restart would load.
+func assertShopIntact(t *testing.T, shared *Shared, files []string) {
+	t.Helper()
+	if !slices.Equal(files, []string{"shop.hcl"}) {
+		t.Fatalf("hosts directory = %v, want only shop.hcl", files)
+	}
+	for _, stage := range []string{"in memory", "from disk"} {
+		for _, d := range []string{"shop.test", "www.shop.test"} {
+			if shared.Discovery.Get(d) == nil {
+				t.Fatalf("%s: %s is no longer served", stage, d)
+			}
+		}
+		if err := shared.Discovery.ReloadFull(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func send(r chi.Router, method, url, contentType string, body []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, url, bytes.NewReader(body))
+	req.Header.Set("Content-Type", contentType)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
 
 func setupShop(t *testing.T) (chi.Router, *Shared, func() []string) {
 	t.Helper()
@@ -47,71 +74,6 @@ func setupShop(t *testing.T) (chi.Router, *Shared, func() []string) {
 		}
 		return names
 	}
-}
-
-func send(r chi.Router, method, url, contentType string, body []byte) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, url, bytes.NewReader(body))
-	req.Header.Set("Content-Type", contentType)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	return w
-}
-
-// assertShopIntact checks both what is served now and what a restart would load.
-func assertShopIntact(t *testing.T, shared *Shared, files []string) {
-	t.Helper()
-	if !slices.Equal(files, []string{"shop.hcl"}) {
-		t.Fatalf("hosts directory = %v, want only shop.hcl", files)
-	}
-	for _, stage := range []string{"in memory", "from disk"} {
-		for _, d := range []string{"shop.test", "www.shop.test"} {
-			if shared.Discovery.Get(d) == nil {
-				t.Fatalf("%s: %s is no longer served", stage, d)
-			}
-		}
-		if err := shared.Discovery.ReloadFull(); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestHostEdit_JSONKeepsEveryDomain(t *testing.T) {
-	for name, edit := range map[string]func(*alaye.Host){
-		"as read":        func(*alaye.Host) {},
-		"no domains":     func(h *alaye.Host) { h.Domains = nil },
-		"no source file": func(h *alaye.Host) { h.SourceFile = "" },
-		"other file":     func(h *alaye.Host) { h.SourceFile = "elsewhere.hcl" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			r, shared, files := setupShop(t)
-			var cfg alaye.Host
-			if err := json.Unmarshal(getHostJSON(t, r, "shop.test"), &cfg); err != nil {
-				t.Fatal(err)
-			}
-			if len(cfg.Domains) != 2 {
-				t.Fatalf("GET hides domains: %v", cfg.Domains)
-			}
-			edit(&cfg)
-			body, _ := json.Marshal(map[string]any{"config": cfg})
-			if w := send(r, http.MethodPut, "/discovery/shop.test", "application/json", body); w.Code != http.StatusOK {
-				t.Fatalf("PUT %d: %s", w.Code, w.Body)
-			}
-			assertShopIntact(t, shared, files())
-		})
-	}
-}
-
-// The form saves the HCL that preview rendered.
-func TestHostEdit_PreviewedHCLKeepsEveryDomain(t *testing.T) {
-	r, shared, files := setupShop(t)
-	code, hcl := previewJSON(t, r, "shop.test", getHostJSON(t, r, "shop.test"), false)
-	if code != http.StatusOK || !strings.Contains(string(hcl), "www.shop.test") {
-		t.Fatalf("preview %d dropped a domain:\n%s", code, hcl)
-	}
-	if w := send(r, http.MethodPut, "/discovery/shop.test", "text/plain", hcl); w.Code != http.StatusOK {
-		t.Fatalf("PUT %d: %s", w.Code, w.Body)
-	}
-	assertShopIntact(t, shared, files())
 }
 
 // The safety check behind "Edit in form" must notice a lost domain.
@@ -156,4 +118,43 @@ func TestHostCreate_DoesNotDuplicateOrHijackDomain(t *testing.T) {
 	if got := files(); !slices.Equal(got, []string{"shop.hcl"}) {
 		t.Fatalf("overwrite left a second definition: %v", got)
 	}
+}
+
+func TestHostEdit_JSONKeepsEveryDomain(t *testing.T) {
+	for name, edit := range map[string]func(*alaye.Host){
+		"as read":        func(*alaye.Host) {},
+		"no domains":     func(h *alaye.Host) { h.Domains = nil },
+		"no source file": func(h *alaye.Host) { h.SourceFile = "" },
+		"other file":     func(h *alaye.Host) { h.SourceFile = "elsewhere.hcl" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, shared, files := setupShop(t)
+			var cfg alaye.Host
+			if err := json.Unmarshal(getHostJSON(t, r, "shop.test"), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Domains) != 2 {
+				t.Fatalf("GET hides domains: %v", cfg.Domains)
+			}
+			edit(&cfg)
+			body, _ := json.Marshal(map[string]any{"config": cfg})
+			if w := send(r, http.MethodPut, "/discovery/shop.test", "application/json", body); w.Code != http.StatusOK {
+				t.Fatalf("PUT %d: %s", w.Code, w.Body)
+			}
+			assertShopIntact(t, shared, files())
+		})
+	}
+}
+
+// The form saves the HCL that preview rendered.
+func TestHostEdit_PreviewedHCLKeepsEveryDomain(t *testing.T) {
+	r, shared, files := setupShop(t)
+	code, hcl := previewJSON(t, r, "shop.test", getHostJSON(t, r, "shop.test"), false)
+	if code != http.StatusOK || !strings.Contains(string(hcl), "www.shop.test") {
+		t.Fatalf("preview %d dropped a domain:\n%s", code, hcl)
+	}
+	if w := send(r, http.MethodPut, "/discovery/shop.test", "text/plain", hcl); w.Code != http.StatusOK {
+		t.Fatalf("PUT %d: %s", w.Code, w.Body)
+	}
+	assertShopIntact(t, shared, files())
 }

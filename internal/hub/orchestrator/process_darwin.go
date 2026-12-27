@@ -7,26 +7,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/olekukonko/ll"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 type jobLimits struct{}
 
-func assignToJob(_ *jobLimits, _ int) error { return nil }
-func cleanupJob(_ *jobLimits)               {}
+func applyCgroups(_ int, _ string, _ *ll.Logger) error { return nil }
 
-func setupProcessGroup(cmd *exec.Cmd, dropPrivileges bool) (*jobLimits, error) {
-	attr := &syscall.SysProcAttr{Setpgid: true}
-	if dropPrivileges {
-		attr.Credential = &syscall.Credential{
-			Uid: uint32(65534),
-			Gid: uint32(65534),
-		}
-	}
-	cmd.SysProcAttr = attr
-	return nil, nil
+func applySandbox(_ string, logger *ll.Logger) error {
+	logger.Warn("seatbelt sandbox unavailable: CGo disabled at build time")
+	return nil
 }
+
+func assignToJob(_ *jobLimits, _ int) error { return nil }
+
+func cleanupJob(_ *jobLimits) {}
 
 func killProcessGroup(pid int, done <-chan struct{}) error {
 	syscall.Kill(-pid, syscall.SIGTERM)
@@ -44,9 +41,14 @@ func killProcessGroup(pid int, done <-chan struct{}) error {
 	return nil
 }
 
-func applyCgroups(_ int, _ string, _ *ll.Logger) error { return nil }
-
-func applySandbox(_ string, logger *ll.Logger) error {
-	logger.Warn("seatbelt sandbox unavailable: CGo disabled at build time")
-	return nil
+func setupProcessGroup(cmd *exec.Cmd, dropPrivileges bool) (*jobLimits, error) {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if dropPrivileges {
+		attr.Credential = &syscall.Credential{
+			Uid: uint32(65534),
+			Gid: uint32(65534),
+		}
+	}
+	cmd.SysProcAttr = attr
+	return nil, nil
 }

@@ -8,13 +8,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/middleware/auth"
 	"github.com/agberohq/agbero/internal/middleware/ratelimit"
-	"github.com/golang-jwt/jwt/v5"
 )
+
+// failingSharedState simulates a Redis/cluster backend that is unreachable.
+type failingSharedState struct{}
+
+func (failingSharedState) AllowRateLimit(context.Context, string, int, time.Duration, int) (bool, error) {
+	return false, errors.New("shared state unavailable")
+}
+
+func (failingSharedState) Close() error { return nil }
+
+func (failingSharedState) Increment(context.Context, string, time.Duration) (int64, error) {
+	return 0, errors.New("shared state unavailable")
+}
+
+// Finding: cluster gossip runs unencrypted and unauthenticated when
+// gossip.secret_key is empty — internal/core/alaye/gossip.go:44 treats the key as
+// optional, and internal/hub/cluster/manager.go:79-91 then runs memberlist with no
+// SecretKey and a nil payload cipher. Any host that can reach the gossip port can
+// join and push OpConfig/OpCert/OpSecret payloads.
+func TestBUG_GossipAcceptsEmptySecret(t *testing.T) {
+	g := alaye.Gossip{
+		Enabled:   expect.Active,
+		Port:      7946,
+		SecretKey: "",
+	}
+	if err := g.Validate(); err == nil {
+		t.Fatalf("BUG CONFIRMED: gossip.secret_key is optional — an enabled cluster starts " +
+			"with memberlist running unencrypted and with no membership authentication, so " +
+			"any network peer can join and inject configs, certificates and keeper secrets " +
+			"(alaye/gossip.go:44, hub/cluster/manager.go:79-91).")
+	}
+}
 
 // Finding: jwt_auth.audience is parsed but never enforced —
 // alaye.JWTAuth declares Audience but only uses it for IsZero(), and the JWT
@@ -72,38 +105,6 @@ func TestBUG_JWTAudienceNotEnforced(t *testing.T) {
 			"api-1", "some-other-service")
 	}
 }
-
-// Finding: cluster gossip runs unencrypted and unauthenticated when
-// gossip.secret_key is empty — internal/core/alaye/gossip.go:44 treats the key as
-// optional, and internal/hub/cluster/manager.go:79-91 then runs memberlist with no
-// SecretKey and a nil payload cipher. Any host that can reach the gossip port can
-// join and push OpConfig/OpCert/OpSecret payloads.
-func TestBUG_GossipAcceptsEmptySecret(t *testing.T) {
-	g := alaye.Gossip{
-		Enabled:   expect.Active,
-		Port:      7946,
-		SecretKey: "",
-	}
-	if err := g.Validate(); err == nil {
-		t.Fatalf("BUG CONFIRMED: gossip.secret_key is optional — an enabled cluster starts " +
-			"with memberlist running unencrypted and with no membership authentication, so " +
-			"any network peer can join and inject configs, certificates and keeper secrets " +
-			"(alaye/gossip.go:44, hub/cluster/manager.go:79-91).")
-	}
-}
-
-// failingSharedState simulates a Redis/cluster backend that is unreachable.
-type failingSharedState struct{}
-
-func (failingSharedState) Increment(context.Context, string, time.Duration) (int64, error) {
-	return 0, errors.New("shared state unavailable")
-}
-
-func (failingSharedState) AllowRateLimit(context.Context, string, int, time.Duration, int) (bool, error) {
-	return false, errors.New("shared state unavailable")
-}
-
-func (failingSharedState) Close() error { return nil }
 
 // Finding: distributed rate limiting fails open —
 // the limiter returns true (allow) on any shared-state error, so a Redis outage

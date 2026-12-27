@@ -9,6 +9,21 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
+// Helpers
+
+func countFiles(t *testing.T, dir string) int {
+	t.Helper()
+	count := 0
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		count++
+		return nil
+	})
+	return count
+}
+
 func newTestDisk(t *testing.T) *Disk {
 	t.Helper()
 	dir := t.TempDir()
@@ -19,6 +34,54 @@ func newTestDisk(t *testing.T) *Disk {
 		t.Fatalf("NewDisk: %v", err)
 	}
 	return d
+}
+
+// TestDisk_SafeName_StripsSeparators verifies the belt-and-suspenders safeName
+// hardening independently of the Save guard.
+func TestDisk_SafeName_StripsSeparators(t *testing.T) {
+	d := &Disk{}
+
+	cases := []struct {
+		input string
+		desc  string
+	}{
+		{"../../etc/ld", "unix traversal"},
+		{"foo/bar", "forward slash"},
+		{"foo\\bar", "backslash"},
+		{"*.example.com", "wildcard"},
+	}
+
+	for _, c := range cases {
+		got := d.safeName(c.input)
+		if strings.Contains(got, "/") || strings.Contains(got, "\\") || strings.Contains(got, "..") {
+			t.Errorf("safeName(%q) [%s] = %q still contains dangerous chars", c.input, c.desc, got)
+		}
+		if got == "." || got == ".." {
+			t.Errorf("safeName(%q) [%s] = %q is a dot reference", c.input, c.desc, got)
+		}
+	}
+}
+
+// TestDisk_Save_AllowsLegitDomains ensures the traversal guard does not
+// block legitimate hostname strings.
+func TestDisk_Save_AllowsLegitDomains(t *testing.T) {
+	d := newTestDisk(t)
+
+	legit := []string{
+		"localhost",
+		"admin.localhost",
+		"example.com",
+		"foo.bar.local",
+	}
+
+	certPEM := []byte("FAKE CERT")
+	keyPEM := []byte("FAKE KEY")
+
+	for _, domain := range legit {
+		if err := d.Save(IssuerLocal, domain, certPEM, keyPEM); err != nil {
+			t.Errorf("Save(%q): unexpected error: %v", domain, err)
+		}
+	}
 }
 
 // TestDisk_Save_RejectsTraversal verifies that Disk.Save returns an error for
@@ -51,28 +114,6 @@ func TestDisk_Save_RejectsTraversal(t *testing.T) {
 	}
 }
 
-// TestDisk_Save_AllowsLegitDomains ensures the traversal guard does not
-// block legitimate hostname strings.
-func TestDisk_Save_AllowsLegitDomains(t *testing.T) {
-	d := newTestDisk(t)
-
-	legit := []string{
-		"localhost",
-		"admin.localhost",
-		"example.com",
-		"foo.bar.local",
-	}
-
-	certPEM := []byte("FAKE CERT")
-	keyPEM := []byte("FAKE KEY")
-
-	for _, domain := range legit {
-		if err := d.Save(IssuerLocal, domain, certPEM, keyPEM); err != nil {
-			t.Errorf("Save(%q): unexpected error: %v", domain, err)
-		}
-	}
-}
-
 // TestDisk_Save_RejectsTraversal_NoEscape confirms nothing is written outside
 // the configured cert directory when traversal domains are submitted.
 func TestDisk_Save_RejectsTraversal_NoEscape(t *testing.T) {
@@ -91,32 +132,6 @@ func TestDisk_Save_RejectsTraversal_NoEscape(t *testing.T) {
 	countAfter := countFiles(t, parent)
 	if countAfter != countBefore {
 		t.Errorf("file count in parent changed from %d to %d — possible escape", countBefore, countAfter)
-	}
-}
-
-// TestDisk_SafeName_StripsSeparators verifies the belt-and-suspenders safeName
-// hardening independently of the Save guard.
-func TestDisk_SafeName_StripsSeparators(t *testing.T) {
-	d := &Disk{}
-
-	cases := []struct {
-		input string
-		desc  string
-	}{
-		{"../../etc/ld", "unix traversal"},
-		{"foo/bar", "forward slash"},
-		{"foo\\bar", "backslash"},
-		{"*.example.com", "wildcard"},
-	}
-
-	for _, c := range cases {
-		got := d.safeName(c.input)
-		if strings.Contains(got, "/") || strings.Contains(got, "\\") || strings.Contains(got, "..") {
-			t.Errorf("safeName(%q) [%s] = %q still contains dangerous chars", c.input, c.desc, got)
-		}
-		if got == "." || got == ".." {
-			t.Errorf("safeName(%q) [%s] = %q is a dot reference", c.input, c.desc, got)
-		}
 	}
 }
 
@@ -142,19 +157,4 @@ func TestKeeperStore_Save_RejectsTraversal(t *testing.T) {
 			t.Errorf("KeeperStore.Save(%q): error %q missing 'illegal path'", domain, err)
 		}
 	}
-}
-
-// Helpers
-
-func countFiles(t *testing.T, dir string) int {
-	t.Helper()
-	count := 0
-	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		count++
-		return nil
-	})
-	return count
 }

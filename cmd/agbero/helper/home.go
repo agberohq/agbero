@@ -9,13 +9,14 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kardianos/service"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/hub/tlss/tlsstore"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 	"github.com/agberohq/agbero/internal/setup"
-	"github.com/kardianos/service"
 )
 
 type Home struct {
@@ -178,28 +179,24 @@ func (h *Home) Uninstall(svc service.Service, configPath string, force bool) {
 	u.Render(func() { u.SuccessLine("agbero uninstalled") })
 }
 
-// promptBackup offers a backup before destructive removal.
-// All UI goes through ui.Confirm — huh is never called directly.
-func (h *Home) promptBackup(configPath string, force bool) {
-	if force {
-		h.p.UI().Warn("force mode: skipping backup prompt")
+func (h *Home) deleteBinary() {
+	h.p.UI().Info("removing agbero binary")
+	execPath, err := os.Executable()
+	if err != nil {
+		h.p.UI().Warnf("could not determine binary path: %v", err)
 		return
 	}
-
-	u := ui.New()
-	doBackup, err := u.Confirm(
-		"Create backup before uninstall?",
-		"A backup lets you restore agbero later. The service must be stopped first.",
-	)
-	if err != nil || !doBackup {
-		h.p.UI().Info("backup skipped")
+	resolved, err := filepath.EvalSymlinks(execPath)
+	if err != nil {
+		resolved = execPath
+	}
+	if err := os.Remove(resolved); err != nil {
+		h.p.UI().Warnf("could not remove binary at %s: %v", resolved, err)
+		fmt.Printf("\nManual removal required: rm -f %s\n", resolved)
 		return
 	}
-
-	sys := setup.NewSystem(setup.SystemConfig{Logger: h.p.Logger})
-	if err := sys.Backup(configPath, "", ""); err != nil {
-		h.p.UI().Warnf("backup failed: %v — continuing with uninstall", err)
-	}
+	h.p.UI().Infof("removed binary at %s", resolved)
+	fmt.Println("\nagbero has been completely uninstalled.")
 }
 
 func (h *Home) deleteDataDirectories(configPath string) {
@@ -265,24 +262,31 @@ func (h *Home) deleteDataDirectories(configPath string) {
 	}
 }
 
-func (h *Home) deleteBinary() {
-	h.p.UI().Info("removing agbero binary")
-	execPath, err := os.Executable()
+func (h *Home) open(dir string) error {
+	dir, err := filepath.Abs(dir)
 	if err != nil {
-		h.p.UI().Warnf("could not determine binary path: %v", err)
-		return
+		return fmt.Errorf("failed to resolve path: %w", err)
 	}
-	resolved, err := filepath.EvalSymlinks(execPath)
-	if err != nil {
-		resolved = execPath
+
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case def.Windows:
+		cmd = exec.Command("explorer", dir)
+	case def.Darwin:
+		cmd = exec.Command("open", dir)
+	default:
+		if !zulu.IsDisplayServerRunningLinux() {
+			return fmt.Errorf("no graphical display detected: please open %s manually", dir)
+		}
+		if _, err := exec.LookPath("xdg-open"); err != nil {
+			return fmt.Errorf("xdg-open not found: please open %s manually", dir)
+		}
+		cmd = exec.Command("xdg-open", dir)
 	}
-	if err := os.Remove(resolved); err != nil {
-		h.p.UI().Warnf("could not remove binary at %s: %v", resolved, err)
-		fmt.Printf("\nManual removal required: rm -f %s\n", resolved)
-		return
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to open directory: %w", err)
 	}
-	h.p.UI().Infof("removed binary at %s", resolved)
-	fmt.Println("\nagbero has been completely uninstalled.")
+	return nil
 }
 
 // openTLSStore returns the best available store for uninstall context where
@@ -326,31 +330,28 @@ func (h *Home) openTLSStore(configPath string) tlsstore.Store {
 	return tlsstore.NewMemory()
 }
 
-func (h *Home) open(dir string) error {
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return fmt.Errorf("failed to resolve path: %w", err)
+// promptBackup offers a backup before destructive removal.
+// All UI goes through ui.Confirm — huh is never called directly.
+func (h *Home) promptBackup(configPath string, force bool) {
+	if force {
+		h.p.UI().Warn("force mode: skipping backup prompt")
+		return
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case def.Windows:
-		cmd = exec.Command("explorer", dir)
-	case def.Darwin:
-		cmd = exec.Command("open", dir)
-	default:
-		if !zulu.IsDisplayServerRunningLinux() {
-			return fmt.Errorf("no graphical display detected: please open %s manually", dir)
-		}
-		if _, err := exec.LookPath("xdg-open"); err != nil {
-			return fmt.Errorf("xdg-open not found: please open %s manually", dir)
-		}
-		cmd = exec.Command("xdg-open", dir)
+	u := ui.New()
+	doBackup, err := u.Confirm(
+		"Create backup before uninstall?",
+		"A backup lets you restore agbero later. The service must be stopped first.",
+	)
+	if err != nil || !doBackup {
+		h.p.UI().Info("backup skipped")
+		return
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to open directory: %w", err)
+
+	sys := setup.NewSystem(setup.SystemConfig{Logger: h.p.Logger})
+	if err := sys.Backup(configPath, "", ""); err != nil {
+		h.p.UI().Warnf("backup failed: %v — continuing with uninstall", err)
 	}
-	return nil
 }
 
 func isAgberoTree(dir string) bool {

@@ -11,21 +11,6 @@ import (
 	"github.com/agberohq/agbero/internal/core/def"
 )
 
-// BenchmarkLatencyRecordOnly - baseline mutex contention
-func BenchmarkLatencyRecordOnly(b *testing.B) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		i := 0
-		for pb.Next() {
-			lt.Record(int64(100 + i%900))
-			i++
-		}
-	})
-}
-
 // BenchmarkActivityRecord - full activity lifecycle
 func BenchmarkActivityRecord(b *testing.B) {
 	activity := NewActivity()
@@ -37,6 +22,100 @@ func BenchmarkActivityRecord(b *testing.B) {
 		for pb.Next() {
 			activity.StartRequest()
 			activity.EndRequest(int64(100+i%900), false)
+			i++
+		}
+	})
+}
+
+// BenchmarkBurstPattern simulates traffic spikes
+func BenchmarkBurstPattern(b *testing.B) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Burst of 1000 records
+		var wg sync.WaitGroup
+		for j := range 1000 {
+			wg.Go(func() {
+				lt.Record(int64(100 + j%900))
+			})
+		}
+		wg.Wait()
+	}
+}
+
+// BenchmarkContentionLevels - scaling test
+func BenchmarkContentionLevels(b *testing.B) {
+	for _, workers := range []int{1, 4, 8, 16, 32, 64, 128} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			lt := NewLatency()
+			defer lt.Close()
+
+			var wg sync.WaitGroup
+			recordsPerWorker := b.N / workers
+
+			for range workers {
+				wg.Go(func() {
+					for i := range recordsPerWorker {
+						lt.Record(int64(100 + i%900))
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
+}
+
+// BenchmarkEndToEnd - full request lifecycle
+func BenchmarkEndToEnd(b *testing.B) {
+	reg := NewRegistry()
+	defer reg.Close()
+
+	key := alaye.Key{Addr: "backend1:8080"}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			stats := reg.GetOrRegister(key)
+			stats.Activity.StartRequest()
+			stats.Activity.EndRequest(int64(100+i%900), false)
+			i++
+		}
+	})
+}
+
+// BenchmarkHighChurn simulates rapid goroutine creation/destruction
+// This stresses the mutex more due to cache line bouncing between cores
+func BenchmarkHighChurn(b *testing.B) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			// Each iteration spawns new goroutine to maximize cache line contention
+			done := make(chan struct{})
+			go func() {
+				lt.Record(int64(500))
+				close(done)
+			}()
+			<-done
+		}
+	})
+}
+
+// BenchmarkLatencyRecordOnly - baseline mutex contention
+func BenchmarkLatencyRecordOnly(b *testing.B) {
+	lt := NewLatency()
+	defer lt.Close()
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			lt.Record(int64(100 + i%900))
 			i++
 		}
 	})
@@ -91,68 +170,6 @@ func BenchmarkMixedLoad(b *testing.B) {
 	wg.Wait()
 }
 
-// BenchmarkRegistryGetOrRegister - registry hot path
-func BenchmarkRegistryGetOrRegister(b *testing.B) {
-	reg := NewRegistry()
-	defer reg.Close()
-
-	keys := make([]alaye.Key, 100)
-	for i := range keys {
-		keys[i] = alaye.Key{Addr: fmt.Sprintf("host:%d", i)}
-	}
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		i := 0
-		for pb.Next() {
-			key := keys[i%len(keys)]
-			_ = reg.GetOrRegister(key)
-			i++
-		}
-	})
-}
-
-// BenchmarkEndToEnd - full request lifecycle
-func BenchmarkEndToEnd(b *testing.B) {
-	reg := NewRegistry()
-	defer reg.Close()
-
-	key := alaye.Key{Addr: "backend1:8080"}
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		i := 0
-		for pb.Next() {
-			stats := reg.GetOrRegister(key)
-			stats.Activity.StartRequest()
-			stats.Activity.EndRequest(int64(100+i%900), false)
-			i++
-		}
-	})
-}
-
-// BenchmarkContentionLevels - scaling test
-func BenchmarkContentionLevels(b *testing.B) {
-	for _, workers := range []int{1, 4, 8, 16, 32, 64, 128} {
-		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
-			lt := NewLatency()
-			defer lt.Close()
-
-			var wg sync.WaitGroup
-			recordsPerWorker := b.N / workers
-
-			for range workers {
-				wg.Go(func() {
-					for i := range recordsPerWorker {
-						lt.Record(int64(100 + i%900))
-					}
-				})
-			}
-			wg.Wait()
-		})
-	}
-}
-
 // BenchmarkRealisticLoad simulates actual HTTP handler patterns with goroutine churn
 // This is more realistic: goroutines spawn, do work, record metrics, exit
 func BenchmarkRealisticLoad(b *testing.B) {
@@ -176,42 +193,25 @@ func BenchmarkRealisticLoad(b *testing.B) {
 	}
 }
 
-// BenchmarkHighChurn simulates rapid goroutine creation/destruction
-// This stresses the mutex more due to cache line bouncing between cores
-func BenchmarkHighChurn(b *testing.B) {
-	lt := NewLatency()
-	defer lt.Close()
+// BenchmarkRegistryGetOrRegister - registry hot path
+func BenchmarkRegistryGetOrRegister(b *testing.B) {
+	reg := NewRegistry()
+	defer reg.Close()
+
+	keys := make([]alaye.Key, 100)
+	for i := range keys {
+		keys[i] = alaye.Key{Addr: fmt.Sprintf("host:%d", i)}
+	}
 
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		i := 0
 		for pb.Next() {
-			// Each iteration spawns new goroutine to maximize cache line contention
-			done := make(chan struct{})
-			go func() {
-				lt.Record(int64(500))
-				close(done)
-			}()
-			<-done
+			key := keys[i%len(keys)]
+			_ = reg.GetOrRegister(key)
+			i++
 		}
 	})
-}
-
-// BenchmarkBurstPattern simulates traffic spikes
-func BenchmarkBurstPattern(b *testing.B) {
-	lt := NewLatency()
-	defer lt.Close()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		// Burst of 1000 records
-		var wg sync.WaitGroup
-		for j := range 1000 {
-			wg.Go(func() {
-				lt.Record(int64(100 + j%900))
-			})
-		}
-		wg.Wait()
-	}
 }
 
 // BenchmarkWithWork simulates realistic CPU work between recordings

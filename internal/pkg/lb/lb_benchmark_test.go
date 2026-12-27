@@ -9,57 +9,6 @@ import (
 	"time"
 )
 
-func BenchmarkConsistentHashBuild(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		NewConsistent(10, 150)
-	}
-}
-
-func BenchmarkConsistentHashGet(b *testing.B) {
-	r := NewConsistent(10, 150)
-	keys := make([]uint64, 1000)
-	for i := range keys {
-		keys[i] = rand.Uint64()
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r.Get(keys[i%1000])
-	}
-}
-
-func BenchmarkWeightWheelNext(b *testing.B) {
-	w := NewWheel([]int{1, 2, 3, 4, 5})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		w.Next(uint64(i))
-	}
-}
-
-func BenchmarkWeightWheelSearch(b *testing.B) {
-	w := NewWheel([]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
-	targets := make([]uint64, 1000)
-	for i := range targets {
-		targets[i] = rand.Uint64N(w.total)
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		w.search(targets[i%1000])
-	}
-}
-
-func BenchmarkWeightWheelRandomIndex(b *testing.B) {
-	w := NewWheel([]int{1, 2, 3, 4, 5})
-	r := rand.New(rand.NewPCG(1, 2))
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		w.RandomIndex(r)
-	}
-}
-
 // Benchmarks
 func BenchmarkAdaptivePick(b *testing.B) {
 	backends := []Backend{
@@ -79,26 +28,27 @@ func BenchmarkAdaptivePick(b *testing.B) {
 	}
 }
 
-func BenchmarkStickyPick(b *testing.B) {
-	backends := []Backend{
-		newMockBackend(1, true, 1),
-		newMockBackend(2, true, 1),
-	}
-	base := NewSelector(backends, StrategyRoundRobin)
-
-	extractor := func(r *http.Request) string { return "bench-session" }
-	s := NewSticky(base, time.Hour, extractor)
-	req := httptest.NewRequest("GET", "/", nil)
-
-	b.ResetTimer()
+func BenchmarkConsistentHashBuild(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		s.Pick(req, nil)
+		NewConsistent(10, 150)
 	}
 }
 
-// Algorithms
+func BenchmarkConsistentHashGet(b *testing.B) {
+	r := NewConsistent(10, 150)
+	keys := make([]uint64, 1000)
+	for i := range keys {
+		keys[i] = rand.Uint64()
+	}
 
-func BenchmarkPickRoundRobin(b *testing.B) {
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Get(keys[i%1000])
+	}
+}
+
+// Contention benchmark: concurrent picks
+func BenchmarkPickConcurrent(b *testing.B) {
 	backends := []Backend{
 		newMockBackend(1, true, 1),
 		newMockBackend(2, true, 1),
@@ -106,47 +56,24 @@ func BenchmarkPickRoundRobin(b *testing.B) {
 	}
 	s := NewSelector(backends, StrategyRoundRobin)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = s.Pick(nil, nil)
-	}
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = s.Pick(nil, nil)
+		}
+	})
 }
 
-func BenchmarkPickRandom(b *testing.B) {
+func BenchmarkPickConsistentHash(b *testing.B) {
 	backends := []Backend{
 		newMockBackend(1, true, 1),
 		newMockBackend(2, true, 1),
 		newMockBackend(3, true, 1),
 	}
-	s := NewSelector(backends, StrategyRandom)
+	s := NewSelector(backends, StrategyConsistentHash)
+	keyFunc := func() uint64 { return uint64(b.N) }
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = s.Pick(nil, nil)
-	}
-}
-
-func BenchmarkPickLeastConn(b *testing.B) {
-	backends := []Backend{
-		newMockBackend(1, true, 1),
-		newMockBackend(2, true, 1),
-		newMockBackend(3, true, 1),
-	}
-	s := NewSelector(backends, StrategyLeastConn)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = s.Pick(nil, nil)
-	}
-}
-
-func BenchmarkPickWeightedLeastConn(b *testing.B) {
-	backends := []Backend{
-		newMockBackend(1, true, 10),
-		newMockBackend(2, true, 5),
-		newMockBackend(3, true, 1),
-	}
-	s := NewSelector(backends, StrategyWeightedLeastConn)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = s.Pick(nil, nil)
+		_ = s.Pick(nil, keyFunc)
 	}
 }
 
@@ -165,17 +92,16 @@ func BenchmarkPickIPHash(b *testing.B) {
 	}
 }
 
-func BenchmarkPickURLHash(b *testing.B) {
+func BenchmarkPickLeastConn(b *testing.B) {
 	backends := []Backend{
 		newMockBackend(1, true, 1),
 		newMockBackend(2, true, 1),
 		newMockBackend(3, true, 1),
 	}
-	s := NewSelector(backends, StrategyURLHash)
-	req := httptest.NewRequest("GET", "/api/users", nil)
+	s := NewSelector(backends, StrategyLeastConn)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = s.Pick(req, nil)
+		_ = s.Pick(nil, nil)
 	}
 }
 
@@ -205,17 +131,31 @@ func BenchmarkPickPowerOfTwoChoices(b *testing.B) {
 	}
 }
 
-func BenchmarkPickConsistentHash(b *testing.B) {
+func BenchmarkPickRandom(b *testing.B) {
 	backends := []Backend{
 		newMockBackend(1, true, 1),
 		newMockBackend(2, true, 1),
 		newMockBackend(3, true, 1),
 	}
-	s := NewSelector(backends, StrategyConsistentHash)
-	keyFunc := func() uint64 { return uint64(b.N) }
+	s := NewSelector(backends, StrategyRandom)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = s.Pick(nil, keyFunc)
+		_ = s.Pick(nil, nil)
+	}
+}
+
+// Algorithms
+
+func BenchmarkPickRoundRobin(b *testing.B) {
+	backends := []Backend{
+		newMockBackend(1, true, 1),
+		newMockBackend(2, true, 1),
+		newMockBackend(3, true, 1),
+	}
+	s := NewSelector(backends, StrategyRoundRobin)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = s.Pick(nil, nil)
 	}
 }
 
@@ -236,18 +176,78 @@ func BenchmarkPickRoundRobin_Scale(b *testing.B) {
 	}
 }
 
-// Contention benchmark: concurrent picks
-func BenchmarkPickConcurrent(b *testing.B) {
+func BenchmarkPickURLHash(b *testing.B) {
 	backends := []Backend{
 		newMockBackend(1, true, 1),
 		newMockBackend(2, true, 1),
 		newMockBackend(3, true, 1),
 	}
-	s := NewSelector(backends, StrategyRoundRobin)
+	s := NewSelector(backends, StrategyURLHash)
+	req := httptest.NewRequest("GET", "/api/users", nil)
 	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_ = s.Pick(nil, nil)
-		}
-	})
+	for i := 0; i < b.N; i++ {
+		_ = s.Pick(req, nil)
+	}
+}
+
+func BenchmarkPickWeightedLeastConn(b *testing.B) {
+	backends := []Backend{
+		newMockBackend(1, true, 10),
+		newMockBackend(2, true, 5),
+		newMockBackend(3, true, 1),
+	}
+	s := NewSelector(backends, StrategyWeightedLeastConn)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = s.Pick(nil, nil)
+	}
+}
+
+func BenchmarkStickyPick(b *testing.B) {
+	backends := []Backend{
+		newMockBackend(1, true, 1),
+		newMockBackend(2, true, 1),
+	}
+	base := NewSelector(backends, StrategyRoundRobin)
+
+	extractor := func(r *http.Request) string { return "bench-session" }
+	s := NewSticky(base, time.Hour, extractor)
+	req := httptest.NewRequest("GET", "/", nil)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.Pick(req, nil)
+	}
+}
+
+func BenchmarkWeightWheelNext(b *testing.B) {
+	w := NewWheel([]int{1, 2, 3, 4, 5})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.Next(uint64(i))
+	}
+}
+
+func BenchmarkWeightWheelRandomIndex(b *testing.B) {
+	w := NewWheel([]int{1, 2, 3, 4, 5})
+	r := rand.New(rand.NewPCG(1, 2))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.RandomIndex(r)
+	}
+}
+
+func BenchmarkWeightWheelSearch(b *testing.B) {
+	w := NewWheel([]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+	targets := make([]uint64, 1000)
+	for i := range targets {
+		targets[i] = rand.Uint64N(w.total)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.search(targets[i%1000])
+	}
 }

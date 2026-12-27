@@ -6,10 +6,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/cespare/xxhash/v2"
 	"github.com/olekukonko/mappo"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 type MemoryStore struct {
@@ -34,6 +35,19 @@ func NewMemoryStore(cfg *Config) (*MemoryStore, error) {
 	}, nil
 }
 
+func (s *MemoryStore) Clear() error {
+	s.cache.Clear()
+	return nil
+}
+
+func (s *MemoryStore) Close() error {
+	return s.cache.Close()
+}
+
+func (s *MemoryStore) Delete(key string) {
+	s.cache.Delete(key)
+}
+
 func (s *MemoryStore) Get(key string) (*Entry, bool) {
 	it, ok := s.cache.Load(key)
 	if !ok {
@@ -45,6 +59,22 @@ func (s *MemoryStore) Get(key string) (*Entry, bool) {
 		return nil, false
 	}
 	return entry, true
+}
+
+// PurgeByTag removes all entries whose SurrogateTags contain the given tag.
+func (s *MemoryStore) Purge(tag string) error {
+	var toDelete []string
+	s.cache.Range(func(key string, item *mappo.Item) bool {
+		entry, valid := mappo.GetTyped[*Entry](item)
+		if valid && entry.HasTag(tag) {
+			toDelete = append(toDelete, key)
+		}
+		return true
+	})
+	for _, k := range toDelete {
+		s.cache.Delete(k)
+	}
+	return nil
 }
 
 func (s *MemoryStore) Set(key string, entry *Entry, ttl time.Duration) {
@@ -91,35 +121,6 @@ func (s *MemoryStore) SetWithPolicy(key string, entry *Entry, policy *alaye.TTLP
 		return
 	}
 	s.Set(key, entry, ttl)
-}
-
-func (s *MemoryStore) Delete(key string) {
-	s.cache.Delete(key)
-}
-
-func (s *MemoryStore) Clear() error {
-	s.cache.Clear()
-	return nil
-}
-
-func (s *MemoryStore) Close() error {
-	return s.cache.Close()
-}
-
-// PurgeByTag removes all entries whose SurrogateTags contain the given tag.
-func (s *MemoryStore) Purge(tag string) error {
-	var toDelete []string
-	s.cache.Range(func(key string, item *mappo.Item) bool {
-		entry, valid := mappo.GetTyped[*Entry](item)
-		if valid && entry.HasTag(tag) {
-			toDelete = append(toDelete, key)
-		}
-		return true
-	})
-	for _, k := range toDelete {
-		s.cache.Delete(k)
-	}
-	return nil
 }
 
 // Key builds a cache key from the request, incorporating standard Vary headers

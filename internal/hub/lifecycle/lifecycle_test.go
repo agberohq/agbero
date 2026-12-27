@@ -20,6 +20,28 @@ func TestAdmitRejectedAfterClose(t *testing.T) {
 	}
 }
 
+func TestConcurrentAdmitCloseNeverAdmitsAfterClose(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		c := New()
+		var wg sync.WaitGroup
+		admitted := make(chan bool, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			admitted <- c.Admit()
+		}()
+		c.Close()
+		wg.Wait()
+		if <-admitted {
+			// If Admit won the race, it was admitted before Close; release it.
+			c.Release()
+		}
+		if c.Active() != 0 {
+			t.Fatalf("active = %d after drain", c.Active())
+		}
+	}
+}
+
 func TestWaitDoesNotReportFalseSuccess(t *testing.T) {
 	c := New()
 	if !c.Admit() {
@@ -58,27 +80,5 @@ func TestWaitReturnsAfterDrain(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Wait did not return after Release")
-	}
-}
-
-func TestConcurrentAdmitCloseNeverAdmitsAfterClose(t *testing.T) {
-	for i := 0; i < 200; i++ {
-		c := New()
-		var wg sync.WaitGroup
-		admitted := make(chan bool, 1)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			admitted <- c.Admit()
-		}()
-		c.Close()
-		wg.Wait()
-		if <-admitted {
-			// If Admit won the race, it was admitted before Close; release it.
-			c.Release()
-		}
-		if c.Active() != 0 {
-			t.Fatalf("active = %d after drain", c.Active())
-		}
 	}
 }

@@ -18,17 +18,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/gzip"
-	"github.com/olekukonko/errors"
-
-	"github.com/agberohq/agbero/internal/core/alaye"
-	"github.com/agberohq/agbero/internal/core/def"
-	"github.com/agberohq/agbero/internal/core/zulu"
-	"github.com/agberohq/agbero/internal/hub/cook"
-	"github.com/agberohq/agbero/internal/hub/resource"
-	"github.com/agberohq/agbero/internal/middleware/nonce"
 	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
 	"github.com/dustin/go-humanize"
+	"github.com/klauspost/compress/gzip"
+	"github.com/olekukonko/errors"
 	"github.com/olekukonko/ll"
 	"github.com/olekukonko/mappo"
 	"github.com/yookoala/gofast"
@@ -38,7 +31,22 @@ import (
 	"github.com/yuin/goldmark/parser"
 	goldhtml "github.com/yuin/goldmark/renderer/html"
 	goldtoc "go.abhg.dev/goldmark/toc"
+
+	"github.com/agberohq/agbero/internal/core/alaye"
+	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/zulu"
+	"github.com/agberohq/agbero/internal/hub/cook"
+	"github.com/agberohq/agbero/internal/hub/resource"
+	"github.com/agberohq/agbero/internal/middleware/nonce"
 )
+
+// parsedMDTemplate holds a compiled custom markdown template and the metadata
+// used to decide when it must be re-parsed.
+type parsedMDTemplate struct {
+	tmpl    *template.Template
+	path    string
+	modTime time.Time
+}
 
 type web struct {
 	route            *alaye.Route
@@ -55,14 +63,6 @@ type web struct {
 	// high concurrency is a CPU/disk DoS vector.
 	mdTmplMu    sync.Mutex
 	mdTmplCache *parsedMDTemplate
-}
-
-// parsedMDTemplate holds a compiled custom markdown template and the metadata
-// used to decide when it must be re-parsed.
-type parsedMDTemplate struct {
-	tmpl    *template.Template
-	path    string
-	modTime time.Time
 }
 
 // NewWeb creates a web handler. Existing call sites remain unchanged.
@@ -147,90 +147,6 @@ func NewWebWithNonces(res *resource.Resource, route *alaye.Route, cookMgr *cook.
 	}
 
 	return h
-}
-
-func (h *web) logger() *ll.Logger {
-	return h.res.Logger.Namespace("web")
-}
-
-// servePHP executes a PHP file via FastCGI. It returns true if the request was
-// handled (regardless of the PHP response status), or false if PHP is not
-// configured or the path does not resolve to a regular file.
-func (h *web) servePHP(w http.ResponseWriter, r *http.Request, root *os.Root, rootPath, reqPath string) bool {
-	if h.phpClientFactory == nil {
-		return false
-	}
-	ff, err := root.Open(reqPath)
-	if err != nil {
-		return false
-	}
-	info, serr := ff.Stat()
-	_ = ff.Close()
-	if serr != nil || info.IsDir() {
-		return false
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), phpTimeout)
-	defer cancel()
-
-	safeReq := r.WithContext(ctx)
-	safeReq.Header = sanitizePHPHeaders(r)
-
-	sess := gofast.Chain(
-		gofast.BasicParamsMap,
-		gofast.MapHeader,
-		gofast.MapRemoteHost,
-		gofast.NewPHPFS(rootPath),
-	)(gofast.BasicSession)
-
-	gofast.NewHandler(sess, h.phpClientFactory).ServeHTTP(w, safeReq)
-
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		h.logger().Fields("path", reqPath, "err", ctxErr,
-			"method", r.Method, "ua", r.UserAgent()).Warn("PHP request context expired or cancelled")
-	}
-	return true
-}
-
-// injectNonces generates one nonce per configured endpoint and injects
-// <meta name="agbero-replay-nonce" data-endpoint="..." content="..."> before
-// </head>. Returns buf unchanged when nonce injection is not configured.
-func (h *web) injectNonces(buf *bytes.Buffer) *bytes.Buffer {
-	if !h.route.Web.Nonce.Enabled.Active() || len(h.nonceStores) == 0 {
-		return buf
-	}
-	var tags bytes.Buffer
-	for _, endpoint := range h.route.Web.Nonce.Endpoints {
-		store, ok := h.nonceStores[endpoint]
-		if !ok {
-			continue
-		}
-		nonce, err := store.Generate()
-		if err != nil {
-			h.res.Logger.Fields("endpoint", endpoint, "err", err).Warn("nonce: generate failed")
-			continue
-		}
-		tags.WriteString(`<meta name="agbero-replay-nonce" data-endpoint="`)
-		tags.WriteString(html.EscapeString(endpoint))
-		tags.WriteString(`" content="`)
-		tags.WriteString(html.EscapeString(nonce))
-		tags.WriteString(`">`)
-		tags.WriteByte('\n')
-	}
-	if tags.Len() == 0 {
-		return buf
-	}
-	body := buf.Bytes()
-	idx := bytes.Index(bytes.ToLower(body), []byte("</head>"))
-	if idx < 0 {
-		buf.Write(tags.Bytes())
-		return buf
-	}
-	var out bytes.Buffer
-	out.Write(body[:idx])
-	out.Write(tags.Bytes())
-	out.Write(body[idx:])
-	return &out
 }
 
 func (h *web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -424,216 +340,23 @@ func (h *web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
-func (h *web) serveDynamicGzip(w http.ResponseWriter, r *http.Request, reqPath, cacheKey string, f *os.File, info fs.FileInfo, mimeType string) bool {
-	if info.Size() > def.DynamicGzMaxSize {
-		return false
+func (h *web) buildBreadcrumbs(displayPath string) []crumb {
+	p := strings.Trim(displayPath, "/")
+	if p == "" {
+		return []crumb{{Name: "root", Href: "/"}}
 	}
-
-	cached, ok := dynamicGzCache.Load(cacheKey)
-
-	var entry *dynamicGzEntry
-	if ok {
-		if e, valid := zulu.GetCache[*dynamicGzEntry](cached); valid {
-			if e.modTime.Equal(info.ModTime()) {
-				entry = e
-			}
+	parts := strings.Split(p, "/")
+	out := make([]crumb, 0, len(parts)+1)
+	out = append(out, crumb{Name: "root", Href: "/"})
+	var cur strings.Builder
+	for _, part := range parts {
+		if part == "" {
+			continue
 		}
+		cur.WriteString("/" + part)
+		out = append(out, crumb{Name: part, Href: cur.String() + "/"})
 	}
-
-	if entry == nil {
-		raw, err := io.ReadAll(f)
-		if err != nil {
-			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: read failed")
-			return false
-		}
-
-		var buf bytes.Buffer
-		gz := gzWriterPool.Get().(*gzip.Writer)
-		gz.Reset(&buf)
-		if _, err := gz.Write(raw); err != nil {
-			gz.Close()
-			gzWriterPool.Put(gz)
-			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: compress failed")
-			return false
-		}
-		if err := gz.Close(); err != nil {
-			gzWriterPool.Put(gz)
-			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: flush failed")
-			return false
-		}
-		gzWriterPool.Put(gz)
-
-		entry = &dynamicGzEntry{
-			data:    buf.Bytes(),
-			modTime: info.ModTime(),
-			size:    info.Size(),
-		}
-
-		if len(entry.data) <= dynamicGzMaxCacheSize {
-			dynamicGzCache.StoreTTL(cacheKey, &mappo.Item{Value: entry}, dynamicGzTTL)
-		}
-	}
-
-	if h.setCommonHeaders(w, r, reqPath, entry.modTime, entry.size, true) {
-		return true
-	}
-
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("Content-Encoding", "gzip")
-	w.Header().Add("Vary", "Accept-Encoding")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, reqPath, entry.modTime, bytes.NewReader(entry.data))
-	return true
-}
-
-func (h *web) setCommonHeaders(w http.ResponseWriter, r *http.Request, reqPath string, modTime time.Time, size int64, isGzipVariant bool) (notModified bool) {
-
-	w.Header().Set("Accept-Ranges", "bytes")
-
-	if r.URL.Query().Has("refresh") || h.route.Web.NoCache.Active() {
-		w.Header().Set("Cache-Control", "no-store")
-		if isGzipVariant {
-			w.Header().Add("Vary", "Accept-Encoding")
-		}
-		return false
-	}
-
-	ext := strings.ToLower(filepath.Ext(reqPath))
-
-	var cacheControl string
-	switch {
-	case h.route.Web.CacheControl != "":
-
-		cacheControl = h.route.Web.CacheControl
-	case ext == ".html" || ext == "" || strings.HasSuffix(r.URL.Path, "/"):
-		cacheControl = "public, max-age=0, must-revalidate"
-	case fingerprintRe.FindStringIndex(filepath.Base(reqPath)) != nil:
-		cacheControl = "public, max-age=31536000, immutable"
-	default:
-		cacheControl = "public, max-age=300"
-	}
-	w.Header().Set("Cache-Control", cacheControl)
-
-	if isGzipVariant {
-		w.Header().Add("Vary", "Accept-Encoding")
-	}
-
-	etag := weakETag(reqPath, size, modTime)
-	w.Header().Set("ETag", etag)
-
-	if inm := r.Header.Get("If-None-Match"); inm != "" && ifNoneMatchHas(inm, etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return true
-	}
-	return false
-}
-
-func (h *web) serveMarkdown(w http.ResponseWriter, r *http.Request, root *os.Root, reqPath, browserPath string, info fs.FileInfo) {
-	f, err := root.Open(reqPath)
-	if err != nil {
-		h.logger().Fields("err", err, "path", reqPath).Error("markdown: open failed")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
-
-	src, err := io.ReadAll(io.LimitReader(f, def.WebMarkdownMaxBytes+1))
-	if err != nil {
-		h.logger().Fields("err", err, "path", reqPath).Error("markdown: read failed")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	if int64(len(src)) > def.WebMarkdownMaxBytes {
-		h.logger().Fields("path", reqPath, "limit", def.WebMarkdownMaxBytes).
-			Warn("markdown: file exceeds size limit, refusing to render")
-		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	var mdBuf bytes.Buffer
-	if err := h.mdConverter.Convert(src, &mdBuf); err != nil {
-		h.logger().Fields("err", err, "path", reqPath).Error("markdown: conversion failed")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	if h.route.Web.Markdown.Template != "" {
-		if ok := h.serveMarkdownWithTemplate(w, root, reqPath, info, mdBuf.String()); ok {
-			return
-		}
-		h.logger().Fields("path", reqPath, "template", h.route.Web.Markdown.Template).
-			Warn("markdown: custom template failed, using built-in")
-	}
-
-	data := struct {
-		Title      string
-		Content    template.HTML
-		ModTime    string
-		Breadcrumb []crumb
-	}{
-		Title:      filepath.Base(reqPath),
-		Content:    template.HTML(mdBuf.String()),
-		ModTime:    info.ModTime().Format("2006-01-02 15:04:05"),
-		Breadcrumb: h.buildBreadcrumbs(browserPath),
-	}
-
-	tmpl := mdPageTmpl
-	if h.mdBrowse {
-		tmpl = mdBrowseTmpl
-	}
-
-	var out bytes.Buffer
-	if err := tmpl.Execute(&out, data); err != nil {
-		h.logger().Fields("err", err, "path", reqPath).Error("markdown: template execute failed")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if r.URL.Query().Has("refresh") {
-		w.Header().Set("Cache-Control", "no-store")
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
-	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out.Bytes())
-}
-
-func (h *web) serveMarkdownWithTemplate(w http.ResponseWriter, root *os.Root, reqPath string, info fs.FileInfo, htmlContent string) bool {
-	tmpl, ok := h.cachedMDTemplate(root)
-	if !ok {
-		return false
-	}
-
-	data := struct {
-		Title   string
-		Content template.HTML
-		Path    string
-		ModTime string
-	}{
-		Title:   filepath.Base(reqPath),
-		Content: template.HTML(htmlContent),
-		Path:    reqPath,
-		ModTime: info.ModTime().Format("2006-01-02 15:04:05"),
-	}
-
-	var out bytes.Buffer
-	if err := tmpl.Execute(&out, data); err != nil {
-		h.logger().Fields("err", err, "template", h.route.Web.Markdown.Template).
-			Warn("markdown: custom template execute failed")
-		return false
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out.Bytes())
-	return true
+	return out
 }
 
 // cachedMDTemplate returns the compiled custom markdown template, re-parsing
@@ -691,6 +414,183 @@ func (h *web) cachedMDTemplate(root *os.Root) (*template.Template, bool) {
 		modTime: modTime,
 	}
 	return tmpl, true
+}
+
+func (h *web) getIndices() []string {
+	if len(h.route.Web.Index) > 0 {
+		return h.route.Web.Index
+	}
+	if h.route.Web.PHP.Enabled.Active() {
+		return []string{"index.php", "index.html"}
+	}
+	return []string{"index.html"}
+}
+
+func (h *web) gzMayExist(cacheKey string) bool {
+	it, ok := gzExistsCache.Load(cacheKey)
+	if !ok {
+		return true
+	}
+	v, ok := zulu.GetCache[bool](it)
+	if !ok {
+		return true
+	}
+	return v
+}
+
+func (h *web) gzSetExists(cacheKey string, exists bool) {
+	jitter := time.Duration(time.Now().UnixNano()%int64(5*time.Second)) - 2500*time.Millisecond
+	ttl := max(gzCacheTTL+jitter, time.Second)
+	gzExistsCache.StoreTTL(cacheKey, &mappo.Item{Value: exists}, ttl)
+}
+
+func (h *web) handleOpenError(w http.ResponseWriter, r *http.Request, root *os.Root, rootPath, reqPath string, err error) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if h.route.Web.SPA.Active() {
+			for _, idxName := range h.getIndices() {
+				indexFile, iErr := root.Open(idxName)
+				if iErr == nil {
+					iInfo, sErr := indexFile.Stat()
+					if sErr == nil && !iInfo.IsDir() {
+						defer indexFile.Close()
+
+						// If the SPA fallback index is a PHP file, execute it
+						// via FastCGI instead of serving it as raw static content.
+						if strings.HasSuffix(strings.ToLower(idxName), ".php") {
+							if h.servePHP(w, r, root, rootPath, idxName) {
+								return
+							}
+						}
+
+						mt := getMimeType(idxName)
+						if mt == "" {
+							mt = "text/html; charset=utf-8"
+						}
+						w.Header().Set("Content-Type", mt)
+						w.Header().Set("Cache-Control", "no-cache")
+						http.ServeContent(w, r, idxName, iInfo.ModTime(), indexFile)
+						return
+					}
+					indexFile.Close()
+				}
+			}
+		}
+		http.Error(w, "Not Found", http.StatusNotFound)
+
+	case errors.Is(err, fs.ErrPermission):
+		h.logger().Fields("path", reqPath, "method", r.Method, "ua", r.UserAgent()).
+			Warn("permission denied serving file")
+		http.Error(w, "Forbidden", http.StatusForbidden)
+
+	default:
+		h.logger().Fields("err", err, "path", reqPath, "method", r.Method).
+			Error("unexpected error opening file")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
+}
+
+// injectNonces generates one nonce per configured endpoint and injects
+// <meta name="agbero-replay-nonce" data-endpoint="..." content="..."> before
+// </head>. Returns buf unchanged when nonce injection is not configured.
+func (h *web) injectNonces(buf *bytes.Buffer) *bytes.Buffer {
+	if !h.route.Web.Nonce.Enabled.Active() || len(h.nonceStores) == 0 {
+		return buf
+	}
+	var tags bytes.Buffer
+	for _, endpoint := range h.route.Web.Nonce.Endpoints {
+		store, ok := h.nonceStores[endpoint]
+		if !ok {
+			continue
+		}
+		nonce, err := store.Generate()
+		if err != nil {
+			h.res.Logger.Fields("endpoint", endpoint, "err", err).Warn("nonce: generate failed")
+			continue
+		}
+		tags.WriteString(`<meta name="agbero-replay-nonce" data-endpoint="`)
+		tags.WriteString(html.EscapeString(endpoint))
+		tags.WriteString(`" content="`)
+		tags.WriteString(html.EscapeString(nonce))
+		tags.WriteString(`">`)
+		tags.WriteByte('\n')
+	}
+	if tags.Len() == 0 {
+		return buf
+	}
+	body := buf.Bytes()
+	idx := bytes.Index(bytes.ToLower(body), []byte("</head>"))
+	if idx < 0 {
+		buf.Write(tags.Bytes())
+		return buf
+	}
+	var out bytes.Buffer
+	out.Write(body[:idx])
+	out.Write(tags.Bytes())
+	out.Write(body[idx:])
+	return &out
+}
+
+func (h *web) logger() *ll.Logger {
+	return h.res.Logger.Namespace("web")
+}
+
+// matchMount returns the longest matching mount for a request path. Mount paths
+// are compared as whole path segments so /site1 does not capture /site10.
+func (h *web) matchMount(requestPath string) (*alaye.WebMount, string) {
+	var best *alaye.WebMount
+	bestLen := -1
+	for i := range h.route.Web.Mounts {
+		m := &h.route.Web.Mounts[i]
+		prefix := m.Path
+		if prefix == "" {
+			continue
+		}
+		if requestPath != prefix && !strings.HasPrefix(requestPath, prefix+"/") {
+			continue
+		}
+		if len(prefix) > bestLen {
+			best = m
+			bestLen = len(prefix)
+		}
+	}
+	if best == nil {
+		return nil, ""
+	}
+	return best, best.Path
+}
+
+func (h *web) resolveRootPath() string {
+	if h.route.Web.Git.Enabled.Active() && h.cookMgr != nil {
+		return h.cookMgr.CurrentPath(h.route.Web.Git.ID)
+	}
+
+	if !h.route.Web.Root.IsSet() {
+		return ""
+	}
+
+	return h.route.Web.Root.String()
+}
+
+// resolveRootPathForMount resolves the root for a matched mount, falling back to
+// the primary web root when no mount matched.
+func (h *web) resolveRootPathForMount(mount *alaye.WebMount) string {
+	if mount == nil {
+		return h.resolveRootPath()
+	}
+	if mount.Git.Enabled.Active() {
+		if h.cookMgr != nil {
+			return h.cookMgr.CurrentPath(mount.Git.ID)
+		}
+		if mount.Root.IsSet() {
+			return mount.Root.String()
+		}
+		return ""
+	}
+	if !mount.Root.IsSet() {
+		return ""
+	}
+	return mount.Root.String()
 }
 
 func (h *web) serveDir(w http.ResponseWriter, r *http.Request, root *os.Root, rootPath string, f *os.File, reqPath, browserPath string) {
@@ -875,153 +775,253 @@ func (h *web) serveDirectoryListing(w http.ResponseWriter, r *http.Request, f *o
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (h *web) handleOpenError(w http.ResponseWriter, r *http.Request, root *os.Root, rootPath, reqPath string, err error) {
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if h.route.Web.SPA.Active() {
-			for _, idxName := range h.getIndices() {
-				indexFile, iErr := root.Open(idxName)
-				if iErr == nil {
-					iInfo, sErr := indexFile.Stat()
-					if sErr == nil && !iInfo.IsDir() {
-						defer indexFile.Close()
+func (h *web) serveDynamicGzip(w http.ResponseWriter, r *http.Request, reqPath, cacheKey string, f *os.File, info fs.FileInfo, mimeType string) bool {
+	if info.Size() > def.DynamicGzMaxSize {
+		return false
+	}
 
-						// If the SPA fallback index is a PHP file, execute it
-						// via FastCGI instead of serving it as raw static content.
-						if strings.HasSuffix(strings.ToLower(idxName), ".php") {
-							if h.servePHP(w, r, root, rootPath, idxName) {
-								return
-							}
-						}
+	cached, ok := dynamicGzCache.Load(cacheKey)
 
-						mt := getMimeType(idxName)
-						if mt == "" {
-							mt = "text/html; charset=utf-8"
-						}
-						w.Header().Set("Content-Type", mt)
-						w.Header().Set("Cache-Control", "no-cache")
-						http.ServeContent(w, r, idxName, iInfo.ModTime(), indexFile)
-						return
-					}
-					indexFile.Close()
-				}
+	var entry *dynamicGzEntry
+	if ok {
+		if e, valid := zulu.GetCache[*dynamicGzEntry](cached); valid {
+			if e.modTime.Equal(info.ModTime()) {
+				entry = e
 			}
 		}
-		http.Error(w, "Not Found", http.StatusNotFound)
+	}
 
-	case errors.Is(err, fs.ErrPermission):
-		h.logger().Fields("path", reqPath, "method", r.Method, "ua", r.UserAgent()).
-			Warn("permission denied serving file")
-		http.Error(w, "Forbidden", http.StatusForbidden)
+	if entry == nil {
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: read failed")
+			return false
+		}
 
-	default:
-		h.logger().Fields("err", err, "path", reqPath, "method", r.Method).
-			Error("unexpected error opening file")
+		var buf bytes.Buffer
+		gz := gzWriterPool.Get().(*gzip.Writer)
+		gz.Reset(&buf)
+		if _, err := gz.Write(raw); err != nil {
+			gz.Close()
+			gzWriterPool.Put(gz)
+			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: compress failed")
+			return false
+		}
+		if err := gz.Close(); err != nil {
+			gzWriterPool.Put(gz)
+			h.logger().Fields("err", err, "path", reqPath).Warn("dynamic gzip: flush failed")
+			return false
+		}
+		gzWriterPool.Put(gz)
+
+		entry = &dynamicGzEntry{
+			data:    buf.Bytes(),
+			modTime: info.ModTime(),
+			size:    info.Size(),
+		}
+
+		if len(entry.data) <= dynamicGzMaxCacheSize {
+			dynamicGzCache.StoreTTL(cacheKey, &mappo.Item{Value: entry}, dynamicGzTTL)
+		}
+	}
+
+	if h.setCommonHeaders(w, r, reqPath, entry.modTime, entry.size, true) {
+		return true
+	}
+
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Add("Vary", "Accept-Encoding")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, reqPath, entry.modTime, bytes.NewReader(entry.data))
+	return true
+}
+
+func (h *web) serveMarkdown(w http.ResponseWriter, r *http.Request, root *os.Root, reqPath, browserPath string, info fs.FileInfo) {
+	f, err := root.Open(reqPath)
+	if err != nil {
+		h.logger().Fields("err", err, "path", reqPath).Error("markdown: open failed")
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
+	defer f.Close()
+
+	src, err := io.ReadAll(io.LimitReader(f, def.WebMarkdownMaxBytes+1))
+	if err != nil {
+		h.logger().Fields("err", err, "path", reqPath).Error("markdown: read failed")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	if int64(len(src)) > def.WebMarkdownMaxBytes {
+		h.logger().Fields("path", reqPath, "limit", def.WebMarkdownMaxBytes).
+			Warn("markdown: file exceeds size limit, refusing to render")
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	var mdBuf bytes.Buffer
+	if err := h.mdConverter.Convert(src, &mdBuf); err != nil {
+		h.logger().Fields("err", err, "path", reqPath).Error("markdown: conversion failed")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	if h.route.Web.Markdown.Template != "" {
+		if ok := h.serveMarkdownWithTemplate(w, root, reqPath, info, mdBuf.String()); ok {
+			return
+		}
+		h.logger().Fields("path", reqPath, "template", h.route.Web.Markdown.Template).
+			Warn("markdown: custom template failed, using built-in")
+	}
+
+	data := struct {
+		Title      string
+		Content    template.HTML
+		ModTime    string
+		Breadcrumb []crumb
+	}{
+		Title:      filepath.Base(reqPath),
+		Content:    template.HTML(mdBuf.String()),
+		ModTime:    info.ModTime().Format("2006-01-02 15:04:05"),
+		Breadcrumb: h.buildBreadcrumbs(browserPath),
+	}
+
+	tmpl := mdPageTmpl
+	if h.mdBrowse {
+		tmpl = mdBrowseTmpl
+	}
+
+	var out bytes.Buffer
+	if err := tmpl.Execute(&out, data); err != nil {
+		h.logger().Fields("err", err, "path", reqPath).Error("markdown: template execute failed")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if r.URL.Query().Has("refresh") {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out.Bytes())
 }
 
-func (h *web) getIndices() []string {
-	if len(h.route.Web.Index) > 0 {
-		return h.route.Web.Index
-	}
-	if h.route.Web.PHP.Enabled.Active() {
-		return []string{"index.php", "index.html"}
-	}
-	return []string{"index.html"}
-}
-
-func (h *web) resolveRootPath() string {
-	if h.route.Web.Git.Enabled.Active() && h.cookMgr != nil {
-		return h.cookMgr.CurrentPath(h.route.Web.Git.ID)
-	}
-
-	if !h.route.Web.Root.IsSet() {
-		return ""
-	}
-
-	return h.route.Web.Root.String()
-}
-
-// matchMount returns the longest matching mount for a request path. Mount paths
-// are compared as whole path segments so /site1 does not capture /site10.
-func (h *web) matchMount(requestPath string) (*alaye.WebMount, string) {
-	var best *alaye.WebMount
-	bestLen := -1
-	for i := range h.route.Web.Mounts {
-		m := &h.route.Web.Mounts[i]
-		prefix := m.Path
-		if prefix == "" {
-			continue
-		}
-		if requestPath != prefix && !strings.HasPrefix(requestPath, prefix+"/") {
-			continue
-		}
-		if len(prefix) > bestLen {
-			best = m
-			bestLen = len(prefix)
-		}
-	}
-	if best == nil {
-		return nil, ""
-	}
-	return best, best.Path
-}
-
-// resolveRootPathForMount resolves the root for a matched mount, falling back to
-// the primary web root when no mount matched.
-func (h *web) resolveRootPathForMount(mount *alaye.WebMount) string {
-	if mount == nil {
-		return h.resolveRootPath()
-	}
-	if mount.Git.Enabled.Active() {
-		if h.cookMgr != nil {
-			return h.cookMgr.CurrentPath(mount.Git.ID)
-		}
-		if mount.Root.IsSet() {
-			return mount.Root.String()
-		}
-		return ""
-	}
-	if !mount.Root.IsSet() {
-		return ""
-	}
-	return mount.Root.String()
-}
-
-func (h *web) gzMayExist(cacheKey string) bool {
-	it, ok := gzExistsCache.Load(cacheKey)
+func (h *web) serveMarkdownWithTemplate(w http.ResponseWriter, root *os.Root, reqPath string, info fs.FileInfo, htmlContent string) bool {
+	tmpl, ok := h.cachedMDTemplate(root)
 	if !ok {
+		return false
+	}
+
+	data := struct {
+		Title   string
+		Content template.HTML
+		Path    string
+		ModTime string
+	}{
+		Title:   filepath.Base(reqPath),
+		Content: template.HTML(htmlContent),
+		Path:    reqPath,
+		ModTime: info.ModTime().Format("2006-01-02 15:04:05"),
+	}
+
+	var out bytes.Buffer
+	if err := tmpl.Execute(&out, data); err != nil {
+		h.logger().Fields("err", err, "template", h.route.Web.Markdown.Template).
+			Warn("markdown: custom template execute failed")
+		return false
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out.Bytes())
+	return true
+}
+
+// servePHP executes a PHP file via FastCGI. It returns true if the request was
+// handled (regardless of the PHP response status), or false if PHP is not
+// configured or the path does not resolve to a regular file.
+func (h *web) servePHP(w http.ResponseWriter, r *http.Request, root *os.Root, rootPath, reqPath string) bool {
+	if h.phpClientFactory == nil {
+		return false
+	}
+	ff, err := root.Open(reqPath)
+	if err != nil {
+		return false
+	}
+	info, serr := ff.Stat()
+	_ = ff.Close()
+	if serr != nil || info.IsDir() {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), phpTimeout)
+	defer cancel()
+
+	safeReq := r.WithContext(ctx)
+	safeReq.Header = sanitizePHPHeaders(r)
+
+	sess := gofast.Chain(
+		gofast.BasicParamsMap,
+		gofast.MapHeader,
+		gofast.MapRemoteHost,
+		gofast.NewPHPFS(rootPath),
+	)(gofast.BasicSession)
+
+	gofast.NewHandler(sess, h.phpClientFactory).ServeHTTP(w, safeReq)
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		h.logger().Fields("path", reqPath, "err", ctxErr,
+			"method", r.Method, "ua", r.UserAgent()).Warn("PHP request context expired or cancelled")
+	}
+	return true
+}
+
+func (h *web) setCommonHeaders(w http.ResponseWriter, r *http.Request, reqPath string, modTime time.Time, size int64, isGzipVariant bool) (notModified bool) {
+
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	if r.URL.Query().Has("refresh") || h.route.Web.NoCache.Active() {
+		w.Header().Set("Cache-Control", "no-store")
+		if isGzipVariant {
+			w.Header().Add("Vary", "Accept-Encoding")
+		}
+		return false
+	}
+
+	ext := strings.ToLower(filepath.Ext(reqPath))
+
+	var cacheControl string
+	switch {
+	case h.route.Web.CacheControl != "":
+
+		cacheControl = h.route.Web.CacheControl
+	case ext == ".html" || ext == "" || strings.HasSuffix(r.URL.Path, "/"):
+		cacheControl = "public, max-age=0, must-revalidate"
+	case fingerprintRe.FindStringIndex(filepath.Base(reqPath)) != nil:
+		cacheControl = "public, max-age=31536000, immutable"
+	default:
+		cacheControl = "public, max-age=300"
+	}
+	w.Header().Set("Cache-Control", cacheControl)
+
+	if isGzipVariant {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+
+	etag := weakETag(reqPath, size, modTime)
+	w.Header().Set("ETag", etag)
+
+	if inm := r.Header.Get("If-None-Match"); inm != "" && ifNoneMatchHas(inm, etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return true
 	}
-	v, ok := zulu.GetCache[bool](it)
-	if !ok {
-		return true
-	}
-	return v
-}
-
-func (h *web) gzSetExists(cacheKey string, exists bool) {
-	jitter := time.Duration(time.Now().UnixNano()%int64(5*time.Second)) - 2500*time.Millisecond
-	ttl := max(gzCacheTTL+jitter, time.Second)
-	gzExistsCache.StoreTTL(cacheKey, &mappo.Item{Value: exists}, ttl)
-}
-
-func (h *web) buildBreadcrumbs(displayPath string) []crumb {
-	p := strings.Trim(displayPath, "/")
-	if p == "" {
-		return []crumb{{Name: "root", Href: "/"}}
-	}
-	parts := strings.Split(p, "/")
-	out := make([]crumb, 0, len(parts)+1)
-	out = append(out, crumb{Name: "root", Href: "/"})
-	var cur strings.Builder
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		cur.WriteString("/" + part)
-		out = append(out, crumb{Name: part, Href: cur.String() + "/"})
-	}
-	return out
+	return false
 }

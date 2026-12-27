@@ -12,8 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/oshodi"
+
+	"github.com/agberohq/agbero/internal/core/def"
 )
 
 const (
@@ -23,8 +24,8 @@ const (
 
 var (
 	errAuth      = errors.New(def.ErrRelayAuth)
-	errRevoked   = errors.New("agent revoked")
 	errMaxAgents = errors.New("max agents reached")
+	errRevoked   = errors.New("agent revoked")
 )
 
 type agentRecord struct {
@@ -45,65 +46,24 @@ type agentStore struct {
 	owners  map[string]string
 }
 
-func newAgentStore(db *oshodi.DB) *agentStore {
-	s := &agentStore{
-		db:      db,
-		records: make(map[string]*agentRecord),
-		owners:  make(map[string]string),
-	}
-	if db == nil {
-		return s
-	}
-	if agents, err := db.Bucket(agentsBucket); err == nil {
-		s.agents = agents
-	}
-	if claims, err := db.Bucket(claimsBucket); err == nil {
-		s.claims = claims
-	}
-	if s.agents != nil {
-		_ = s.agents.Scan(func(k, v []byte) bool {
-			var rec agentRecord
-			if json.Unmarshal(v, &rec) == nil && rec.ID != "" {
-				s.records[rec.ID] = &rec
-			}
-			return true
-		})
-	}
-	// Claims are runtime ownership, not durable state. Loading them after a
-	// restart would let a stale agent name block exposures forever.
-	return s
-}
-
-func (s *agentStore) get(id string) (*agentRecord, bool) {
+func (s *agentStore) claim(owner string, keys []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.records[id]
-	if !ok {
-		return nil, false
-	}
-	cp := *rec
-	return &cp, true
-}
-
-func (s *agentStore) put(rec *agentRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records[rec.ID] = rec
-	if s.agents != nil {
-		if data, err := json.Marshal(rec); err == nil {
-			_ = s.agents.Set([]byte(rec.ID), data)
+	for _, key := range keys {
+		if current, exists := s.owners[key]; exists && current != owner {
+			return false
 		}
 	}
-}
-
-func (s *agentStore) verifyCredential(id, credential string) bool {
-	rec, ok := s.get(id)
-	if !ok || rec.Status != def.AgentStatusActive || credential == "" {
-		return false
+	for _, key := range keys {
+		if _, exists := s.owners[key]; exists {
+			continue
+		}
+		s.owners[key] = owner
+		if s.claims != nil {
+			_ = s.claims.Set([]byte(key), []byte(owner))
+		}
 	}
-	sum := sha256.Sum256([]byte(credential))
-	got := hex.EncodeToString(sum[:])
-	return subtle.ConstantTimeCompare([]byte(got), []byte(rec.CredentialHash)) == 1
+	return true
 }
 
 func (s *agentStore) enroll(id, enrollToken, expectedToken string, maxAgents int) (string, error) {
@@ -145,6 +105,43 @@ func (s *agentStore) enroll(id, enrollToken, expectedToken string, maxAgents int
 	return credential, nil
 }
 
+func (s *agentStore) get(id string) (*agentRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	return &cp, true
+}
+
+func (s *agentStore) put(rec *agentRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[rec.ID] = rec
+	if s.agents != nil {
+		if data, err := json.Marshal(rec); err == nil {
+			_ = s.agents.Set([]byte(rec.ID), data)
+		}
+	}
+}
+
+// release drops the keys still owned by owner, when its session closes or a
+// re-registration removes an exposure.
+func (s *agentStore) release(owner string, keys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		if current, exists := s.owners[key]; exists && current == owner {
+			delete(s.owners, key)
+			if s.claims != nil {
+				_ = s.claims.Delete([]byte(key))
+			}
+		}
+	}
+}
+
 func (s *agentStore) setExposures(id string, exposures []registeredExpose) {
 	rec, ok := s.get(id)
 	if !ok {
@@ -170,39 +167,43 @@ func (s *agentStore) setExposures(id string, exposures []registeredExpose) {
 	s.put(rec)
 }
 
-// release drops the keys still owned by owner, when its session closes or a
-// re-registration removes an exposure.
-func (s *agentStore) release(owner string, keys []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, key := range keys {
-		if current, exists := s.owners[key]; exists && current == owner {
-			delete(s.owners, key)
-			if s.claims != nil {
-				_ = s.claims.Delete([]byte(key))
-			}
-		}
+func (s *agentStore) verifyCredential(id, credential string) bool {
+	rec, ok := s.get(id)
+	if !ok || rec.Status != def.AgentStatusActive || credential == "" {
+		return false
 	}
+	sum := sha256.Sum256([]byte(credential))
+	got := hex.EncodeToString(sum[:])
+	return subtle.ConstantTimeCompare([]byte(got), []byte(rec.CredentialHash)) == 1
 }
 
-func (s *agentStore) claim(owner string, keys []string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, key := range keys {
-		if current, exists := s.owners[key]; exists && current != owner {
-			return false
-		}
+func newAgentStore(db *oshodi.DB) *agentStore {
+	s := &agentStore{
+		db:      db,
+		records: make(map[string]*agentRecord),
+		owners:  make(map[string]string),
 	}
-	for _, key := range keys {
-		if _, exists := s.owners[key]; exists {
-			continue
-		}
-		s.owners[key] = owner
-		if s.claims != nil {
-			_ = s.claims.Set([]byte(key), []byte(owner))
-		}
+	if db == nil {
+		return s
 	}
-	return true
+	if agents, err := db.Bucket(agentsBucket); err == nil {
+		s.agents = agents
+	}
+	if claims, err := db.Bucket(claimsBucket); err == nil {
+		s.claims = claims
+	}
+	if s.agents != nil {
+		_ = s.agents.Scan(func(k, v []byte) bool {
+			var rec agentRecord
+			if json.Unmarshal(v, &rec) == nil && rec.ID != "" {
+				s.records[rec.ID] = &rec
+			}
+			return true
+		})
+	}
+	// Claims are runtime ownership, not durable state. Loading them after a
+	// restart would let a stale agent name block exposures forever.
+	return s
 }
 
 func newCredential() (string, error) {

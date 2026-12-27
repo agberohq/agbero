@@ -7,11 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olekukonko/ll"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/core/zulu"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	"github.com/olekukonko/ll"
 )
 
 const (
@@ -25,6 +26,27 @@ type clusterTestNode struct {
 	dir     expect.Folder
 	host    *Host
 	cluster *cluster.Manager
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(clusterTestWait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out: %s", what)
+}
+
+func onAllNodes(nodes []clusterTestNode, ok func(clusterTestNode) bool) func() bool {
+	return func() bool {
+		for _, n := range nodes {
+			if !ok(n) {
+				return false
+			}
+		}
+		return true
+	}
 }
 
 func startTestCluster(t *testing.T) []clusterTestNode {
@@ -63,59 +85,6 @@ func startTestCluster(t *testing.T) []clusterTestNode {
 	return nodes
 }
 
-func eventually(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(clusterTestWait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		if ok() {
-			return
-		}
-	}
-	t.Fatalf("timed out: %s", what)
-}
-
-func onAllNodes(nodes []clusterTestNode, ok func(clusterTestNode) bool) func() bool {
-	return func() bool {
-		for _, n := range nodes {
-			if !ok(n) {
-				return false
-			}
-		}
-		return true
-	}
-}
-
-// A route is larger than a UDP packet. It stayed in the send queue forever and
-// reached the peers only with the next full state exchange.
-func TestCluster_LargeRouteArrivesSoon(t *testing.T) {
-	nodes := startTestCluster(t)
-	headers := map[string]string{}
-	for i := range 50 {
-		headers[fmt.Sprintf("X-Header-%d", i)] = strings.Repeat("v", 60)
-	}
-	add := func(domain string, ttl time.Duration) {
-		value, err := EncodeClusterRoute(alaye.Route{Path: "/", Enabled: expect.Active,
-			Backends: alaye.Backend{Servers: alaye.NewServers("http://127.0.0.1:1")},
-			Headers:  alaye.Headers{Enabled: expect.Active, Request: alaye.Header{Enabled: expect.Active, Set: headers}},
-		}, ttl)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes[0].cluster.BroadcastRoute(ClusterRoutePrefix+domain+"|/", value)
-	}
-	has := func(domain string, want bool) func() bool {
-		return onAllNodes(nodes, func(n clusterTestNode) bool { return n.host.RouteExists(domain, "/") == want })
-	}
-
-	add("big.example.com", 0)
-	eventually(t, "route on all nodes", has("big.example.com", true))
-	nodes[2].cluster.Delete(ClusterRoutePrefix + "big.example.com|/")
-	eventually(t, "route deleted on all nodes", has("big.example.com", false))
-
-	add("short.example.com", 3*time.Second)
-	eventually(t, "short-lived route on all nodes", has("short.example.com", true))
-	eventually(t, "short-lived route expired on all nodes", has("short.example.com", false))
-}
-
 // Host files were documented to be copied to all nodes, but nothing sent them.
 func TestCluster_HostFilesFollowChanges(t *testing.T) {
 	nodes := startTestCluster(t)
@@ -150,4 +119,36 @@ func TestCluster_HostFilesFollowChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "host deleted on all nodes", onAllNodes(nodes, func(n clusterTestNode) bool { return n.host.Get(name) == nil }))
+}
+
+// A route is larger than a UDP packet. It stayed in the send queue forever and
+// reached the peers only with the next full state exchange.
+func TestCluster_LargeRouteArrivesSoon(t *testing.T) {
+	nodes := startTestCluster(t)
+	headers := map[string]string{}
+	for i := range 50 {
+		headers[fmt.Sprintf("X-Header-%d", i)] = strings.Repeat("v", 60)
+	}
+	add := func(domain string, ttl time.Duration) {
+		value, err := EncodeClusterRoute(alaye.Route{Path: "/", Enabled: expect.Active,
+			Backends: alaye.Backend{Servers: alaye.NewServers("http://127.0.0.1:1")},
+			Headers:  alaye.Headers{Enabled: expect.Active, Request: alaye.Header{Enabled: expect.Active, Set: headers}},
+		}, ttl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[0].cluster.BroadcastRoute(ClusterRoutePrefix+domain+"|/", value)
+	}
+	has := func(domain string, want bool) func() bool {
+		return onAllNodes(nodes, func(n clusterTestNode) bool { return n.host.RouteExists(domain, "/") == want })
+	}
+
+	add("big.example.com", 0)
+	eventually(t, "route on all nodes", has("big.example.com", true))
+	nodes[2].cluster.Delete(ClusterRoutePrefix + "big.example.com|/")
+	eventually(t, "route deleted on all nodes", has("big.example.com", false))
+
+	add("short.example.com", 3*time.Second)
+	eventually(t, "short-lived route on all nodes", has("short.example.com", true))
+	eventually(t, "short-lived route expired on all nodes", has("short.example.com", false))
 }

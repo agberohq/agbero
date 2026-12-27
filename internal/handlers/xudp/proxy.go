@@ -9,14 +9,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/olekukonko/jack"
+	"github.com/olekukonko/mappo"
+
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/lifecycle"
 	"github.com/agberohq/agbero/internal/hub/resource"
 	"github.com/agberohq/agbero/internal/middleware/dnsblock"
 	"github.com/agberohq/agbero/internal/pkg/lb"
-	"github.com/olekukonko/jack"
-	"github.com/olekukonko/mappo"
 )
 
 // udpRoute is the per-listen-address route holding a backend selector
@@ -87,17 +88,12 @@ func NewProxy(res *resource.Resource, listen string) *Proxy {
 	}
 }
 
-// SetSessionTTL configures the idle timeout for UDP sessions.
-// Must be called before Start().
-func (p *Proxy) SetSessionTTL(d time.Duration) {
-	p.sessionTTL = d
-}
-
-// WithBlocklist installs a pre-built DNS blocklist on this proxy.
-// When set, every incoming DNS query is checked before backend selection.
-// Must be called before Start().
-func (p *Proxy) WithBlocklist(bl *dnsblock.Blocklist) {
-	p.blocklist = bl
+// ActiveSessions returns the current number of active UDP sessions.
+func (p *Proxy) ActiveSessions() int64 {
+	if p.sessions == nil {
+		return 0
+	}
+	return p.sessions.len()
 }
 
 // AddRoute registers a UDP route. For UDP, routing is not SNI-based —
@@ -119,35 +115,6 @@ func (p *Proxy) AddRoute(name string, cfg alaye.Proxy) {
 	}
 }
 
-// buildRoute constructs a udpRoute from an alaye.Proxy config.
-func (p *Proxy) buildRoute(cfg alaye.Proxy) *udpRoute {
-	var backends []lb.Backend
-	for _, srv := range cfg.Backends {
-		be, err := NewBackend(BackendConfig{
-			Server:   srv,
-			Proxy:    cfg,
-			Resource: p.res,
-			Logger:   p.res.Logger,
-		})
-		if err != nil {
-			p.res.Logger.Fields("backend", srv.Address.String(), "err", err).
-				Error("xudp: failed to create backend")
-			continue
-		}
-		backends = append(backends, be)
-	}
-
-	strategy := lb.ParseStrategy(cfg.Strategy)
-	selector := lb.NewSelector(backends, strategy)
-	selector.Update(backends)
-
-	return &udpRoute{
-		selector:  selector,
-		matcher:   lookupMatcher(cfg.Matcher),
-		proxyName: cfg.Name,
-	}
-}
-
 // Bind takes the listening socket without reading from it yet.
 func (p *Proxy) Bind() error {
 	p.mu.Lock()
@@ -161,6 +128,35 @@ func (p *Proxy) Bind() error {
 	}
 	p.conn, p.release = conn, release
 	return nil
+}
+
+// SetSessionTTL configures the idle timeout for UDP sessions.
+// Must be called before Start().
+func (p *Proxy) SetSessionTTL(d time.Duration) {
+	p.sessionTTL = d
+}
+
+// SnapBackends returns a snapshot of all backends for the uptime handler.
+func (p *Proxy) SnapBackends() []*Backend {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	var all []*Backend
+	add := func(r *udpRoute) {
+		if r == nil {
+			return
+		}
+		for _, b := range r.selector.Backends() {
+			if be, ok := b.(*Backend); ok {
+				all = append(all, be)
+			}
+		}
+	}
+	add(p.def)
+	for _, r := range p.routes {
+		add(r)
+	}
+	return all
 }
 
 // Start begins listening on the UDP address. Non-blocking — runs the
@@ -209,56 +205,122 @@ func (p *Proxy) Start() error {
 	return nil
 }
 
-// receiveLoop reads datagrams from the listen socket and dispatches them.
-func (p *Proxy) receiveLoop(conn *net.UDPConn) {
-	defer p.life.Release()
-	defer p.release()
-	defer func() {
-		if it, ok := p.res.TCPCache.Load(p.Listen); ok && it.Value == p {
-			p.res.TCPCache.Delete(p.Listen)
+// Stop gracefully shuts down the proxy — closes the listen socket,
+// drains all sessions, and waits for all goroutines to exit.
+func (p *Proxy) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), def.DefaultTransportDrainTimeout)
+	defer cancel()
+	if err := p.StopCtx(ctx); err != nil {
+		p.res.Logger.Fields("bind", p.Listen, "err", err).Warn("xudp: stop did not drain fully")
+	}
+}
+
+// StopCtx stops admission, closes sessions, drains the worker pool, and waits
+// for receive/reply goroutines only until ctx expires.
+func (p *Proxy) StopCtx(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, def.DefaultTransportDrainTimeout)
+		defer cancel()
+	}
+	if !p.closing.CompareAndSwap(false, true) {
+		return p.life.Wait(ctx)
+	}
+	p.life.Close()
+	close(p.quit)
+	p.mu.RLock()
+	conn := p.conn
+	p.mu.RUnlock()
+	if conn != nil {
+		// Wake the receive loop now, so it does not take a datagram meant for
+		// the proxy that has replaced this one on the same socket.
+		_ = conn.SetReadDeadline(time.Now())
+	}
+
+	if p.sessions != nil {
+		p.sessions.closeAll()
+	}
+
+	poolTimeout := def.DefaultUDPWorkerDrainTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < poolTimeout {
+			poolTimeout = remaining
+			if poolTimeout < 0 {
+				poolTimeout = 0
+			}
 		}
-	}()
+	}
+	var poolErr error
+	if p.pool != nil {
+		poolErr = p.pool.Shutdown(poolTimeout)
+	}
 
-	for {
-		select {
-		case <-p.quit:
-			return
-		default:
-		}
+	drainErr := p.life.Wait(ctx)
+	if poolErr != nil && drainErr == nil {
+		drainErr = fmt.Errorf("lifecycle: worker pool drain: %w", poolErr)
+	}
+	if drainErr != nil {
+		p.res.Logger.Fields("bind", p.Listen, "active", p.life.Active()).Warn("xudp: drain timed out")
+	}
 
-		// Short read deadline so we can check p.quit periodically
-		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	p.mu.RLock()
+	defaultRoute := p.def
+	routes := p.routes
+	p.mu.RUnlock()
 
-		buf := getDatagram()
-		n, clientAddr, err := conn.ReadFromUDP(buf)
+	if defaultRoute != nil {
+		defaultRoute.stop()
+	}
+	for _, r := range routes {
+		r.stop()
+	}
+
+	p.res.Logger.Fields("bind", p.Listen).Info("xudp: proxy stopped")
+	return drainErr
+}
+
+// WithBlocklist installs a pre-built DNS blocklist on this proxy.
+// When set, every incoming DNS query is checked before backend selection.
+// Must be called before Start().
+func (p *Proxy) WithBlocklist(bl *dnsblock.Blocklist) {
+	p.blocklist = bl
+}
+
+// activeRoute returns the current default route.
+// Caller must hold at least p.mu.RLock.
+func (p *Proxy) activeRoute() *udpRoute {
+	return p.def
+}
+
+// buildRoute constructs a udpRoute from an alaye.Proxy config.
+func (p *Proxy) buildRoute(cfg alaye.Proxy) *udpRoute {
+	var backends []lb.Backend
+	for _, srv := range cfg.Backends {
+		be, err := NewBackend(BackendConfig{
+			Server:   srv,
+			Proxy:    cfg,
+			Resource: p.res,
+			Logger:   p.res.Logger,
+		})
 		if err != nil {
-			putDatagram(buf)
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				continue
-			}
-			if p.closing.Load() {
-				return
-			}
-			p.res.Logger.Fields("err", err).Warn("xudp: read error")
+			p.res.Logger.Fields("backend", srv.Address.String(), "err", err).
+				Error("xudp: failed to create backend")
 			continue
 		}
+		backends = append(backends, be)
+	}
 
-		data := buf[:n]
+	strategy := lb.ParseStrategy(cfg.Strategy)
+	selector := lb.NewSelector(backends, strategy)
+	selector.Update(backends)
 
-		// Submit to the bounded worker pool rather than spawning a goroutine
-		// per packet.  If the pool queue is full (flood condition) we drop
-		// the datagram and recycle the buffer — standard UDP backpressure.
-		clientAddrCopy := clientAddr // capture loop variable for the closure
-		err = p.pool.Submit(jack.Func(func() error {
-			p.handleDatagram(conn, clientAddrCopy, data, buf)
-			return nil
-		}))
-		if err != nil {
-			// Pool queue full: drop packet, recycle buffer, do not crash.
-			putDatagram(buf)
-			p.res.Logger.Fields("remote", clientAddr.String()).
-				Debug("xudp: worker pool full, dropping datagram")
-		}
+	return &udpRoute{
+		selector:  selector,
+		matcher:   lookupMatcher(cfg.Matcher),
+		proxyName: cfg.Name,
 	}
 }
 
@@ -410,6 +472,90 @@ installed:
 	go p.replyLoop(listenConn, clientAddr, sessionKey, sess)
 }
 
+// pickBackend selects a backend from the route using the lb selector.
+//
+// routingHash is an optional application-layer hash (e.g. derived from a DNS
+// domain name or SIP Call-ID). When non-zero it is supplied to the selector's
+// key function so that consistent-hashing strategies pin the same logical flow
+// to the same backend. When zero (no matcher, or matcher produced no key) a
+// random hash is used, giving the selector full freedom to load-balance.
+func (p *Proxy) pickBackend(route *udpRoute, routingHash uint64) *Backend {
+	keyFunc := func() uint64 {
+		if routingHash != 0 {
+			return routingHash
+		}
+		return uint64(rand.Uint32())<<32 | uint64(rand.Uint32())
+	}
+
+	for i := 0; i < def.BackendRetryCount; i++ {
+		picked := route.selector.Pick(nil, keyFunc)
+		if picked == nil {
+			break
+		}
+		be, ok := picked.(*Backend)
+		if !ok {
+			continue
+		}
+		if be.IsUsable() {
+			return be
+		}
+	}
+	return nil
+}
+
+// receiveLoop reads datagrams from the listen socket and dispatches them.
+func (p *Proxy) receiveLoop(conn *net.UDPConn) {
+	defer p.life.Release()
+	defer p.release()
+	defer func() {
+		if it, ok := p.res.TCPCache.Load(p.Listen); ok && it.Value == p {
+			p.res.TCPCache.Delete(p.Listen)
+		}
+	}()
+
+	for {
+		select {
+		case <-p.quit:
+			return
+		default:
+		}
+
+		// Short read deadline so we can check p.quit periodically
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+
+		buf := getDatagram()
+		n, clientAddr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			putDatagram(buf)
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				continue
+			}
+			if p.closing.Load() {
+				return
+			}
+			p.res.Logger.Fields("err", err).Warn("xudp: read error")
+			continue
+		}
+
+		data := buf[:n]
+
+		// Submit to the bounded worker pool rather than spawning a goroutine
+		// per packet.  If the pool queue is full (flood condition) we drop
+		// the datagram and recycle the buffer — standard UDP backpressure.
+		clientAddrCopy := clientAddr // capture loop variable for the closure
+		err = p.pool.Submit(jack.Func(func() error {
+			p.handleDatagram(conn, clientAddrCopy, data, buf)
+			return nil
+		}))
+		if err != nil {
+			// Pool queue full: drop packet, recycle buffer, do not crash.
+			putDatagram(buf)
+			p.res.Logger.Fields("remote", clientAddr.String()).
+				Debug("xudp: worker pool full, dropping datagram")
+		}
+	}
+}
+
 // replyLoop reads reply datagrams from the backend conn and writes them
 // back to the original client via the shared listen conn.
 // Runs for the lifetime of the session.
@@ -478,151 +624,6 @@ func (p *Proxy) replyLoop(
 		sess.backend.Activity.BytesOut.Add(uint64(n))
 		putDatagram(buf)
 	}
-}
-
-// pickBackend selects a backend from the route using the lb selector.
-//
-// routingHash is an optional application-layer hash (e.g. derived from a DNS
-// domain name or SIP Call-ID). When non-zero it is supplied to the selector's
-// key function so that consistent-hashing strategies pin the same logical flow
-// to the same backend. When zero (no matcher, or matcher produced no key) a
-// random hash is used, giving the selector full freedom to load-balance.
-func (p *Proxy) pickBackend(route *udpRoute, routingHash uint64) *Backend {
-	keyFunc := func() uint64 {
-		if routingHash != 0 {
-			return routingHash
-		}
-		return uint64(rand.Uint32())<<32 | uint64(rand.Uint32())
-	}
-
-	for i := 0; i < def.BackendRetryCount; i++ {
-		picked := route.selector.Pick(nil, keyFunc)
-		if picked == nil {
-			break
-		}
-		be, ok := picked.(*Backend)
-		if !ok {
-			continue
-		}
-		if be.IsUsable() {
-			return be
-		}
-	}
-	return nil
-}
-
-// activeRoute returns the current default route.
-// Caller must hold at least p.mu.RLock.
-func (p *Proxy) activeRoute() *udpRoute {
-	return p.def
-}
-
-// Stop gracefully shuts down the proxy — closes the listen socket,
-// drains all sessions, and waits for all goroutines to exit.
-func (p *Proxy) Stop() {
-	ctx, cancel := context.WithTimeout(context.Background(), def.DefaultTransportDrainTimeout)
-	defer cancel()
-	if err := p.StopCtx(ctx); err != nil {
-		p.res.Logger.Fields("bind", p.Listen, "err", err).Warn("xudp: stop did not drain fully")
-	}
-}
-
-// StopCtx stops admission, closes sessions, drains the worker pool, and waits
-// for receive/reply goroutines only until ctx expires.
-func (p *Proxy) StopCtx(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, def.DefaultTransportDrainTimeout)
-		defer cancel()
-	}
-	if !p.closing.CompareAndSwap(false, true) {
-		return p.life.Wait(ctx)
-	}
-	p.life.Close()
-	close(p.quit)
-	p.mu.RLock()
-	conn := p.conn
-	p.mu.RUnlock()
-	if conn != nil {
-		// Wake the receive loop now, so it does not take a datagram meant for
-		// the proxy that has replaced this one on the same socket.
-		_ = conn.SetReadDeadline(time.Now())
-	}
-
-	if p.sessions != nil {
-		p.sessions.closeAll()
-	}
-
-	poolTimeout := def.DefaultUDPWorkerDrainTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining < poolTimeout {
-			poolTimeout = remaining
-			if poolTimeout < 0 {
-				poolTimeout = 0
-			}
-		}
-	}
-	var poolErr error
-	if p.pool != nil {
-		poolErr = p.pool.Shutdown(poolTimeout)
-	}
-
-	drainErr := p.life.Wait(ctx)
-	if poolErr != nil && drainErr == nil {
-		drainErr = fmt.Errorf("lifecycle: worker pool drain: %w", poolErr)
-	}
-	if drainErr != nil {
-		p.res.Logger.Fields("bind", p.Listen, "active", p.life.Active()).Warn("xudp: drain timed out")
-	}
-
-	p.mu.RLock()
-	defaultRoute := p.def
-	routes := p.routes
-	p.mu.RUnlock()
-
-	if defaultRoute != nil {
-		defaultRoute.stop()
-	}
-	for _, r := range routes {
-		r.stop()
-	}
-
-	p.res.Logger.Fields("bind", p.Listen).Info("xudp: proxy stopped")
-	return drainErr
-}
-
-// SnapBackends returns a snapshot of all backends for the uptime handler.
-func (p *Proxy) SnapBackends() []*Backend {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	var all []*Backend
-	add := func(r *udpRoute) {
-		if r == nil {
-			return
-		}
-		for _, b := range r.selector.Backends() {
-			if be, ok := b.(*Backend); ok {
-				all = append(all, be)
-			}
-		}
-	}
-	add(p.def)
-	for _, r := range p.routes {
-		add(r)
-	}
-	return all
-}
-
-// ActiveSessions returns the current number of active UDP sessions.
-func (p *Proxy) ActiveSessions() int64 {
-	if p.sessions == nil {
-		return 0
-	}
-	return p.sessions.len()
 }
 
 func matcherName(m Matcher) string {

@@ -30,6 +30,66 @@ type SessionReport struct {
 	Now       time.Time       `json:"now"`
 }
 
+// Count returns how many events of kind happened within window of the report.
+func (r *SessionReport) Count(kind string, window time.Duration) int {
+	if r == nil {
+		return 0
+	}
+	n := 0
+	for _, ev := range r.History {
+		if ev.Kind == kind && r.Now.Sub(ev.At) <= window {
+			if ev.Count > 1 {
+				n += ev.Count
+			} else {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// LastEvent returns the most recent event of kind, or nil.
+func (r *SessionReport) LastEvent(kind string) *SessionEvent {
+	if r == nil {
+		return nil
+	}
+	for i := len(r.History) - 1; i >= 0; i-- {
+		if r.History[i].Kind == kind {
+			ev := r.History[i]
+			return &ev
+		}
+	}
+	return nil
+}
+
+// RemoteHosts returns the distinct source addresses (without ports) that opened
+// sessions in the history, oldest first.
+func (r *SessionReport) RemoteHosts() []string {
+	if r == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, ev := range r.History {
+		if ev.Kind != def.RelayEventOpened || ev.Remote == "" {
+			continue
+		}
+		host := ev.Remote
+		if h, _, err := net.SplitHostPort(ev.Remote); err == nil {
+			host = h
+		}
+		if !seen[host] {
+			seen[host] = true
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
+func (s *Server) recordEvent(agent string, ev SessionEvent) {
+	s.recordEventLocked(agent, ev)
+}
+
 // recordEventLocked appends to the agent's history. Repeated proxy errors with
 // the same reason are folded into one entry so a burst does not push the
 // session events out. It has its own lock: proxy errors arrive on the request
@@ -58,10 +118,6 @@ func (s *Server) recordEventLocked(agent string, ev SessionEvent) {
 		h = h[len(h)-def.RelaySessionHistory:]
 	}
 	s.history[agent] = h
-}
-
-func (s *Server) recordEvent(agent string, ev SessionEvent) {
-	s.recordEventLocked(agent, ev)
 }
 
 // sessionReport builds the relay's view of one agent.
@@ -96,60 +152,4 @@ func (s *Server) sessionReport(agent string) *SessionReport {
 	out.History = append([]SessionEvent(nil), s.history[agent]...)
 	s.historyMu.Unlock()
 	return out
-}
-
-// RemoteHosts returns the distinct source addresses (without ports) that opened
-// sessions in the history, oldest first.
-func (r *SessionReport) RemoteHosts() []string {
-	if r == nil {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, ev := range r.History {
-		if ev.Kind != def.RelayEventOpened || ev.Remote == "" {
-			continue
-		}
-		host := ev.Remote
-		if h, _, err := net.SplitHostPort(ev.Remote); err == nil {
-			host = h
-		}
-		if !seen[host] {
-			seen[host] = true
-			out = append(out, host)
-		}
-	}
-	return out
-}
-
-// Count returns how many events of kind happened within window of the report.
-func (r *SessionReport) Count(kind string, window time.Duration) int {
-	if r == nil {
-		return 0
-	}
-	n := 0
-	for _, ev := range r.History {
-		if ev.Kind == kind && r.Now.Sub(ev.At) <= window {
-			if ev.Count > 1 {
-				n += ev.Count
-			} else {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// LastEvent returns the most recent event of kind, or nil.
-func (r *SessionReport) LastEvent(kind string) *SessionEvent {
-	if r == nil {
-		return nil
-	}
-	for i := len(r.History) - 1; i >= 0; i-- {
-		if r.History[i].Kind == kind {
-			ev := r.History[i]
-			return &ev
-		}
-	}
-	return nil
 }

@@ -10,6 +10,15 @@ type tlsLogger struct {
 	logger *ll.Logger
 }
 
+func (l *tlsLogger) Sync() error {
+	return nil
+}
+
+func (l *tlsLogger) Write(p []byte) (n int, err error) {
+	l.logger.Info(string(p))
+	return len(p), nil
+}
+
 func newTLSLogger(logger *ll.Logger) *zap.Logger {
 	config := zap.NewProductionConfig()
 	config.Level = zap.NewAtomicLevelAt(zap.InfoLevel)
@@ -23,13 +32,4 @@ func newTLSLogger(logger *ll.Logger) *zap.Logger {
 	)
 
 	return zap.New(core, zap.AddCaller())
-}
-
-func (l *tlsLogger) Write(p []byte) (n int, err error) {
-	l.logger.Info(string(p))
-	return len(p), nil
-}
-
-func (l *tlsLogger) Sync() error {
-	return nil
 }

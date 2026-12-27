@@ -7,23 +7,16 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/agberohq/agbero/internal/core/expect"
 	"github.com/agberohq/agbero/internal/hub/cluster"
-	"github.com/go-chi/chi/v5"
 )
 
 type mockUpdateHandler struct {
 	kv         map[string][]byte
 	certs      map[string]bool
 	challenges map[string]string
-}
-
-func (m *mockUpdateHandler) OnClusterChange(key string, value []byte, deleted bool) {
-	if deleted {
-		delete(m.kv, key)
-	} else {
-		m.kv[key] = value
-	}
 }
 
 func (m *mockUpdateHandler) OnClusterCert(domain string, certPEM, keyPEM []byte) error {
@@ -42,6 +35,14 @@ func (m *mockUpdateHandler) OnClusterChallenge(token, keyAuth string, deleted bo
 		delete(m.challenges, token)
 	} else {
 		m.challenges[token] = keyAuth
+	}
+}
+
+func (m *mockUpdateHandler) OnClusterChange(key string, value []byte, deleted bool) {
+	if deleted {
+		delete(m.kv, key)
+	} else {
+		m.kv[key] = value
 	}
 }
 

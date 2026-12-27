@@ -4,10 +4,6 @@ package ahash
 
 import "unsafe"
 
-// crc32HashAsm is implemented in high-performance assembly.
-// Executes hardware CRCQ instructions for optimal throughput.
-func crc32HashAsm(p unsafe.Pointer, length int) uint64
-
 // crc32Hash routes the string hashing to the optimal implementation.
 // Leverages SSE4.2 if detected, otherwise falls back to pure Go.
 func crc32Hash(s string) uint64 {
@@ -16,6 +12,10 @@ func crc32Hash(s string) uint64 {
 	}
 	return crc32HashFallback(s)
 }
+
+// crc32HashAsm is implemented in high-performance assembly.
+// Executes hardware CRCQ instructions for optimal throughput.
+func crc32HashAsm(p unsafe.Pointer, length int) uint64
 
 // crc32HashBytes routes the byte hashing to the optimal implementation.
 // Leverages SSE4.2 if detected, otherwise falls back to pure Go.

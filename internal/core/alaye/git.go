@@ -3,9 +3,10 @@ package alaye
 import (
 	"strings"
 
+	"github.com/olekukonko/errors"
+
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/core/expect"
-	"github.com/olekukonko/errors"
 )
 
 type GitAuth struct {
@@ -14,6 +15,14 @@ type GitAuth struct {
 	Password         expect.Value `hcl:"password,attr" json:"password"`
 	SSHKey           expect.Value `hcl:"ssh_key,attr" json:"ssh_key"`
 	SSHKeyPassphrase expect.Value `hcl:"ssh_key_passphrase,attr" json:"ssh_key_passphrase"`
+}
+
+func (a GitAuth) IsZero() bool {
+	return a.Type == "" &&
+		a.Username == "" &&
+		a.Password == "" &&
+		a.SSHKey == "" &&
+		a.SSHKeyPassphrase == ""
 }
 
 func (a *GitAuth) Validate() error {
@@ -25,14 +34,6 @@ func (a *GitAuth) Validate() error {
 		}
 	}
 	return nil
-}
-
-func (a GitAuth) IsZero() bool {
-	return a.Type == "" &&
-		a.Username == "" &&
-		a.Password == "" &&
-		a.SSHKey == "" &&
-		a.SSHKeyPassphrase == ""
 }
 
 type Git struct {
@@ -57,6 +58,54 @@ type Git struct {
 	//
 	// Auto is applied by defaultGit when the attribute is omitted.
 	Mode string `hcl:"mode,attr" json:"mode,omitempty"`
+}
+
+// EffectiveMode returns the mode that should actually run. An explicit
+// pull/push/both is honoured; empty and "auto" derive the mode from interval
+// and secret exactly as earlier versions did.
+func (g *Git) EffectiveMode() string {
+	mode := strings.ToLower(strings.TrimSpace(g.Mode))
+	if mode != "" && mode != def.GitModeAuto {
+		return mode
+	}
+
+	hasPull := g.Interval > 0
+	hasPush := g.Secret.String() != ""
+	switch {
+	case hasPull && hasPush:
+		return def.GitModeBoth
+	case hasPush:
+		return def.GitModePush
+	case hasPull:
+		return def.GitModePull
+	default:
+		return def.GitModeAuto
+	}
+}
+
+// IsPull reports whether polling is active for this git config.
+func (g *Git) IsPull() bool {
+	mode := g.EffectiveMode()
+	return mode == def.GitModePull || mode == def.GitModeBoth
+}
+
+// IsPush reports whether webhook delivery is active for this git config.
+func (g *Git) IsPush() bool {
+	mode := g.EffectiveMode()
+	return mode == def.GitModePush || mode == def.GitModeBoth
+}
+
+func (g Git) IsZero() bool {
+	return g.Enabled.IsZero() &&
+		g.ID == "" &&
+		g.URL == "" &&
+		g.Branch == "" &&
+		g.Secret == "" &&
+		g.Interval == 0 &&
+		!g.WorkDir.IsSet() &&
+		g.SubDir == "" &&
+		g.Mode == "" &&
+		g.Auth.IsZero()
 }
 
 func (g *Git) Validate() error {
@@ -113,52 +162,4 @@ func (g *Git) Validate() error {
 			def.GitModeAuto, def.GitModePull, def.GitModePush, def.GitModeBoth, g.Mode)
 	}
 	return g.Auth.Validate()
-}
-
-// EffectiveMode returns the mode that should actually run. An explicit
-// pull/push/both is honoured; empty and "auto" derive the mode from interval
-// and secret exactly as earlier versions did.
-func (g *Git) EffectiveMode() string {
-	mode := strings.ToLower(strings.TrimSpace(g.Mode))
-	if mode != "" && mode != def.GitModeAuto {
-		return mode
-	}
-
-	hasPull := g.Interval > 0
-	hasPush := g.Secret.String() != ""
-	switch {
-	case hasPull && hasPush:
-		return def.GitModeBoth
-	case hasPush:
-		return def.GitModePush
-	case hasPull:
-		return def.GitModePull
-	default:
-		return def.GitModeAuto
-	}
-}
-
-// IsPull reports whether polling is active for this git config.
-func (g *Git) IsPull() bool {
-	mode := g.EffectiveMode()
-	return mode == def.GitModePull || mode == def.GitModeBoth
-}
-
-// IsPush reports whether webhook delivery is active for this git config.
-func (g *Git) IsPush() bool {
-	mode := g.EffectiveMode()
-	return mode == def.GitModePush || mode == def.GitModeBoth
-}
-
-func (g Git) IsZero() bool {
-	return g.Enabled.IsZero() &&
-		g.ID == "" &&
-		g.URL == "" &&
-		g.Branch == "" &&
-		g.Secret == "" &&
-		g.Interval == 0 &&
-		!g.WorkDir.IsSet() &&
-		g.SubDir == "" &&
-		g.Mode == "" &&
-		g.Auth.IsZero()
 }

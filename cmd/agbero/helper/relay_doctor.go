@@ -13,7 +13,7 @@ import (
 	"github.com/agberohq/agbero/internal/core/alaye"
 	"github.com/agberohq/agbero/internal/core/def"
 	"github.com/agberohq/agbero/internal/hub/discovery"
-	relayhub "github.com/agberohq/agbero/internal/hub/relay"
+	"github.com/agberohq/agbero/internal/hub/relay"
 	"github.com/agberohq/agbero/internal/hub/secrets"
 	"github.com/agberohq/agbero/internal/pkg/ui"
 )
@@ -21,20 +21,39 @@ import (
 // stageRelayURL is the doctor's stage name for endpoint resolution.
 const stageRelayURL = "relay URL"
 
-type doctorStatus string
-
 const (
-	doctorPass doctorStatus = "PASS"
-	doctorWarn doctorStatus = "WARN"
 	doctorFail doctorStatus = "FAIL"
+	doctorPass doctorStatus = "PASS"
 	doctorSkip doctorStatus = "SKIP"
+	doctorWarn doctorStatus = "WARN"
 )
+
+type doctorStatus string
 
 type doctorStage struct {
 	Name    string
 	Status  doctorStatus
 	Detail  string
 	Actions []string
+}
+
+// agentSite is one agent block found in the local configuration.
+type agentSite struct {
+	HostName      string
+	Host          *alaye.Host
+	Agent         alaye.Agent
+	Exposes       []alaye.Expose
+	LocalURL      string
+	LocalSNI      string
+	LocalInsecure bool
+}
+
+type tlsProbeInfo struct {
+	Version  uint16
+	Subject  string
+	Issuer   string
+	NotAfter time.Time
+	Names    string
 }
 
 type doctorReport struct {
@@ -89,52 +108,6 @@ func (d *doctorReport) print(f *ui.Flow) {
 	}
 }
 
-// agentSite is one agent block found in the local configuration.
-type agentSite struct {
-	HostName      string
-	Host          *alaye.Host
-	Agent         alaye.Agent
-	Exposes       []alaye.Expose
-	LocalURL      string
-	LocalSNI      string
-	LocalInsecure bool
-}
-
-func findAgentSites(hosts map[string]*alaye.Host, name string) []agentSite {
-	seen := make(map[*alaye.Host]bool, len(hosts))
-	var out []agentSite
-	for _, h := range hosts {
-		if h == nil || seen[h] {
-			continue
-		}
-		seen[h] = true
-		for _, a := range h.Agents {
-			if !strings.EqualFold(a.Name, name) {
-				continue
-			}
-			site := agentSite{Host: h, Agent: a, HostName: firstDomain(h)}
-			for _, route := range h.Routes {
-				for _, ex := range route.Exposes {
-					if ex.Via == a.Name {
-						site.Exposes = append(site.Exposes, ex)
-					}
-				}
-			}
-			site.LocalURL, site.LocalSNI, site.LocalInsecure = relayhub.ResolveLocal(h, a)
-			out = append(out, site)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].HostName < out[j].HostName })
-	return out
-}
-
-func firstDomain(h *alaye.Host) string {
-	if h == nil || len(h.Domains) == 0 {
-		return ""
-	}
-	return h.Domains[0]
-}
-
 // Doctor diagnoses one agent wherever it can be observed: from the local
 // configuration when this host runs the agent, and from the live relay state
 // when this host runs the relay. Both sides are checked when both are present.
@@ -160,8 +133,8 @@ func (r *Relay) Doctor(configPath, name string, opts ProbeOptions) bool {
 	}
 	sites := findAgentSites(hosts, name)
 	servers, snapErr := fetchRelaySnapshot(global, opts.AdminToken)
-	var server *relayhub.ServerSnapshot
-	var liveAgent *relayhub.AgentSnapshot
+	var server *relay.ServerSnapshot
+	var liveAgent *relay.AgentSnapshot
 	for i := range servers {
 		for j := range servers[i].Agents {
 			if strings.EqualFold(servers[i].Agents[j].ID, name) {
@@ -200,49 +173,6 @@ func (r *Relay) Doctor(configPath, name string, opts ProbeOptions) bool {
 		f.Info("  pass --admin-token (or set AGBERO_ADMIN_TOKEN) to read this relay's live state")
 	}
 	return healthy
-}
-
-// runsRelay reports whether this host's configuration defines a relay server.
-// Only then does the local admin API hold relay state worth reading.
-func runsRelay(hosts map[string]*alaye.Host) bool {
-	for _, h := range hosts {
-		if h != nil && len(h.Relays) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func printKnownAgents(f *ui.Flow, hosts map[string]*alaye.Host, servers []relayhub.ServerSnapshot, snapErr error) {
-	var names []string
-	seen := map[string]bool{}
-	for _, h := range hosts {
-		for _, a := range h.Agents {
-			if !seen[a.Name] {
-				seen[a.Name] = true
-				names = append(names, a.Name)
-			}
-		}
-	}
-	for _, s := range servers {
-		for _, a := range s.Agents {
-			if !seen[a.ID] {
-				seen[a.ID] = true
-				names = append(names, a.ID)
-			}
-		}
-	}
-	sort.Strings(names)
-	switch {
-	case len(names) > 0:
-		f.Info("agents known on this host: " + strings.Join(names, ", "))
-		f.Info("run: agbero relay doctor <agent>")
-	case snapErr != nil:
-		f.Info("no agents in the local configs and the relay state is unavailable: " + snapErr.Error())
-		f.Info("run this on the agent host, or enable the relay admin API on loopback")
-	default:
-		f.Info("no agents are configured locally or connected to this relay")
-	}
 }
 
 func (r *Relay) doctorClient(f *ui.Flow, rep *doctorReport, site agentSite, global *alaye.Global, opts ProbeOptions) {
@@ -307,10 +237,10 @@ func (r *Relay) doctorClient(f *ui.Flow, rep *doctorReport, site agentSite, glob
 	// authentication; an authenticated check also returns the relay's view of
 	// the agent's session.
 	authOK := false
-	var session *relayhub.SessionReport
+	var session *relay.SessionReport
 	if secret != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), def.RelayAuthTimeout)
-		report, err := relayhub.ProbeSession(ctx, site.Agent.Relay, site.Agent.Name, secret, "", site.Agent.Insecure)
+		report, err := relay.ProbeSession(ctx, site.Agent.Relay, site.Agent.Name, secret, "", site.Agent.Insecure)
 		cancel()
 		if err != nil {
 			rep.add(stageAuth, doctorFail, err.Error(), "verify the enrollment token on the relay and that the agent is not revoked")
@@ -438,7 +368,7 @@ func (r *Relay) doctorClient(f *ui.Flow, rep *doctorReport, site agentSite, glob
 	}
 }
 
-func (r *Relay) doctorServer(f *ui.Flow, rep *doctorReport, server *relayhub.ServerSnapshot, agent *relayhub.AgentSnapshot, opts ProbeOptions) {
+func (r *Relay) doctorServer(f *ui.Flow, rep *doctorReport, server *relay.ServerSnapshot, agent *relay.AgentSnapshot, opts ProbeOptions) {
 	detail := fmt.Sprintf("connected %s, streams %d", age(agent.ConnectedAt), agent.Streams)
 	if agent.Reconnects > 0 {
 		rep.add(stageSession, doctorWarn, fmt.Sprintf("%s, reconnects %d", detail, agent.Reconnects),
@@ -451,7 +381,7 @@ func (r *Relay) doctorServer(f *ui.Flow, rep *doctorReport, server *relayhub.Ser
 	}
 
 	type routeTarget struct {
-		rt  relayhub.RouteSnapshot
+		rt  relay.RouteSnapshot
 		url string
 	}
 	var routes []routeTarget
@@ -518,6 +448,41 @@ func (r *Relay) doctorServer(f *ui.Flow, rep *doctorReport, server *relayhub.Ser
 	}
 }
 
+func findAgentSites(hosts map[string]*alaye.Host, name string) []agentSite {
+	seen := make(map[*alaye.Host]bool, len(hosts))
+	var out []agentSite
+	for _, h := range hosts {
+		if h == nil || seen[h] {
+			continue
+		}
+		seen[h] = true
+		for _, a := range h.Agents {
+			if !strings.EqualFold(a.Name, name) {
+				continue
+			}
+			site := agentSite{Host: h, Agent: a, HostName: firstDomain(h)}
+			for _, route := range h.Routes {
+				for _, ex := range route.Exposes {
+					if ex.Via == a.Name {
+						site.Exposes = append(site.Exposes, ex)
+					}
+				}
+			}
+			site.LocalURL, site.LocalSNI, site.LocalInsecure = relay.ResolveLocal(h, a)
+			out = append(out, site)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].HostName < out[j].HostName })
+	return out
+}
+
+func firstDomain(h *alaye.Host) string {
+	if h == nil || len(h.Domains) == 0 {
+		return ""
+	}
+	return h.Domains[0]
+}
+
 func humanLeft(d time.Duration) string {
 	switch {
 	case d < 0:
@@ -531,12 +496,36 @@ func humanLeft(d time.Duration) string {
 	}
 }
 
-type tlsProbeInfo struct {
-	Version  uint16
-	Subject  string
-	Issuer   string
-	NotAfter time.Time
-	Names    string
+func printKnownAgents(f *ui.Flow, hosts map[string]*alaye.Host, servers []relay.ServerSnapshot, snapErr error) {
+	var names []string
+	seen := map[string]bool{}
+	for _, h := range hosts {
+		for _, a := range h.Agents {
+			if !seen[a.Name] {
+				seen[a.Name] = true
+				names = append(names, a.Name)
+			}
+		}
+	}
+	for _, s := range servers {
+		for _, a := range s.Agents {
+			if !seen[a.ID] {
+				seen[a.ID] = true
+				names = append(names, a.ID)
+			}
+		}
+	}
+	sort.Strings(names)
+	switch {
+	case len(names) > 0:
+		f.Info("agents known on this host: " + strings.Join(names, ", "))
+		f.Info("run: agbero relay doctor <agent>")
+	case snapErr != nil:
+		f.Info("no agents in the local configs and the relay state is unavailable: " + snapErr.Error())
+		f.Info("run this on the agent host, or enable the relay admin API on loopback")
+	default:
+		f.Info("no agents are configured locally or connected to this relay")
+	}
 }
 
 func probeTLS(hostport, sni string, insecure bool, timeout time.Duration) (tlsProbeInfo, error) {
@@ -560,6 +549,17 @@ func probeTLS(hostport, sni string, insecure bool, timeout time.Duration) (tlsPr
 		info.Names = strings.Join(c.DNSNames, ", ")
 	}
 	return info, nil
+}
+
+// runsRelay reports whether this host's configuration defines a relay server.
+// Only then does the local admin API hold relay state worth reading.
+func runsRelay(hosts map[string]*alaye.Host) bool {
+	for _, h := range hosts {
+		if h != nil && len(h.Relays) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // secretValue resolves an enrollment reference without printing, so the doctor

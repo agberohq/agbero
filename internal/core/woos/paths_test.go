@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+func TestDefaultPathsCustomHomeUsesWebSubdir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGBERO_HOME", home)
+	paths := DefaultPaths()
+
+	if want := filepath.Join(home, "www"); paths.WebDir.Path() != want {
+		t.Fatalf("web dir = %q, want %q", paths.WebDir.Path(), want)
+	}
+}
+
 func TestDefaultPathsWebDirIsNotConfigDir(t *testing.T) {
 	t.Setenv("AGBERO_HOME", "")
 	paths := DefaultPaths()
@@ -17,16 +27,6 @@ func TestDefaultPathsWebDirIsNotConfigDir(t *testing.T) {
 		if want := filepath.Join("/var/www", "agbero"); paths.WebDir.Path() != want {
 			t.Fatalf("web dir = %q, want %q", paths.WebDir.Path(), want)
 		}
-	}
-}
-
-func TestDefaultPathsCustomHomeUsesWebSubdir(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("AGBERO_HOME", home)
-	paths := DefaultPaths()
-
-	if want := filepath.Join(home, "www"); paths.WebDir.Path() != want {
-		t.Fatalf("web dir = %q, want %q", paths.WebDir.Path(), want)
 	}
 }
 
