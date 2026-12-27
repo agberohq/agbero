@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"encoding/json"
+	"maps"
 	"sync"
 	"time"
 
@@ -15,6 +16,11 @@ const (
 	tombstoneTTL = 24 * time.Hour
 	lockTTL      = 60 * time.Second
 	challengeTTL = 15 * time.Minute
+
+	// maxGossipMessage is the largest message that surely fits into one gossip
+	// packet (1400 bytes, less encryption and framing). memberlist never sends a
+	// queued message that is larger, so those go to each peer over TCP.
+	maxGossipMessage = 1024
 )
 
 type delegate struct {
@@ -28,6 +34,10 @@ type delegate struct {
 	configMgr      *Distributor
 	keeperSnapshot func() map[string][]byte
 	keeperWrite    func(key string, value []byte)
+
+	// secretTimes holds when each secret was last written, as far as this node
+	// knows. Without it, two nodes that join would each take the other's value.
+	secretTimes map[string]int64
 }
 
 // newDelegate initializes the state manager for gossip events.
@@ -45,6 +55,7 @@ func newDelegate(cfg Config, handler UpdateHandler, logger *ll.Logger, metrics M
 		configMgr:      configMgr,
 		keeperSnapshot: cfg.KeeperSnapshot,
 		keeperWrite:    cfg.KeeperWrite,
+		secretTimes:    make(map[string]int64),
 	}
 }
 
@@ -86,8 +97,14 @@ func (d *delegate) LocalState(join bool) []byte {
 	d.mu.RLock()
 	storeCopy := make(map[string]Envelope, len(d.store))
 	for k, v := range d.store {
+		// The record of a written secret has no value, which a peer would take for
+		// a deletion.
+		if _, written := d.secretTimes[k]; v.Op == OpSecret && written {
+			continue
+		}
 		storeCopy[k] = v
 	}
+	secretTimes := maps.Clone(d.secretTimes)
 	d.mu.RUnlock()
 
 	type stateDoc struct {
@@ -99,7 +116,6 @@ func (d *delegate) LocalState(join bool) []byte {
 
 	if join && d.keeperSnapshot != nil && d.cipher != nil {
 		snapshot := d.keeperSnapshot()
-		now := time.Now().UnixNano()
 		for key, plaintext := range snapshot {
 			encrypted, err := d.cipher.Encrypt(plaintext)
 			zero.Bytes(plaintext)
@@ -111,7 +127,7 @@ func (d *delegate) LocalState(join bool) []byte {
 				Op:        OpSecret,
 				Key:       key,
 				Value:     encrypted,
-				Timestamp: now,
+				Timestamp: secretTimes[key], // 0: written before this node started
 			})
 		}
 		if len(doc.Secrets) > 0 {
@@ -167,10 +183,7 @@ func (d *delegate) MergeRemoteState(buf []byte, join bool) {
 			d.logger.Warn("cluster: received keeper secrets but no keeper write handler — secrets dropped")
 		} else {
 			applied := 0
-			for _, env := range doc.Secrets {
-				if env.Op != OpSecret || len(env.Value) == 0 {
-					continue
-				}
+			for _, env := range d.newerSecrets(doc.Secrets) {
 				plaintext, err := d.cipher.Decrypt(env.Value)
 				if err != nil {
 					d.logger.Error("cluster: failed to decrypt secret", "key", env.Key, "err", err)
@@ -185,6 +198,38 @@ func (d *delegate) MergeRemoteState(buf []byte, join bool) {
 	}
 }
 
+// newerSecrets picks the secrets of a peer that this node lacks or has in an older
+// version. When nobody knows which of two versions is newer, each node keeps its own.
+func (d *delegate) newerSecrets(received []Envelope) []Envelope {
+	var own map[string][]byte
+	if d.keeperSnapshot != nil {
+		own = d.keeperSnapshot()
+		defer func() {
+			for _, plaintext := range own {
+				zero.Bytes(plaintext)
+			}
+		}()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var newer []Envelope
+	for _, env := range received {
+		if env.Op != OpSecret || len(env.Value) == 0 {
+			continue
+		}
+		known := max(d.secretTimes[env.Key], d.store[env.Key].Timestamp)
+		_, have := own[env.Key]
+		if env.Timestamp < known || (env.Timestamp == known && (have || known > 0)) {
+			continue
+		}
+		if env.Timestamp > 0 {
+			d.secretTimes[env.Key] = env.Timestamp
+		}
+		newer = append(newer, env)
+	}
+	return newer
+}
+
 func (d *delegate) apply(env Envelope, local bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -193,6 +238,11 @@ func (d *delegate) apply(env Envelope, local bool) {
 	age := time.Duration(time.Now().UnixNano() - env.Timestamp)
 	if age > tombstoneTTL {
 		d.logger.Debug("cluster: discarding stale envelope", "key", env.Key, "age", age)
+		d.metrics.IncUpdatesIgnored()
+		return
+	}
+
+	if env.Op == OpRoute && routeExpired(env.Value) {
 		d.metrics.IncUpdatesIgnored()
 		return
 	}
@@ -225,8 +275,9 @@ func (d *delegate) apply(env Envelope, local bool) {
 	// Broadcast must happen before any early returns so that every op —
 	// including OpSecret — is disseminated to peers when it originates locally.
 	if local && d.queue != nil {
-		if env.Op != OpConfig && env.Op != OpCert {
-			d.queue.QueueBroadcast(&peerUpdate{env: env})
+		update := &peerUpdate{env: env}
+		if env.Op != OpConfig && env.Op != OpCert && len(update.Message()) <= maxGossipMessage {
+			d.queue.QueueBroadcast(update)
 		}
 	}
 
@@ -239,6 +290,11 @@ func (d *delegate) apply(env Envelope, local bool) {
 	// replayed secret packet would be accepted unconditionally.
 	if env.Op == OpSecret {
 		d.handleSecretUpdate(env)
+		if len(env.Value) == 0 {
+			delete(d.secretTimes, env.Key)
+		} else {
+			d.secretTimes[env.Key] = env.Timestamp
+		}
 		// Store a tombstone that carries the timestamp but no key material so
 		// that future envelopes for the same key are correctly ordered.
 		tombstone := env
@@ -369,11 +425,23 @@ func (d *delegate) pruneTombstones() {
 				delete(d.store, k)
 			}
 		case OpRoute:
-			if delEnv, ok := d.store[k]; ok && delEnv.Op == OpDel {
+			// Every node expires a route by its own clock; nothing is broadcast.
+			if routeExpired(env.Value) {
 				delete(d.store, k)
 			}
 		}
 	}
+}
+
+// routeExpired reports whether a route registered with a TTL has run out.
+func routeExpired(value []byte) bool {
+	var route struct {
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(value, &route); err != nil {
+		return false
+	}
+	return !route.ExpiresAt.IsZero() && time.Now().After(route.ExpiresAt)
 }
 
 func (d *delegate) get(key string) ([]byte, bool) {

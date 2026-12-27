@@ -140,3 +140,29 @@ func TestRouteAPI(t *testing.T) {
 		t.Error("route should have been deleted from cluster state")
 	}
 }
+
+func TestRouteAPI_WithoutCluster(t *testing.T) {
+	r := chi.NewRouter()
+	RouterHandler(&Shared{Logger: ll.New("test").Disable()}, r)
+	body := `{"host":"a.example.com","route":{"path":"/"}}`
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/route", bytes.NewBufferString(body)),
+		httptest.NewRequest(http.MethodDelete, "/route?host=a.example.com&path=/", nil),
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s got %d, want 503", req.Method, w.Code)
+		}
+	}
+}
+
+func TestRoutePayload_ValidateNormalises(t *testing.T) {
+	p := routePayload{Host: "api.example.com"}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Route.Path != "/" {
+		t.Errorf("path = %q, want /", p.Route.Path)
+	}
+}

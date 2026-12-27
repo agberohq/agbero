@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -167,14 +169,11 @@ func (c *Distributor) ShouldBroadcast(domain string, content []byte) bool {
 	return existing != checksum
 }
 
-// ShouldBroadcastDeletion determines if a deleted file was previously tracked.
-// It returns true to authorize a cluster-wide deletion broadcast without modifying state.
-func (c *Distributor) ShouldBroadcastDeletion(domain string) bool {
+// Tracked lists the hosts whose files are known to be on disk.
+func (c *Distributor) Tracked() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
-	_, exists := c.checksums[domain]
-	return exists
+	return slices.Collect(maps.Keys(c.checksums))
 }
 
 // UpdateChecksum manually forces a checksum update for a domain.

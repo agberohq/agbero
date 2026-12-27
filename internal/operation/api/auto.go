@@ -78,14 +78,7 @@ func (rt *AutoRoute) addRoute(w http.ResponseWriter, r *http.Request) {
 	// routes come from potentially untrusted service tokens and must never be
 	// allowed to reach private IP space.
 	payload.Route.EnforceBackendSSRF = true
-	wrapper := discovery.ClusterRouteWrapper{
-		Route: payload.Route,
-	}
-	if payload.TTLSeconds > 0 {
-		wrapper.ExpiresAt = time.Now().Add(time.Duration(payload.TTLSeconds) * time.Second)
-	}
-
-	val, err := json.Marshal(wrapper)
+	val, err := discovery.EncodeClusterRoute(payload.Route, time.Duration(payload.TTLSeconds)*time.Second)
 	if err != nil {
 		rt.errorResponse(w, http.StatusInternalServerError, "failed to serialize route")
 		return

@@ -87,6 +87,12 @@ Copy this value to `secret_key` in `agbero.hcl` on **every node**. All nodes in 
 
 "Reliable TCP" here means memberlist's reliable send to peers that are currently connected. It is not durable delivery. A node that is down at write time is reconciled from the join snapshot when it returns.
 
+A host file is copied to the other nodes whenever it is created, changed or deleted on any node, in the admin console or on disk. `admin.hcl` describes the node itself and stays local. Host files that were on a node before it started are not sent out.
+
+A node that loses its peers keeps serving from local state and tries to reach them again every 30 seconds. Of two versions of a secret, the one written last wins.
+
+Nodes are named after the admin address, or after host name and IP address when the admin console listens on a local address, which is the default.
+
 ### Cluster Manager Implementation
 
 The synchronization layer lives in `internal/hub/cluster/`:

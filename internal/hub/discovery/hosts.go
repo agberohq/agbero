@@ -31,12 +31,13 @@ var hostTempSeq atomic.Uint64
 const ClusterRoutePrefix = "route:"
 
 const (
-	configSyncNamespace = "config_sync"
-	debounceDelay       = 500 * time.Millisecond
-	debounceMaxWait     = 2 * time.Second
-	notifyChanBuffer    = 1
-	zeroValue           = 0
-	emptyString         = ""
+	debounceDelay    = 500 * time.Millisecond
+	debounceMaxWait  = 2 * time.Second
+	notifyChanBuffer = 1
+	zeroValue        = 0
+	emptyString      = ""
+	adminHostName    = "admin"
+	localhostSuffix  = ".localhost"
 )
 
 // ClusterRouteWrapper is the gossip payload for ephemeral routes created via
@@ -45,6 +46,18 @@ const (
 type ClusterRouteWrapper struct {
 	Route     alaye.Route `json:"route"`
 	ExpiresAt time.Time   `json:"expires_at"`
+	// Secrets carries what the JSON form of the route hides. Cluster traffic is
+	// encrypted with the gossip secret key.
+	Secrets map[string]string `json:"secrets,omitempty"`
+}
+
+// EncodeClusterRoute renders a route for the other nodes. A zero ttl never expires.
+func EncodeClusterRoute(route alaye.Route, ttl time.Duration) ([]byte, error) {
+	wrapper := ClusterRouteWrapper{Route: route, Secrets: route.Secrets()}
+	if ttl > 0 {
+		wrapper.ExpiresAt = time.Now().Add(ttl)
+	}
+	return json.Marshal(wrapper)
 }
 
 type acceptEntry struct {
@@ -58,7 +71,11 @@ type Host struct {
 
 	mu            sync.RWMutex
 	hosts         map[string]*alaye.Host
+	edits         uint64 // counts hosts set or deleted through the API
 	clusterRoutes map[string]alaye.Route
+	// runtime holds hosts that exist only in memory (relay subdomains), keyed by
+	// domain, so that rescanning the hosts directory does not drop them.
+	runtime map[string]*alaye.Host
 
 	lookupMap    atomic.Value
 	aliasLookup  atomic.Value
@@ -76,36 +93,7 @@ type Host struct {
 	loaded       bool
 	ownsLifetime bool
 
-	configSync *ConfigSync
 	clusterMgr *cluster.Manager
-}
-
-type ConfigSync struct {
-	logger  *ll.Logger
-	cluster *cluster.Manager
-}
-
-// NewConfigSync initializes the bridge between discovery and cluster configurations.
-// It relies completely on the cluster's Distributor for state tracking.
-func NewConfigSync(logger *ll.Logger, cluster *cluster.Manager) *ConfigSync {
-	return &ConfigSync{
-		logger:  logger.Namespace(configSyncNamespace),
-		cluster: cluster,
-	}
-}
-
-func (c *ConfigSync) ShouldBroadcast(domain string, content []byte) bool {
-	if c.cluster == nil || c.cluster.ConfigManager() == nil {
-		return false
-	}
-	return c.cluster.ConfigManager().ShouldBroadcast(domain, content)
-}
-
-func (c *ConfigSync) ShouldBroadcastDeletion(domain string) bool {
-	if c.cluster == nil || c.cluster.ConfigManager() == nil {
-		return false
-	}
-	return c.cluster.ConfigManager().ShouldBroadcastDeletion(domain)
 }
 
 func NewHost(hostsDir expect.Folder, opts ...Option) *Host {
@@ -113,6 +101,7 @@ func NewHost(hostsDir expect.Folder, opts ...Option) *Host {
 		hostsDir:      hostsDir,
 		hosts:         make(map[string]*alaye.Host),
 		clusterRoutes: make(map[string]alaye.Route),
+		runtime:       make(map[string]*alaye.Host),
 		changed:       make(chan struct{}, notifyChanBuffer),
 		loaded:        false,
 	}
@@ -233,23 +222,14 @@ func (hm *Host) OnClusterChange(key string, value []byte, deleted bool) {
 }
 
 // handleRouteDeletion removes an ephemeral route and triggers a routing rebuild.
-// It broadcasts an OpDel message so every cluster peer removes the route from
-// its own gossip store. Without this broadcast the expired OpRoute envelope
-// stays in distributed memory forever, causing unbounded growth as microservices
-// repeatedly register and expire routes — eventually OOM-crashing the cluster.
+// It runs for a deletion that came from the cluster and when a route expires,
+// which every node notices by itself, so there is nothing to broadcast.
 func (hm *Host) handleRouteDeletion(key string) {
 	hm.mu.Lock()
 	delete(hm.clusterRoutes, key)
 	hm.mu.Unlock()
 
 	hm.lifetimes.CancelTimed(key)
-
-	// Broadcast the deletion so remote nodes remove the OpRoute envelope from
-	// their gossip stores. The full key (with ClusterRoutePrefix) is used so
-	// the Delete targets the correct store entry on every peer.
-	if hm.clusterMgr != nil {
-		hm.clusterMgr.Delete(ClusterRoutePrefix + key)
-	}
 
 	hm.logger.Fields("key", key).Info("cluster route removed")
 	hm.debouncer.Do(hm.rebuildAndNotify)
@@ -269,6 +249,12 @@ func (hm *Host) handleRouteUpdate(originalKey, trimmedKey string, value []byte) 
 			return
 		}
 	}
+	wrapper.Route.SetSecrets(wrapper.Secrets)
+	woos.DefaultRoute(&wrapper.Route)
+	if err := wrapper.Route.CheckSecrets(); err != nil {
+		hm.logger.Fields("key", originalKey, "err", err).Error("ignoring cluster route without its secrets")
+		return
+	}
 
 	if !wrapper.ExpiresAt.IsZero() {
 		timeLeft := time.Until(wrapper.ExpiresAt)
@@ -284,8 +270,6 @@ func (hm *Host) handleRouteUpdate(originalKey, trimmedKey string, value []byte) 
 	} else {
 		hm.lifetimes.CancelTimed(trimmedKey)
 	}
-
-	woos.DefaultRoute(&wrapper.Route)
 
 	hm.mu.Lock()
 	hm.clusterRoutes[trimmedKey] = wrapper.Route
@@ -393,6 +377,7 @@ func (hm *Host) addWatchRecursive(root string) error {
 func (hm *Host) watchLoop() {
 	debouncedReload := zulu.Debounce(debounceDelay, func() {
 		_ = hm.ReloadFull()
+		hm.syncCluster()
 	})
 
 	for {
@@ -436,32 +421,63 @@ func (hm *Host) handleEvent(event fsnotify.Event, debouncedReload func()) {
 		return
 	}
 
-	if hm.clusterMgr != nil && hm.configSync != nil {
-		domain := strings.TrimSuffix(base, def.HCLSuffix)
-
-		isRemove := event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename)
-		isWrite := event.Has(fsnotify.Write) || event.Has(fsnotify.Create)
-
-		if isRemove {
-			if hm.configSync.ShouldBroadcastDeletion(domain) {
-				go hm.clusterMgr.BroadcastConfig(domain, nil, true)
-			}
-		} else if isWrite {
-			content, err := os.ReadFile(event.Name)
-			if err == nil {
-				if hm.configSync.ShouldBroadcast(domain, content) {
-					go hm.clusterMgr.BroadcastConfig(domain, content, false)
-				}
-			}
-		}
-	}
-
 	hm.logger.Fields(
 		"event", event.Op.String(),
 		"file", filepath.Base(event.Name),
 	).Debug("config change detected, scheduling reload")
 
 	debouncedReload()
+}
+
+// syncCluster sends the host files that were changed or deleted on this node to
+// the others. It compares the directory with what was last sent or received,
+// because file events alone are misleading: editors that save by renaming report
+// a deletion for a file that is still there.
+func (hm *Host) syncCluster() {
+	hm.mu.RLock()
+	cm := hm.clusterMgr
+	hm.mu.RUnlock()
+	if cm == nil {
+		return
+	}
+	files, err := hm.hostsDir.ReadFiles()
+	if err != nil {
+		hm.logger.Fields("err", err).Warn("cannot read hosts directory, cluster not updated")
+		return
+	}
+
+	onDisk := make(map[string]bool)
+	for _, file := range files {
+		name, isHCL := strings.CutSuffix(file.Name(), def.HCLSuffix)
+		if !isHCL || strings.HasPrefix(name, ".") {
+			continue
+		}
+		onDisk[name] = true
+		if name == adminHostName {
+			continue // describes this node only
+		}
+		content, err := os.ReadFile(hm.hostsDir.FilePath(file.Name()))
+		if err != nil || !cm.ConfigManager().ShouldBroadcast(name, content) {
+			continue
+		}
+		if err := cm.BroadcastConfig(name, content, false); err != nil {
+			hm.logger.Fields("host", name, "err", err).Error("failed to send host to cluster")
+		}
+	}
+
+	tracked := cm.ConfigManager().Tracked()
+	if len(onDisk) == 0 && len(tracked) > 1 {
+		hm.logger.Warn("hosts directory is empty; not deleting all hosts from the cluster")
+		return
+	}
+	for _, name := range tracked {
+		if onDisk[name] || name == adminHostName {
+			continue
+		}
+		if err := cm.BroadcastConfig(name, nil, true); err != nil {
+			hm.logger.Fields("host", name, "err", err).Error("failed to delete host from cluster")
+		}
+	}
 }
 
 // ReloadFull forcibly clears the active lookup maps and scans the disk anew.
@@ -477,30 +493,82 @@ func (hm *Host) ReloadFull() error {
 // loadInternal safely swaps out the configuration states from scanned files.
 // Protects the underlying mappings with a brief write lock.
 func (hm *Host) loadInternal() error {
-	newHosts, stats, err := hm.scanFromDisk()
-	if err != nil {
-		hm.logger.Fields("err", err).Error("failed to scan hosts from disk")
-		return err
-	}
+	hm.mu.RLock()
+	edits := hm.edits
+	hm.mu.RUnlock()
 
-	if err := alaye.ValidateHosts(newHosts); err != nil {
-		hm.logger.Fields("err", err).Error("host configuration failed relay-wide validation")
+	newHosts, total, err := hm.scanValid()
+	if err != nil {
 		return err
 	}
 
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
+	// A host saved or deleted during the scan may be missing from the result, or
+	// still in it. Read the directory again with edits held back.
+	if hm.edits != edits {
+		if newHosts, total, err = hm.scanValid(); err != nil {
+			return err
+		}
+	}
+
 	hm.hosts = newHosts
+	hm.mergeRuntimeLocked()
 	hm.loaded = true
 	hm.rebuildLookupLocked()
 
 	hm.logger.Fields(
-		"total_files", stats.TotalFiles,
+		"total_files", total,
 		"valid_hosts", len(newHosts),
 	).Info("host configuration loaded")
 
 	return nil
+}
+
+// scanValid reads every host file and checks the hosts against each other.
+func (hm *Host) scanValid() (map[string]*alaye.Host, int, error) {
+	hosts, stats, err := hm.scanFromDisk()
+	if err != nil {
+		hm.logger.Fields("err", err).Error("failed to scan hosts from disk")
+		return nil, 0, err
+	}
+	if err := alaye.ValidateHosts(hosts); err != nil {
+		hm.logger.Fields("err", err).Error("host configuration failed relay-wide validation")
+		return nil, 0, err
+	}
+	return hosts, stats.TotalFiles, nil
+}
+
+// InvalidFiles parses every host file and returns the error for each one that
+// does not parse or validate, keyed by path relative to the hosts directory.
+func (hm *Host) InvalidFiles() (map[string]error, error) {
+	invalid := make(map[string]error)
+	if !hm.hostsDirExists() {
+		return invalid, nil
+	}
+	root := hm.hostsDir.Path()
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), def.HCLSuffix) {
+			return nil
+		}
+		name, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			name = p
+		}
+		cfg, err := hm.loadOne(p)
+		if err == nil {
+			err = cfg.Validate()
+		}
+		if err != nil {
+			invalid[name] = err
+		}
+		return nil
+	})
+	return invalid, err
 }
 
 // scanFromDisk parses all valid HCL configuration files in the directory tree.
@@ -714,6 +782,24 @@ func (hm *Host) LoadCanonical() (map[string]*alaye.Host, error) {
 	return out, nil
 }
 
+// Canonical returns the host exactly as its config file defines it, with every
+// domain it serves. Get returns a per-domain view whose Domains holds only the
+// name that was looked up; writing that view back would drop the others.
+func (hm *Host) Canonical(hostname string) *alaye.Host {
+	view := hm.Get(hostname)
+	if view == nil || view.SourceFile == "" {
+		return view
+	}
+	hm.mu.RLock()
+	defer hm.mu.RUnlock()
+	for _, h := range hm.hosts {
+		if h != nil && h.SourceFile == view.SourceFile {
+			return h
+		}
+	}
+	return view
+}
+
 // LoadCanonicalByDomain is LoadCanonical keyed by each host's first domain, so
 // multi-domain aliases collapse to a single entry.
 func (hm *Host) LoadCanonicalByDomain() (map[string]*alaye.Host, error) {
@@ -833,6 +919,9 @@ func (hm *Host) rebuildLookupLocked() {
 		copy(combined.Routes, rts)
 
 		hm.sortRoutes(combined.Routes)
+		for i := range combined.Routes {
+			combined.Routes[i].HandlerKey = alaye.HostRouteKey(domain, baseCfg, &combined.Routes[i])
+		}
 		newLookup[domain] = &combined
 	}
 
@@ -954,17 +1043,58 @@ func (hm *Host) resolveDomain(lookup map[string]*alaye.Host, hostname string) st
 // Set mutates a configuration dynamically into memory without disk IO.
 // Exclusively updates the active routing maps and locks correctly.
 func (hm *Host) Set(domain string, cfg *alaye.Host) {
-	hm.set(domain, cfg, true)
+	hm.set(domain, cfg)
 }
 
 // SetRuntime installs an in-memory host without notifying the config watcher.
 // It is used for ephemeral relay subdomains, whose registration is derived from
 // the relay session rather than from a file change.
 func (hm *Host) SetRuntime(domain string, cfg *alaye.Host) {
-	hm.set(domain, cfg, false)
+	domain = zulu.NormalizeHost(domain)
+	if domain == emptyString {
+		return
+	}
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	if old := hm.runtime[domain]; old != nil {
+		delete(hm.runtime, domain)
+		if hm.hosts[domain] == old {
+			delete(hm.hosts, domain)
+		}
+	}
+	if cfg != nil {
+		woos.DefaultHost(cfg)
+		cfg.SourceFile = domain + def.HCLSuffix
+		hm.runtime[domain] = cfg
+	}
+	hm.mergeRuntimeLocked()
+	hm.rebuildLookupLocked()
 }
 
-func (hm *Host) set(domain string, cfg *alaye.Host, notify bool) {
+// mergeRuntimeLocked adds the runtime hosts to the host map. A configured host
+// always wins over a runtime one for the same domain.
+func (hm *Host) mergeRuntimeLocked() {
+	if len(hm.runtime) == 0 {
+		return
+	}
+	configured := make(map[string]bool)
+	for id, h := range hm.hosts {
+		if h == nil || hm.runtime[id] == h {
+			continue
+		}
+		for _, d := range h.Domains {
+			configured[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+	}
+	for domain, h := range hm.runtime {
+		if _, taken := hm.hosts[domain]; !taken && !configured[domain] {
+			hm.hosts[domain] = h
+		}
+	}
+}
+
+func (hm *Host) set(domain string, cfg *alaye.Host) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
@@ -972,6 +1102,7 @@ func (hm *Host) set(domain string, cfg *alaye.Host, notify bool) {
 	if domain == emptyString {
 		return
 	}
+	hm.edits++
 
 	if cfg == nil {
 		m := hm.lookupMap.Load().(map[string]*alaye.Host)
@@ -999,9 +1130,7 @@ func (hm *Host) set(domain string, cfg *alaye.Host, notify bool) {
 	}
 
 	hm.rebuildLookupLocked()
-	if notify {
-		hm.notifyChanged()
-	}
+	hm.notifyChanged()
 }
 
 // sanitizeHostFilename validates a host config filename before it is joined onto
@@ -1079,32 +1208,11 @@ func (hm *Host) Save(domain string) error {
 // Create writes cfg to disk for domain without requiring the host to be present
 // in the in-memory store. Used by the admin API to persist before updating memory.
 func (hm *Host) Create(domain string, cfg *alaye.Host) error {
-	filename := cfg.SourceFile
-	if filename == "" {
-		filename = zulu.NormalizeHost(domain) + def.HCLSuffix
-		cfg.SourceFile = filename
-	}
-
-	safeName, err := sanitizeHostFilename(filename)
+	data, err := parser.MarshalPrivate(cfg)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode host: %w", err)
 	}
-
-	// Open the hosts directory as a root to prevent path traversal
-	root, err := os.OpenRoot(hm.hostsDir.Path())
-	if err != nil {
-		return fmt.Errorf("open hosts root: %w", err)
-	}
-	defer root.Close()
-
-	// Create file safely within the root
-	f, err := root.Create(safeName)
-	if err != nil {
-		return fmt.Errorf("create file in root: %w", err)
-	}
-	defer f.Close()
-
-	return parser.Marshal(f, cfg)
+	return hm.CreateRaw(domain, cfg, data)
 }
 
 // CreateRaw writes raw HCL bytes directly to disk for a domain, bypassing
@@ -1187,6 +1295,7 @@ func (hm *Host) DeleteFile(domain string) error {
 
 	hostID := strings.TrimSuffix(safeName, def.HCLSuffix)
 	delete(hm.hosts, hostID)
+	hm.edits++
 	hm.rebuildLookupLocked()
 
 	root, err := os.OpenRoot(hm.hostsDir.Path())
@@ -1203,22 +1312,18 @@ func (hm *Host) DeleteFile(domain string) error {
 	return nil
 }
 
+// LikelyInternal reports whether name is the admin console's own host. Matching
+// by prefix also caught ordinary hosts such as "webhooks.example.com"; anything
+// else an operator wants locked is marked `protected` in its config.
 func (hm *Host) LikelyInternal(name string) bool {
-	if strings.HasPrefix(name, "admin") || strings.HasPrefix(name, "web") {
-		return true
-	}
-	return false
+	return name == adminHostName || name == adminHostName+localhostSuffix
 }
 
+// SetClusterManager makes changes to host files reach the other nodes.
 func (hm *Host) SetClusterManager(cm *cluster.Manager) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 	hm.clusterMgr = cm
-	if cm != nil {
-		hm.configSync = NewConfigSync(hm.logger, cm)
-	} else {
-		hm.configSync = nil
-	}
 }
 
 // validatePathSegment rejects values that could escape a base directory via path traversal.

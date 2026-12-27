@@ -118,6 +118,19 @@ func NewServer(opts ...Option) *Server {
 	return s
 }
 
+// clusterNodeName names this node in the cluster, or returns "" to leave that to
+// the cluster manager. Names must be unique, so the admin address serves only if it
+// identifies the machine; its default is a loopback address, the same on every node.
+func clusterNodeName(global *alaye.Global) string {
+	host, _, err := net.SplitHostPort(global.Admin.Address)
+	ip := net.ParseIP(host)
+	local := host == "" || host == def.LocalhostExact || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified()))
+	if err == nil && !local {
+		return global.Admin.Address
+	}
+	return ""
+}
+
 func (s *Server) OnClusterChange(key string, value []byte, deleted bool) {
 	if s.hostManager != nil {
 		s.hostManager.OnClusterChange(key, value, deleted)
@@ -294,15 +307,11 @@ func (s *Server) Start(configPath string) error {
 	if s.global.Gossip.Enabled.Active() {
 
 		cfg := cluster.Config{
-			Name:     s.global.Admin.Address,
+			Name:     clusterNodeName(s.global),
 			BindPort: s.global.Gossip.Port,
 			Secret:   []byte(s.global.Gossip.SecretKey.String()),
 			Seeds:    s.global.Gossip.Seeds,
 			HostsDir: s.global.Storage.HostsDir,
-		}
-		if cfg.Name == "" || strings.HasPrefix(cfg.Name, ":") {
-			hostname, _ := os.Hostname()
-			cfg.Name = fmt.Sprintf("agbero-%s-%d", hostname, s.global.Gossip.Port)
 		}
 
 		if s.keeperStore != nil {
@@ -310,8 +319,12 @@ func (s *Server) Start(configPath string) error {
 			cfg.KeeperWrite = s.keeperWrite
 		}
 
-		if cm, err := cluster.NewManager(cfg, s, s.logger); err == nil {
+		cm, err := cluster.NewManager(cfg, s, s.logger)
+		if err != nil {
+			s.logger.Fields("err", err).Error("cluster disabled: failed to start")
+		} else {
 			s.clusterManager = cm
+			s.hostManager.SetClusterManager(cm)
 			if s.shutdown != nil {
 				s.shutdown.RegisterFunc("ClusterHandler", func() { _ = s.clusterManager.Shutdown() })
 			}

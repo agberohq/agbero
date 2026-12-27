@@ -1,11 +1,16 @@
 package cluster
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"net"
 	"os"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/agberohq/agbero/internal/core/expect"
@@ -52,29 +57,105 @@ type Manager struct {
 	cipher    *security.Cipher
 	configMgr *Distributor
 	nodeName  string
+	seeds     []string
 }
 
 type eventDelegate struct {
 	logger  *ll.Logger
 	metrics Metrics
+
+	mu   sync.Mutex
+	lost map[string]time.Time // address of a vanished node -> when it was lost
 }
 
 func (e *eventDelegate) NotifyJoin(n *memberlist.Node) {
 	e.metrics.IncJoin()
+	e.mu.Lock()
+	delete(e.lost, n.Address())
+	e.mu.Unlock()
 	e.logger.Info("node joined cluster", "node", n.Name, "addr", n.Addr, "port", n.Port)
 }
 
 func (e *eventDelegate) NotifyLeave(n *memberlist.Node) {
 	e.metrics.IncLeave()
+	if n.State != memberlist.StateLeft { // did not say goodbye
+		e.mu.Lock()
+		if e.lost == nil {
+			e.lost = make(map[string]time.Time)
+		}
+		e.lost[n.Address()] = time.Now()
+		e.mu.Unlock()
+	}
 	e.logger.Info("node left cluster", "node", n.Name, "port", n.Port)
+}
+
+// lostNodes lists the addresses of nodes that dropped out and may come back.
+func (e *eventDelegate) lostNodes() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	maps.DeleteFunc(e.lost, func(_ string, since time.Time) bool { return time.Since(since) > tombstoneTTL })
+	return slices.Collect(maps.Keys(e.lost))
+}
+
+// NotifyConflict is called for a node with a name that is already in use. Such a
+// node is left out of the cluster.
+func (e *eventDelegate) NotifyConflict(existing, other *memberlist.Node) {
+	e.logger.Error("two cluster nodes have the same name, ignoring one", "node", existing.Name, "addr", existing.Addr, "ignored", other.Addr)
 }
 
 func (e *eventDelegate) NotifyUpdate(n *memberlist.Node) {}
 
+// advertiseAddress returns the address at which the peers can reach this node: the
+// one it uses to talk to a seed, or else one of its interfaces. Binding to all
+// addresses without this made nodes advertise 0.0.0.0, so peers dialled themselves.
+func advertiseAddress(seeds []string) string {
+	fallback := net.IPv4(127, 0, 0, 1)
+	for _, seed := range seeds {
+		// Connecting a UDP socket sends nothing; it only picks the route.
+		conn, err := net.Dial("udp", seed)
+		if err != nil {
+			continue
+		}
+		ip := conn.LocalAddr().(*net.UDPAddr).IP
+		_ = conn.Close()
+		if ip.IsGlobalUnicast() {
+			return ip.String()
+		}
+	}
+	addrs, _ := net.InterfaceAddrs()
+	var public net.IP
+	for _, addr := range addrs {
+		network, ok := addr.(*net.IPNet)
+		if !ok || !network.IP.IsGlobalUnicast() || network.IP.To4() == nil {
+			continue
+		}
+		if network.IP.IsPrivate() {
+			return network.IP.String()
+		}
+		if public == nil {
+			public = network.IP
+		}
+	}
+	if public != nil {
+		return public.String()
+	}
+	return fallback.String()
+}
+
 func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager, error) {
 	mConfig := memberlist.DefaultLANConfig()
+	if cfg.BindAddr != "" {
+		mConfig.BindAddr = cfg.BindAddr
+	} else {
+		mConfig.AdvertiseAddr = advertiseAddress(cfg.Seeds)
+		mConfig.AdvertisePort = cfg.BindPort
+	}
+	if cfg.Name == "" {
+		// The address keeps machines apart that share a host name, such as clones.
+		hostname, _ := os.Hostname()
+		cfg.Name = fmt.Sprintf("agbero-%s-%s:%d", hostname, cmp.Or(mConfig.AdvertiseAddr, cfg.BindAddr), cfg.BindPort)
+	}
 	mConfig.Name = cfg.Name
-	mConfig.BindAddr = cfg.BindAddr
 	mConfig.BindPort = cfg.BindPort
 	if len(cfg.Secret) > 0 {
 		mConfig.SecretKey = cfg.Secret
@@ -96,6 +177,7 @@ func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager,
 	events := &eventDelegate{logger: logger, metrics: metrics}
 	mConfig.Delegate = del
 	mConfig.Events = events
+	mConfig.Conflict = events
 
 	list, err := memberlist.Create(mConfig)
 	if err != nil {
@@ -133,6 +215,7 @@ func NewManager(cfg Config, handler UpdateHandler, logger *ll.Logger) (*Manager,
 		}
 	}
 
+	mgr.seeds = cfg.Seeds
 	go mgr.maintenanceLoop()
 	return mgr, nil
 }
@@ -148,7 +231,24 @@ func (m *Manager) maintenanceLoop() {
 			return
 		case <-ticker.C:
 			m.delegate.pruneTombstones()
+			m.rejoin()
 		}
+	}
+}
+
+// rejoin tries to reach nodes that dropped out, and the seeds while this node is
+// alone. memberlist gives up on a node soon after losing it, so without this a
+// network failure split the cluster until somebody restarted a node.
+func (m *Manager) rejoin() {
+	targets := m.events.lostNodes()
+	if m.list.NumMembers() <= 1 {
+		targets = append(targets, m.seeds...)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if n, _ := m.list.Join(targets); n > 0 && m.list.NumMembers() > 1 {
+		m.logger.Fields("nodes", n).Info("rejoined cluster")
 	}
 }
 
@@ -169,14 +269,7 @@ func (m *Manager) BroadcastReliable(op OpType, key string, value []byte) error {
 		return err
 	}
 
-	if m.list == nil {
-		return nil
-	}
-	for _, node := range m.list.Members() {
-		if node.Name != m.nodeName {
-			_ = m.list.SendReliable(node, data)
-		}
-	}
+	m.sendToPeers(data)
 	return nil
 }
 
@@ -201,6 +294,8 @@ func (m *Manager) BroadcastSecret(key string, plaintext []byte) error {
 	return nil
 }
 
+// BroadcastGossip applies a change locally and passes it on to all peers, over UDP
+// gossip or, when it does not fit into a packet, over TCP.
 func (m *Manager) BroadcastGossip(op OpType, key string, value []byte) {
 	env := Envelope{
 		Op:        op,
@@ -210,6 +305,27 @@ func (m *Manager) BroadcastGossip(op OpType, key string, value []byte) {
 		Timestamp: time.Now().UnixNano(),
 	}
 	m.delegate.apply(env, true)
+	if data := (&peerUpdate{env: env}).Message(); len(data) > maxGossipMessage {
+		m.sendToPeers(data)
+	}
+}
+
+// sendToPeers sends data to every connected peer over TCP. It does not wait: one
+// slow peer must not hold up the request that caused the change.
+func (m *Manager) sendToPeers(data []byte) {
+	if m.list == nil {
+		return
+	}
+	for _, node := range m.list.Members() {
+		if node.Name == m.nodeName {
+			continue
+		}
+		go func() {
+			if err := m.list.SendReliable(node, data); err != nil {
+				m.logger.Warn("failed to send change to peer", "node", node.Name, "err", err)
+			}
+		}()
+	}
 }
 
 // TryAcquireLock attempts a best-effort lock over gossip. It is useful for

@@ -34,8 +34,8 @@ type routePayload struct {
 	TTLSeconds int         `json:"ttl_seconds"`
 }
 
-func (r routePayload) Validate() error {
-
+// Validate checks the payload and normalises its host and path in place.
+func (r *routePayload) Validate() error {
 	h := expect.NewRaw(r.Host)
 	host, err := h.Domain()
 	if err != nil {
@@ -53,6 +53,10 @@ func (r routePayload) Validate() error {
 		return fmt.Errorf("invalid path: %w", err)
 	}
 	r.Route.Path = path
+
+	if err := r.Route.CheckSecrets(); err != nil {
+		return fmt.Errorf("invalid route: %w", err)
+	}
 
 	if r.TTLSeconds < 0 {
 		return fmt.Errorf("TTL cannot be negative")
@@ -95,6 +99,10 @@ func NewRoute(cfg *Shared) *Route {
 // addRoute handles POST requests to register a new route with optional expiration TTL.
 // It validates payload, wraps route with metadata, and stores it in the cluster KV.
 func (rt *Route) addRoute(w http.ResponseWriter, r *http.Request) {
+	if rt.cluster == nil {
+		rt.errorResponse(w, http.StatusServiceUnavailable, "clustering is not enabled")
+		return
+	}
 	var payload routePayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		rt.errorResponse(w, http.StatusBadRequest, "invalid json body")
@@ -106,15 +114,7 @@ func (rt *Route) addRoute(w http.ResponseWriter, r *http.Request) {
 		rt.errorResponse(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	wrapper := discovery.ClusterRouteWrapper{
-		Route: payload.Route,
-	}
-
-	if payload.TTLSeconds > 0 {
-		wrapper.ExpiresAt = time.Now().Add(time.Duration(payload.TTLSeconds) * time.Second)
-	}
-
-	val, err := json.Marshal(wrapper)
+	val, err := discovery.EncodeClusterRoute(payload.Route, time.Duration(payload.TTLSeconds)*time.Second)
 	if err != nil {
 		rt.errorResponse(w, http.StatusInternalServerError, "failed to serialize route")
 		return
@@ -132,6 +132,10 @@ func (rt *Route) addRoute(w http.ResponseWriter, r *http.Request) {
 // deleteRoute handles DELETE requests to remove a registered route from the cluster store.
 // It constructs the storage key from query params and emits a delete operation.
 func (rt *Route) deleteRoute(w http.ResponseWriter, r *http.Request) {
+	if rt.cluster == nil {
+		rt.errorResponse(w, http.StatusServiceUnavailable, "clustering is not enabled")
+		return
+	}
 	h := expect.NewRaw(r.URL.Query().Get("host"))
 	p := expect.NewRaw(r.URL.Query().Get("path"))
 

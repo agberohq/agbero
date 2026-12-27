@@ -542,7 +542,6 @@ func TestCluster_ConfigDeletionPropagation(t *testing.T) {
 	}, h1, logger)
 	defer cm1.Shutdown()
 	h1.clusterMgr = cm1
-	h1.configSync = NewConfigSync(h1.logger, cm1)
 
 	// Node 2
 	h2 := NewHost(tmpDir2, WithLogger(logger))
@@ -555,7 +554,6 @@ func TestCluster_ConfigDeletionPropagation(t *testing.T) {
 	}, h2, logger)
 	defer cm2.Shutdown()
 	h2.clusterMgr = cm2
-	h2.configSync = NewConfigSync(h2.logger, cm2)
 
 	time.Sleep(2 * time.Second)
 
@@ -666,7 +664,6 @@ func TestCluster_3NodeDataPropagation(t *testing.T) {
 	}
 	defer cm1.Shutdown()
 	h1.clusterMgr = cm1
-	h1.configSync = NewConfigSync(h1.logger, cm1)
 
 	// Create node 2 (joins node 1)
 	h2 := NewHost(tmpDir2, WithLogger(logger))
@@ -682,7 +679,6 @@ func TestCluster_3NodeDataPropagation(t *testing.T) {
 	}
 	defer cm2.Shutdown()
 	h2.clusterMgr = cm2
-	h2.configSync = NewConfigSync(h2.logger, cm2)
 
 	// Create node 3 (joins node 1)
 	h3 := NewHost(tmpDir3, WithLogger(logger))
@@ -698,7 +694,6 @@ func TestCluster_3NodeDataPropagation(t *testing.T) {
 	}
 	defer cm3.Shutdown()
 	h3.clusterMgr = cm3
-	h3.configSync = NewConfigSync(h3.logger, cm3)
 
 	// Wait for cluster to form with timeout
 	deadline := time.Now().Add(10 * time.Second)
@@ -726,7 +721,7 @@ func TestCluster_3NodeDataPropagation(t *testing.T) {
 	t.Logf("Created config on node1, broadcasting...")
 
 	// Trigger broadcast from node 1
-	if h1.configSync.ShouldBroadcast(domain, content) {
+	if cm1.ConfigManager().ShouldBroadcast(domain, content) {
 		if err := cm1.BroadcastConfig(domain, content, false); err != nil {
 			t.Fatalf("broadcast failed: %v", err)
 		}
@@ -952,5 +947,55 @@ func TestAcceptAliasResolveLongestPrefix(t *testing.T) {
 	_, path, prefix, ok = hm.Resolve("wo.egungun.xyz", "/other")
 	if !ok || path != "/other" || prefix != "/" {
 		t.Fatalf("host-only fallback = %q %q %v", path, prefix, ok)
+	}
+}
+
+// Relay subdomains exist only in memory; rescanning the directory must keep them,
+// and a configured host for the same name must win.
+func TestHost_RuntimeHostsSurviveReload(t *testing.T) {
+	dir := expect.NewFolder(t.TempDir())
+	hm := NewHost(dir)
+	defer hm.Close()
+	const name = "show.relay.example.com"
+	hm.SetRuntime(name, &alaye.Host{Domains: []string{name}})
+	if err := hm.ReloadFull(); err != nil {
+		t.Fatal(err)
+	}
+	if hm.GetDomain(name) == nil {
+		t.Fatal("reload dropped the runtime host")
+	}
+
+	file := `domains = ["` + name + `"]
+route "/" {
+  backend {
+    server { address = "http://127.0.0.1:3000" }
+  }
+}
+`
+	if err := dir.Put("mine.hcl", []byte(file), expect.FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := hm.ReloadFull(); err != nil {
+		t.Fatal(err)
+	}
+	if h := hm.GetDomain(name); h == nil || len(h.Routes) != 1 {
+		t.Fatalf("configured host does not win: %+v", h)
+	}
+	hm.SetRuntime(name, nil)
+	if h := hm.GetDomain(name); h == nil || len(h.Routes) != 1 {
+		t.Fatal("removing the runtime host removed the configured one")
+	}
+}
+
+func TestHost_LikelyInternal(t *testing.T) {
+	hm := NewHost(expect.NewFolder(""))
+	defer hm.Close()
+	for name, want := range map[string]bool{
+		"admin": true, "admin.localhost": true,
+		"webhooks.example.com": false, "web.example.com": false, "administration.example.com": false,
+	} {
+		if got := hm.LikelyInternal(name); got != want {
+			t.Errorf("LikelyInternal(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
