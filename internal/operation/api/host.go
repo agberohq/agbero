@@ -8,8 +8,9 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/agberohq/agbero/internal/core/alaye"
@@ -103,165 +104,14 @@ func (r hostCreateRequest) Validate() error {
 		seenProxies[key] = true
 	}
 
+	if err := alaye.RejectPlaceholders(r.Config); err != nil {
+		return err
+	}
 	if err := r.Config.Validate(); err != nil {
 		return fmt.Errorf("configuration validation failed: %w", err)
 	}
 
 	return nil
-}
-
-// mergeRedactedSecrets copies credential fields that the read API replaced with
-// def.RedactedValue (or dropped entirely, like basic_auth.users) from the
-// existing config into the incoming one.
-//
-// Without this, the natural client flow — GET a host, edit it, PUT it back —
-// writes "***" over every secret the sanitizer hid and silently destroys the
-// host's credentials. Route matching is by path; if the route is new, nothing is
-// merged. Must run BEFORE Validate(), because an empty basic_auth.users list is
-// rejected when the block is enabled.
-func mergeRedactedSecrets(existing, incoming *alaye.Host) {
-	if existing == nil || incoming == nil {
-		return
-	}
-	for i := range incoming.Routes {
-		in := &incoming.Routes[i]
-		ex := findRoute(existing.Routes, in.Path, i)
-		if ex == nil {
-			continue
-		}
-
-		if len(in.BasicAuth.Users) == 0 && len(ex.BasicAuth.Users) > 0 {
-			in.BasicAuth.Users = append([]string(nil), ex.BasicAuth.Users...)
-		}
-		if len(in.Protect.Users) == 0 && len(ex.Protect.Users) > 0 {
-			in.Protect.Users = append([]string(nil), ex.Protect.Users...)
-		}
-		if isRedactedExpectValue(in.JWTAuth.Secret) {
-			in.JWTAuth.Secret = ex.JWTAuth.Secret
-		}
-		// OAuth secrets are expect.Value: they marshal as "[REDACTED]", never as
-		// the plain def.RedactedValue sentinel, so both forms must be recognised.
-		if isRedactedExpectValue(in.OAuth.ClientSecret) {
-			in.OAuth.ClientSecret = ex.OAuth.ClientSecret
-		}
-		if isRedactedExpectValue(in.OAuth.CookieSecret) {
-			in.OAuth.CookieSecret = ex.OAuth.CookieSecret
-		}
-		if in.ForwardAuth.URL == def.RedactedValue {
-			in.ForwardAuth.URL = ex.ForwardAuth.URL
-		}
-		if isRedactedExpectValue(in.ForwardAuth.TLS.ClientCert) {
-			in.ForwardAuth.TLS.ClientCert = ex.ForwardAuth.TLS.ClientCert
-		}
-		if isRedactedExpectValue(in.ForwardAuth.TLS.ClientKey) {
-			in.ForwardAuth.TLS.ClientKey = ex.ForwardAuth.TLS.ClientKey
-		}
-		if isRedactedMap(in.Wasm.Config) {
-			in.Wasm.Config = cloneStringMap(ex.Wasm.Config)
-		}
-		if in.Backends.Tunnel == def.RedactedValue {
-			in.Backends.Tunnel = ex.Backends.Tunnel
-		}
-		mergeGitSecrets(&in.Web.Git, &ex.Web.Git)
-		for mi := range in.Web.Mounts {
-			inMount := &in.Web.Mounts[mi]
-			for ei := range ex.Web.Mounts {
-				if mountPathsEqual(inMount.Path, ex.Web.Mounts[ei].Path) {
-					mergeGitSecrets(&inMount.Git, &ex.Web.Mounts[ei].Git)
-					break
-				}
-			}
-		}
-		mergeGitSecrets(&in.Serverless.Git, &ex.Serverless.Git)
-	}
-
-	for ri := range incoming.Relays {
-		for rj := range existing.Relays {
-			if existing.Relays[rj].Name != incoming.Relays[ri].Name {
-				continue
-			}
-			if isRedactedExpectValue(incoming.Relays[ri].Auth.Token) {
-				incoming.Relays[ri].Auth.Token = existing.Relays[rj].Auth.Token
-			}
-			break
-		}
-	}
-	for ai := range incoming.Agents {
-		for aj := range existing.Agents {
-			if existing.Agents[aj].Name != incoming.Agents[ai].Name {
-				continue
-			}
-			if isRedactedExpectValue(incoming.Agents[ai].Token) {
-				incoming.Agents[ai].Token = existing.Agents[aj].Token
-			}
-			if isRedactedExpectValue(incoming.Agents[ai].Enroll) {
-				incoming.Agents[ai].Enroll = existing.Agents[aj].Enroll
-			}
-			break
-		}
-	}
-}
-
-// findRoute locates the existing route for an incoming one: by path first, then
-// by position when the path is unknown (renamed route).
-func findRoute(routes []alaye.Route, path string, idx int) *alaye.Route {
-	for i := range routes {
-		if routes[i].Path == path {
-			return &routes[i]
-		}
-	}
-	if idx >= 0 && idx < len(routes) {
-		return &routes[idx]
-	}
-	return nil
-}
-
-func isRedactedMap(m map[string]string) bool {
-	if len(m) != 1 {
-		return false
-	}
-	v, ok := m[def.RedactedValue]
-	return ok && v == def.RedactedValue
-}
-
-func cloneStringMap(m map[string]string) map[string]string {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func mountPathsEqual(a, b string) bool {
-	return path.Clean(strings.TrimSpace(a)) == path.Clean(strings.TrimSpace(b))
-}
-
-// isRedactedExpectValue recognises both markers a secret-bearing expect.Value
-// can carry on a read: explicit def.RedactedValue and the marshaller's own
-// "[REDACTED]" replacement for non-secret-store values.
-func isRedactedExpectValue(v expect.Value) bool {
-	return v == def.RedactedValue || v == expect.Value("[REDACTED]")
-}
-
-func mergeGitSecrets(in, ex *alaye.Git) {
-	if in == nil || ex == nil {
-		return
-	}
-	if isRedactedExpectValue(in.Secret) {
-		in.Secret = ex.Secret
-	}
-	if isRedactedExpectValue(in.Auth.Password) {
-		in.Auth.Password = ex.Auth.Password
-	}
-	if isRedactedExpectValue(in.Auth.SSHKey) {
-		in.Auth.SSHKey = ex.Auth.SSHKey
-	}
-	if isRedactedExpectValue(in.Auth.SSHKeyPassphrase) {
-		in.Auth.SSHKeyPassphrase = ex.Auth.SSHKeyPassphrase
-	}
 }
 
 // hostNameRe matches the hostnames agbero accepts as a {domain} path parameter:
@@ -299,6 +149,23 @@ func validateDomainForStorage(domain string) error {
 	return nil
 }
 
+// withDomain returns domains with domain guaranteed to be among them. The other
+// names are kept: a host may serve several, and dropping one takes it offline.
+func withDomain(domains []string, domain string) []string {
+	if domain == "" || slices.ContainsFunc(domains, func(d string) bool {
+		return strings.EqualFold(strings.TrimSpace(d), domain)
+	}) {
+		return domains
+	}
+	return append([]string{domain}, domains...)
+}
+
+func ownsDomain(h *alaye.Host, domain string) bool {
+	return slices.ContainsFunc(h.Domains, func(d string) bool {
+		return strings.EqualFold(strings.TrimSpace(d), domain)
+	})
+}
+
 type hostUpdateRequest struct {
 	Config *alaye.Host `json:"config"`
 }
@@ -332,6 +199,9 @@ func (r hostUpdateRequest) Validate() error {
 		seenProxies[key] = true
 	}
 
+	if err := alaye.RejectPlaceholders(r.Config); err != nil {
+		return err
+	}
 	if err := r.Config.Validate(); err != nil {
 		return fmt.Errorf("configuration validation failed: %w", err)
 	}
@@ -371,7 +241,7 @@ func (h *Host) get(w http.ResponseWriter, r *http.Request) {
 	}
 	domain = validDomain
 
-	existingCfg := h.discovery.Get(domain)
+	existingCfg := h.discovery.Canonical(domain)
 	if existingCfg == nil {
 		http.Error(w, "Discovery not found", http.StatusNotFound)
 		return
@@ -450,7 +320,7 @@ func (h *Host) create(w http.ResponseWriter, r *http.Request) {
 
 	if isJSON {
 		if err := json.Unmarshal(body, &req); err != nil {
-			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Invalid JSON payload: %v", err), http.StatusBadRequest)
 			return
 		}
 	} else {
@@ -489,16 +359,24 @@ func (h *Host) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Config != nil {
-		req.Config.Domains = []string{domain}
+		req.Config.Domains = withDomain(req.Config.Domains, domain)
 	}
 
-	// Preserve credentials the read API hid (see mergeRedactedSecrets) before
+	// A host is saved under the file it was loaded from. Writing a second file
+	// for the same domain would leave two definitions competing for it.
+	if existing := h.discovery.Canonical(domain); existing != nil && req.Config != nil && ownsDomain(existing, domain) {
+		if primary := existing.Domains[0]; !strings.EqualFold(strings.TrimSpace(primary), domain) {
+			http.Error(w, fmt.Sprintf("%s is already served by host %s; edit that host instead", domain, primary), http.StatusConflict)
+			return
+		}
+		req.Config.SourceFile = existing.SourceFile
+	}
+
+	// Preserve credentials the read API hid (see alaye.RestoreSecrets) before
 	// defaults and validation: a redacted expect.Value would otherwise look like
 	// a configured secret and auto-enable an auth block.
 	if isJSON && req.Config != nil {
-		if existing := h.discovery.Get(domain); existing != nil {
-			mergeRedactedSecrets(existing, req.Config)
-		}
+		h.restoreSecrets(domain, req.Config)
 	}
 	if req.Config != nil {
 		woos.DefaultHost(req.Config)
@@ -518,10 +396,31 @@ func (h *Host) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	existing := h.discovery.Canonical(domain)
+	owned := existing != nil && ownsDomain(existing, domain)
 	overwrite := r.URL.Query().Get("overwrite")
-	if overwrite == "false" || overwrite == "0" {
-		if h.discovery.Get(domain) != nil {
-			http.Error(w, "Domain already exists", http.StatusConflict)
+	if owned && (overwrite == "false" || overwrite == "0") {
+		http.Error(w, fmt.Sprintf("Domain already exists: %s; edit that host instead", domain), http.StatusConflict)
+		return
+	}
+	if name := r.URL.Query().Get("filename"); name != "" && !owned {
+		if !strings.HasSuffix(strings.ToLower(name), def.HCLSuffix) {
+			name += def.HCLSuffix
+		}
+		if !filepath.IsLocal(name) {
+			http.Error(w, "Invalid filename", http.StatusBadRequest)
+			return
+		}
+		req.Config.SourceFile = name
+	}
+	if !owned {
+		file := req.Config.SourceFile
+		if file == "" {
+			file = zulu.NormalizeHost(domain) + def.HCLSuffix
+		}
+		// The file may hold another host, or one that failed to load.
+		if _, err := os.Stat(h.hostsDir.FilePath(file)); err == nil {
+			http.Error(w, fmt.Sprintf("%s already exists and belongs to another host", file), http.StatusConflict)
 			return
 		}
 	}
@@ -572,9 +471,15 @@ func (h *Host) update(w http.ResponseWriter, r *http.Request) {
 	}
 	domain = validDomain
 
-	existingCfg := h.discovery.Get(domain)
+	existingCfg := h.discovery.Canonical(domain)
 	if existingCfg == nil {
 		http.Error(w, "Discovery not found", http.StatusNotFound)
+		return
+	}
+	if !ownsDomain(existingCfg, domain) {
+		// Reached through a wildcard or an accept alias: saving under this name
+		// would overwrite a host the caller did not ask for.
+		http.Error(w, fmt.Sprintf("%s is served by host %s; edit that host instead", domain, strings.Join(existingCfg.Domains, ", ")), http.StatusConflict)
 		return
 	}
 
@@ -591,15 +496,19 @@ func (h *Host) update(w http.ResponseWriter, r *http.Request) {
 	if isJSON {
 		var req hostUpdateRequest
 		if err := json.Unmarshal(body, &req); err != nil {
-			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Invalid JSON payload: %v", err), http.StatusBadRequest)
 			return
 		}
 
 		if req.Config != nil {
-			req.Config.Domains = []string{domain}
+			if len(req.Config.Domains) == 0 {
+				req.Config.Domains = slices.Clone(existingCfg.Domains)
+			}
+			req.Config.Domains = withDomain(req.Config.Domains, domain)
+			req.Config.SourceFile = existingCfg.SourceFile
 			// Keep credentials the read API replaced with *** (GET -> edit -> PUT)
 			// before defaults see the redacted placeholders.
-			mergeRedactedSecrets(existingCfg, req.Config)
+			alaye.RestoreSecrets(existingCfg, req.Config)
 			woos.DefaultHost(req.Config)
 		}
 
@@ -644,7 +553,6 @@ func (h *Host) update(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if hostConfig != nil {
-			hostConfig.Domains = []string{domain}
 			woos.DefaultHost(hostConfig)
 		}
 
@@ -705,11 +613,20 @@ func (h *Host) deleteByDomain(w http.ResponseWriter, r *http.Request, domain str
 	}
 	domain = validDomain
 
-	if existingCfg := h.discovery.Get(domain); existingCfg != nil {
-		if existingCfg.Protected.Active() {
-			http.Error(w, "Cannot modify host with protected routes via API", http.StatusForbidden)
-			return
-		}
+	existingCfg := h.discovery.Canonical(domain)
+	if existingCfg == nil {
+		http.Error(w, "Host not found", http.StatusNotFound)
+		return
+	}
+	if !ownsDomain(existingCfg, domain) {
+		// Reached through a wildcard or an alias: deleting it would take down
+		// every other name of that host.
+		http.Error(w, fmt.Sprintf("%s is served by host %s; delete that host instead", domain, strings.Join(existingCfg.Domains, ", ")), http.StatusConflict)
+		return
+	}
+	if existingCfg.Protected.Active() {
+		http.Error(w, "Cannot modify host with protected routes via API", http.StatusForbidden)
+		return
 	}
 
 	if err := h.discovery.DeleteFile(domain); err != nil {
@@ -749,7 +666,7 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("Invalid JSON payload: %v", err), http.StatusBadRequest)
 		return
 	}
 
@@ -763,16 +680,26 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 	if domain == "" && len(req.Config.Domains) > 0 {
 		domain = strings.ToLower(strings.TrimSpace(req.Config.Domains[0]))
 	}
-	req.Config.Domains = []string{domain}
+	existing := h.discovery.Canonical(domain)
+	if len(req.Config.Domains) == 0 && existing != nil && ownsDomain(existing, domain) {
+		req.Config.Domains = slices.Clone(existing.Domains)
+	}
+	req.Config.Domains = withDomain(req.Config.Domains, domain)
 
 	// The admin posts the redacted host straight back for a preview, so restore
 	// the real credentials before validation.
-	if existing := h.discovery.Get(domain); existing != nil {
-		mergeRedactedSecrets(existing, req.Config)
-	}
+	h.restoreSecrets(domain, req.Config)
 
 	// Apply defaults so the preview reflects what would actually be stored.
 	woos.DefaultHost(req.Config)
+
+	// Rendered even when invalid, so that the admin can correct the text. This is
+	// what would land on disk, secrets included: it can be edited and saved.
+	rendered, renderErr := parser.MarshalPrivate(req.Config)
+	if renderErr != nil {
+		http.Error(w, "Failed to render HCL", http.StatusInternalServerError)
+		return
+	}
 
 	// Full validation — same rules as create.
 	if err := req.Validate(); err != nil {
@@ -781,20 +708,14 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{
 			"status": "invalid",
 			"error":  err.Error(),
+			"hcl":    string(rendered),
 		})
-		return
-	}
-
-	// Render to HCL — this is what would land on disk.
-	hclBytes, err := parser.MarshalBytes(req.Config)
-	if err != nil {
-		http.Error(w, "Failed to render HCL", http.StatusInternalServerError)
 		return
 	}
 
 	// Cap the response as well: defaults and HCL formatting can amplify the
 	// decoded config, and the render happens in the admin process.
-	if len(hclBytes) > def.HostConfigMaxBytes {
+	if len(rendered) > def.HostConfigMaxBytes {
 		http.Error(w, "Rendered configuration exceeds size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -802,26 +723,39 @@ func (h *Host) preview(w http.ResponseWriter, r *http.Request) {
 	// ?compare=1 answers the "can this be edited in the form" question against
 	// the host as stored, not the redacted copy the admin read.
 	if isTruthyQuery(r.URL.Query().Get("compare")) {
-		h.writeCompare(w, domain, hclBytes)
+		h.writeCompare(w, domain, req.Config)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/hcl")
-	w.Write(hclBytes)
+	w.Write(rendered)
+}
+
+// restoreSecrets puts back the credentials of the stored host that the read API
+// hid. A host reached through a wildcard or alias is not the one being edited.
+func (h *Host) restoreSecrets(domain string, incoming *alaye.Host) {
+	if stored := h.discovery.Canonical(domain); stored != nil && ownsDomain(stored, domain) {
+		alaye.RestoreSecrets(stored, incoming)
+	}
 }
 
 // writeCompare answers the form round-trip question for domain: does the
-// submitted config reproduce what is on disk byte-for-byte?
-func (h *Host) writeCompare(w http.ResponseWriter, domain string, incoming []byte) {
-	live := h.discovery.Get(domain)
+// submitted config reproduce the stored one?
+func (h *Host) writeCompare(w http.ResponseWriter, domain string, incoming *alaye.Host) {
+	live := h.discovery.Canonical(domain)
 	if live == nil {
 		http.Error(w, "host not found", http.StatusNotFound)
 		return
 	}
 
-	// Compare against the live config: both sides are rendered verbatim, so it
-	// must not be redacted or JSON round-tripped first. The encoder only reads.
-	base, err := parser.MarshalBytes(live)
+	// Compare against the live config: it must not be redacted or JSON
+	// round-tripped first. The encoder only reads.
+	base, err := renderSorted(live)
+	if err != nil {
+		http.Error(w, "Failed to render HCL", http.StatusInternalServerError)
+		return
+	}
+	sent, err := renderSorted(incoming)
 	if err != nil {
 		http.Error(w, "Failed to render HCL", http.StatusInternalServerError)
 		return
@@ -830,9 +764,18 @@ func (h *Host) writeCompare(w http.ResponseWriter, domain string, incoming []byt
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"status":    "ok",
-		"identical": string(base) == string(incoming),
-		"diff":      hclLineDiff(base, incoming),
+		"identical": bytes.Equal(base, sent),
+		"diff":      hclLineDiff(base, sent),
 	})
+}
+
+// renderSorted renders h with its routes ordered by path. Their order in the file
+// has no effect, and it changes when a saved host is loaded again.
+func renderSorted(h *alaye.Host) ([]byte, error) {
+	sorted := *h
+	sorted.Routes = slices.Clone(h.Routes)
+	slices.SortStableFunc(sorted.Routes, func(a, b alaye.Route) int { return strings.Compare(a.Path, b.Path) })
+	return parser.MarshalPrivate(&sorted)
 }
 
 // hclLineDiff lists lines present in base but missing from incoming, the same

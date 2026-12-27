@@ -20,9 +20,12 @@ type TLS struct {
 }
 
 // Validate checks the TLS mode, client auth setting, and delegates to the relevant sub-block.
+// An unset mode is checked as Let's Encrypt but stays unset, so that validating a
+// host does not add a tls block to it.
 func (t *TLS) Validate() error {
-	if t.Mode != "" {
-		switch t.Mode {
+	mode := t.Mode
+	if mode != "" {
+		switch mode {
 		case def.ModeLocalAuto:
 			return nil
 		case def.ModeLocalNone, def.ModeLocalCert, def.ModeLetsEncrypt, def.ModeCustomCA:
@@ -31,7 +34,7 @@ func (t *TLS) Validate() error {
 				def.ErrInvalidTLSMode, t.Mode, def.ModeLocalNone, def.ModeLocalCert, def.ModeLetsEncrypt, def.ModeCustomCA)
 		}
 	} else {
-		t.Mode = def.ModeLetsEncrypt
+		mode = def.ModeLetsEncrypt
 	}
 
 	if t.ClientAuth != "" {
@@ -48,7 +51,7 @@ func (t *TLS) Validate() error {
 		}
 	}
 
-	switch t.Mode {
+	switch mode {
 	case def.ModeLocalCert:
 		return t.Local.Validate()
 	case def.ModeLetsEncrypt:

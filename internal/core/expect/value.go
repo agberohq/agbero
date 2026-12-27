@@ -2,6 +2,7 @@ package expect
 
 import (
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -10,6 +11,9 @@ import (
 )
 
 type Value string
+
+// RedactedText is shown in place of a Value that must not be displayed.
+const RedactedText = "[REDACTED]"
 
 var storeLookupFn func(key string) (string, error)
 
@@ -130,7 +134,8 @@ func (v *Value) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// MarshalText renders a Value for HCL, hiding real secrets. An unset Value stays
+// MarshalText renders a Value for display, hiding real secrets. Config files are
+// written with parser.Marshal, which keeps them. An unset Value stays
 // empty so a redacted round trip cannot invent a credential that was never set.
 func (v Value) MarshalText() ([]byte, error) {
 	if v.IsSecretStoreRef() {
@@ -139,18 +144,18 @@ func (v Value) MarshalText() ([]byte, error) {
 	if v.empty() {
 		return []byte(""), nil
 	}
-	return []byte("[REDACTED]"), nil
+	return []byte(RedactedText), nil
 }
 
 // MarshalJSON renders a Value for API responses, with the same rules.
 func (v Value) MarshalJSON() ([]byte, error) {
 	if v.IsSecretStoreRef() {
-		return []byte(`"` + string(v) + `"`), nil
+		return json.Marshal(string(v))
 	}
 	if v.empty() {
 		return []byte(`""`), nil
 	}
-	return []byte(`"[REDACTED]"`), nil
+	return json.Marshal(RedactedText)
 }
 
 // empty reports whether the Value holds nothing. A secret-store reference counts
@@ -160,9 +165,10 @@ func (v Value) empty() bool {
 }
 
 func (v *Value) UnmarshalJSON(data []byte) error {
-	s := string(data)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = s[1 : len(s)-1]
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		// Numbers and booleans are accepted as they are written.
+		s = string(data)
 	}
 	*v = Value(s)
 	return nil
@@ -172,7 +178,7 @@ func (v Value) GobEncode() ([]byte, error) {
 	if v.IsSecretStoreRef() {
 		return []byte(v), nil
 	}
-	return []byte("[REDACTED]"), nil
+	return []byte(RedactedText), nil
 }
 
 func (v *Value) GobDecode(data []byte) error {

@@ -235,15 +235,21 @@ func (a *Agent) Validate() error {
 	return nil
 }
 
+// Validate runs again on live routes while other goroutines read them, so it
+// writes a field only when trimming changes it.
 func (e *Expose) Validate() error {
-	e.ID = strings.TrimSpace(e.ID)
+	if id := strings.TrimSpace(e.ID); id != e.ID {
+		e.ID = id
+	}
 	if !relayIDRe.MatchString(e.ID) {
 		return errors.Newf("expose %q: id must be a single lowercase DNS label", e.ID)
 	}
 	if relayReservedIDs[e.ID] {
 		return errors.Newf("expose %q: id is reserved", e.ID)
 	}
-	e.Via = strings.TrimSpace(e.Via)
+	if via := strings.TrimSpace(e.Via); via != e.Via {
+		e.Via = via
+	}
 	if e.Via == "" {
 		return errors.Newf("expose %q: via is required", e.ID)
 	}

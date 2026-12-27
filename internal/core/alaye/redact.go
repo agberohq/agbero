@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/agberohq/agbero/internal/core/def"
+	"github.com/agberohq/agbero/internal/core/expect"
 )
 
 // RedactRoute blanks every credential-bearing field on a route in place.
@@ -21,11 +22,11 @@ func RedactRoute(r *Route) {
 	if r == nil {
 		return
 	}
-	r.BasicAuth.Users = nil
-	r.Protect.Users = nil
-	r.JWTAuth.Secret = def.RedactedValue
-	r.OAuth.ClientSecret = def.RedactedValue
-	r.OAuth.CookieSecret = def.RedactedValue
+	r.BasicAuth.Users = redactUsers(r.BasicAuth.Users)
+	r.Protect.Users = redactUsers(r.Protect.Users)
+	hideSecret(&r.JWTAuth.Secret)
+	hideSecret(&r.OAuth.ClientSecret)
+	hideSecret(&r.OAuth.CookieSecret)
 	// Only redact fields that hold a value: defaultForwardAuth enables the block
 	// as soon as url is set, so a placeholder in an unset block fails validation.
 	if r.ForwardAuth.URL != "" {
@@ -59,22 +60,30 @@ func RedactRoute(r *Route) {
 	redactServerless(&r.Serverless)
 }
 
+// hideSecret replaces a secret that is set. An unset one stays empty, so that a
+// client can tell the two apart.
+func hideSecret(v *expect.Value) {
+	if *v != "" {
+		*v = def.RedactedValue
+	}
+}
+
 // redactCache blanks Redis passwords on the route cache, every replay cache and
 // every worker cache.
 func redactCache(c *Cache, s *Serverless) {
-	if c != nil && c.Redis != nil {
+	if c != nil && c.Redis != nil && c.Redis.Password != "" {
 		c.Redis.Password = def.RedactedValue
 	}
 	if s == nil {
 		return
 	}
 	for i := range s.Replay {
-		if s.Replay[i].Cache.Redis != nil {
+		if s.Replay[i].Cache.Redis != nil && s.Replay[i].Cache.Redis.Password != "" {
 			s.Replay[i].Cache.Redis.Password = def.RedactedValue
 		}
 	}
 	for i := range s.Workers {
-		if s.Workers[i].Cache.Redis != nil {
+		if s.Workers[i].Cache.Redis != nil && s.Workers[i].Cache.Redis.Password != "" {
 			s.Workers[i].Cache.Redis.Password = def.RedactedValue
 		}
 	}
@@ -97,7 +106,7 @@ func redactServerless(s *Serverless) {
 		if rep.URL != "" {
 			rep.URL = redactURLUserinfo(rep.URL)
 		}
-		rep.Auth.Secret = def.RedactedValue
+		hideSecret(&rep.Auth.Secret)
 	}
 }
 
@@ -119,10 +128,10 @@ func redactGit(g *Git) {
 	if g == nil {
 		return
 	}
-	g.Secret = def.RedactedValue
-	g.Auth.Password = def.RedactedValue
-	g.Auth.SSHKey = def.RedactedValue
-	g.Auth.SSHKeyPassphrase = def.RedactedValue
+	hideSecret(&g.Secret)
+	hideSecret(&g.Auth.Password)
+	hideSecret(&g.Auth.SSHKey)
+	hideSecret(&g.Auth.SSHKeyPassphrase)
 }
 
 // RedactHost returns a redacted deep copy of h. The input is never mutated, so
@@ -136,11 +145,11 @@ func RedactHost(h *Host) *Host {
 		RedactRoute(&clone.Routes[i])
 	}
 	for i := range clone.Relays {
-		clone.Relays[i].Auth.Token = def.RedactedValue
+		hideSecret(&clone.Relays[i].Auth.Token)
 	}
 	for i := range clone.Agents {
-		clone.Agents[i].Token = def.RedactedValue
-		clone.Agents[i].Enroll = def.RedactedValue
+		hideSecret(&clone.Agents[i].Token)
+		hideSecret(&clone.Agents[i].Enroll)
 	}
 	return clone
 }

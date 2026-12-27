@@ -54,14 +54,20 @@ func (p *Parser) Marshal(input any) error {
 	return MarshalFile(p.path, input)
 }
 
-// MarshalBytes encodes input as HCL and returns the raw bytes.
+// MarshalBytes encodes input as HCL for display: secrets are hidden. The result
+// must never be stored as a config.
 func MarshalBytes(input any) ([]byte, error) {
 	return newEncoder().encode(input)
 }
 
-// Marshal encodes input as HCL and writes it to writer.
+// MarshalPrivate encodes input as HCL with its secrets, for writing to disk.
+func MarshalPrivate(input any) ([]byte, error) {
+	return (&encoder{secrets: true}).encode(input)
+}
+
+// Marshal encodes input as HCL, secrets included, and writes it to writer.
 func Marshal(writer io.Writer, input any) error {
-	data, err := newEncoder().encode(input)
+	data, err := MarshalPrivate(input)
 	if err != nil {
 		return fmt.Errorf("encode HCL: %w", err)
 	}
@@ -69,7 +75,7 @@ func Marshal(writer io.Writer, input any) error {
 	return err
 }
 
-// MarshalFile encodes input as HCL and writes it atomically to path.
+// MarshalFile encodes input as HCL, secrets included, and writes it atomically to path.
 func MarshalFile(path string, input any) error {
 	if path == "" {
 		return def.ErrEmptyConfigPath
@@ -78,7 +84,7 @@ func MarshalFile(path string, input any) error {
 	if err != nil {
 		return fmt.Errorf("resolve config path: %w", err)
 	}
-	data, err := newEncoder().encode(input)
+	data, err := MarshalPrivate(input)
 	if err != nil {
 		return fmt.Errorf("encode HCL: %w", err)
 	}
@@ -536,7 +542,9 @@ func stringValue(t reflect.Type, s string) (reflect.Value, error) {
 
 // Encoder
 
-type encoder struct{}
+type encoder struct {
+	secrets bool // write the text of an expect.Value instead of hiding it
+}
 
 func newEncoder() *encoder { return &encoder{} }
 
@@ -665,12 +673,18 @@ func (e *encoder) blockLabels(v reflect.Value) []string {
 // scalarTokens converts a scalar field to HCL tokens for writing.
 // Returns nil when the value should be omitted (zero ints, empty strings, etc.).
 // Note: bool false IS written — it is a meaningful config value once set.
-// Note: Duration "0s" and Value "[REDACTED]" ARE written for round-trip fidelity.
+// Note: Duration "0s" IS written for round-trip fidelity.
 // Use isZero (not scalarTokens) to decide whether a block is empty.
 func (e *encoder) scalarTokens(v reflect.Value) hclwrite.Tokens {
 	v = deref(v)
 	if !v.IsValid() {
 		return nil
+	}
+	if val, ok := v.Interface().(expect.Value); ok && e.secrets {
+		if val == "" {
+			return nil
+		}
+		return hclwrite.TokensForValue(cty.StringVal(string(val)))
 	}
 	// TextMarshaler covers Toggle, Duration, Value, Folder, WebRoot, TlsMode, etc.
 	if tm, ok := v.Interface().(interface{ MarshalText() ([]byte, error) }); ok {

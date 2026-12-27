@@ -12,13 +12,17 @@ type Rewrite struct {
 	Regex   *regexp.Regexp `hcl:"-" json:"-"`
 }
 
-// Validate checks that pattern and target are present and that pattern compiles as a valid regex.
+// Validate checks the rule and compiles its pattern. It runs again on live routes
+// while other goroutines read them, so it compiles only once.
 func (r *Rewrite) Validate() error {
 	if r.Pattern == "" {
 		return errors.New("rewrite: pattern is required")
 	}
 	if r.Target == "" {
 		return errors.New("rewrite: target is required")
+	}
+	if r.Regex != nil {
+		return nil
 	}
 	re, err := regexp.Compile(r.Pattern)
 	if err != nil {

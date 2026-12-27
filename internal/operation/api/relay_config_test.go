@@ -7,7 +7,7 @@ import (
 	"github.com/agberohq/agbero/internal/core/expect"
 )
 
-func TestMergeRedactedSecrets_RelayAndAgentTokens(t *testing.T) {
+func TestRestoreSecrets_RelayAndAgentTokens(t *testing.T) {
 	existing := &alaye.Host{
 		Relays: []alaye.Relay{{
 			Name: "agents",
@@ -31,7 +31,7 @@ func TestMergeRedactedSecrets_RelayAndAgentTokens(t *testing.T) {
 		}},
 	}
 
-	mergeRedactedSecrets(existing, incoming)
+	alaye.RestoreSecrets(existing, incoming)
 
 	if got := incoming.Relays[0].Auth.Token.String(); got != "relay-token" {
 		t.Fatalf("relay token = %q, want relay-token", got)

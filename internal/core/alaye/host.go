@@ -125,10 +125,18 @@ func (h *Host) Validate() error {
 		h.Bind[i] = port
 	}
 
-	// A remote relay endpoint may exist only to accept agents; it does not need
-	// a local route. Every other host still needs at least one route.
-	if len(h.Routes) == 0 && len(h.Relays) == 0 {
+	// A TCP/UDP host has proxies and a relay endpoint only accepts agents; neither
+	// needs an HTTP route.
+	if len(h.Routes) == 0 && len(h.Proxies) == 0 && len(h.Relays) == 0 {
 		return def.ErrNoRoutes
+	}
+	for i := range h.Proxies {
+		if err := h.Proxies[i].Validate(); err != nil {
+			return errors.Newf("proxies[%d]: %w", i, err)
+		}
+	}
+	if err := h.checkSecrets(); err != nil {
+		return err
 	}
 	for i, route := range h.Routes {
 		if err := route.Validate(); err != nil {

@@ -142,9 +142,19 @@ func defaultRouteAll(r *alaye.Route) {
 	defaultCORS(&r.CORS)
 	defaultCache(&r.Cache)
 	defaultFallback(&r.Fallback)
-	r.Protocol = strings.ToLower(strings.TrimSpace(r.Protocol))
-	if r.Protocol == "" {
-		r.Protocol = def.RouteProtocolHTTP
+	for i := range r.Rewrites {
+		// Compile before the route is published. An invalid pattern is reported
+		// when the route is validated.
+		_ = r.Rewrites[i].Validate()
+	}
+	protocol := strings.ToLower(strings.TrimSpace(r.Protocol))
+	if protocol == "" {
+		protocol = def.RouteProtocolHTTP
+	}
+	// Published routes are read concurrently and get defaulted again when their
+	// handler is built; that second pass must not write.
+	if r.Protocol != protocol {
+		r.Protocol = protocol
 	}
 	if r.Protocol == def.RouteProtocolMCP {
 		defaultMCPRoute(r)
