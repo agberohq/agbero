@@ -132,7 +132,7 @@ Avoid hammering an upstream on repeated identical requests:
 ```hcl
 replay "exchange-rates" {
   enabled = true
-  url     = "https://api.exchangerate.host/latest"
+  url     = "https://allratestoday.com/api/compat/exchangerate-host/latest"
   method  = "GET"
 
   headers = {
